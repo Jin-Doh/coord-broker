@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Plugin Archives
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build MCP App UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Package platform plugin archives
+        run: |
+          mkdir -p release
+          TARGETS="darwin/arm64 darwin/amd64 linux/amd64 linux/arm64"
+          for target in ${TARGETS}; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE="$(mktemp -d)"
+            mkdir -p "${STAGE}/bin"
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath -ldflags="-s -w" -o "${STAGE}/bin/coord-broker" ./cmd/coord-broker
+            cp -R plugin/. "${STAGE}/"
+            chmod +x "${STAGE}/bin/coord-broker"
+            ARCHIVE="coord-broker_${GOOS}_${GOARCH}.tar.gz"
+            tar -C "${STAGE}" -czf "release/${ARCHIVE}" .
+            rm -rf "${STAGE}"
+          done
+          (cd release && sha256sum *.tar.gz > checksums.txt)
+          ls -lh release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release/*.tar.gz
+            release/checksums.txt

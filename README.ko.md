@@ -1,0 +1,79 @@
+<div align="center">
+  <img src="plugin/assets/logo.png" width="112" height="112" alt="Coord Broker Logo" />
+  <h1>Coord Broker</h1>
+  <p><strong>AI 코딩 에이전트를 위한 병렬 세션 조율 브로커, 무오염 3-way 워크트리 충돌 감지기, 제로 토큰 이벤트 워처, 그리고 인터랙티브 MCP App 관제실.</strong></p>
+  <p>
+    <a href="README.md">English</a> ·
+    <a href="README.ko.md">한국어</a> ·
+    <a href="README.zh-CN.md">简体中文</a> ·
+    <a href="README.ja.md">日本語</a>
+  </p>
+  <p>
+    <a href="https://github.com/Jin-Doh/coord-broker/actions/workflows/ci.yml"><img src="https://github.com/Jin-Doh/coord-broker/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/Jin-Doh/coord-broker/releases"><img src="https://img.shields.io/github/v/release/Jin-Doh/coord-broker" alt="Release" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/Jin-Doh/coord-broker" alt="MIT License" /></a>
+  </p>
+</div>
+
+---
+
+## 왜 Coord Broker인가요?
+
+동일 저장소에서 여러 Antigravity/CLI 코딩 세션을 Git 워크트리로 병렬 운영할 때 흔히 다음 3가지 문제가 반복됩니다.
+
+1. **중복 분석 및 충돌 수정** — 서로 어떤 파일/모듈을 건드리는지 몰라 충돌이 뒤늦게 터집니다.
+2. **구현 순서 역전** — 선행 설계 세션보다 후행 세션이 먼저 코드를 수정해 버립니다.
+3. **무의미한 타이머 폴링 & 대기 유실** — CI/배포 대기를 예고하고 세션이 그대로 멈추거나, 긴 타이머로 토큰을 낭비합니다.
+
+**Coord Broker**는 외부 데몬 없이 단일 Go 바이너리(`SQLite WAL`)와 **Antigravity 플러그인**으로 이 문제를 한 번에 해결합니다.
+
+## 핵심 기능
+
+- **공유 SQLite WAL 세션 레지스트리** — 활성 세션, 브랜치, 워크트리, 점유 경로(`claimed_paths`), 배타 자원 락, 위임 이슈를 단일 원장으로 추적합니다.
+- **무오염 3-way 워크트리 충돌 감지** — 임시 `GIT_INDEX_FILE` + `GIT_OBJECT_DIRECTORY` + `GIT_ALTERNATE_OBJECT_DIRECTORIES`로 `git merge-tree --write-tree`를 실행해 실제 `.git/objects` 오염 **0건**으로 `merge_conflict`(실제 충돌)와 `clean_merge`(자동 병합 가능)를 정밀 구분합니다.
+- **최대 3라운드 수평 조율 프로토콜** — 사전순 데드락 방지 락, 4라운드 자동 에스컬레이션, 합의 시 소유권 원자적 갱신.
+- **제로 토큰 블로킹 워처** — GitLab 파이프라인/잡/MR, HTTP 헬스체크, 형제 세션, 자원 락 해제를 LLM 턴 낭비 없이 대기합니다.
+- **Antigravity 라이프사이클 훅** — `SessionStart`, `PreInvocation`(충돌·형제 세션·Overseer 메모 주입), `PreToolUse[schedule]`(60초 초과 무조건 타이머 차단), `Stop` 가드. 종료된 자식 서브에이전트 및 아카이브 세션은 자동으로 필터링·정리됩니다.
+- **옵트인 `pre-commit` 가드 CLI** — 저장소의 `core.hooksPath`를 건드리지 않고, 스테이징 파일이 타 세션 점유 범위와 겹치면 커밋을 차단합니다.
+- **다국어 인터랙티브 MCP App 관제실** — **한국어 · English · 简体中文 · 日本語** 실시간 전환, 라이트/다크 적응형 UI, 1줄 컴팩트 히어로 토글, Overseer 1줄 지시 메모, 로컬 에디터(**RSCode / VS Code / Cursor / Windsurf / Zed**) 직접 열기 지원.
+
+## Antigravity 간편 설치
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Jin-Doh/coord-broker/main/scripts/install.sh | bash
+```
+
+OS/아키텍처(`darwin`/`linux`, `arm64`/`amd64`)에 맞는 릴리즈 아카이브를 다운로드해 SHA-256을 검증한 뒤 `~/.gemini/config/plugins/coord-broker/`에 플러그인(아이콘·MCP·훅·스킬 포함)을 설치하고 `~/.local/bin/coord-broker` 심볼릭 링크를 생성합니다.
+
+### 로컬 소스에서 설치 / 제거
+
+```bash
+git clone https://github.com/Jin-Doh/coord-broker.git
+cd coord-broker
+./scripts/install.sh --from-local .
+
+# 제거 (--purge-data 추가 시 SQLite 상태 DB까지 삭제)
+./scripts/uninstall.sh
+```
+
+설치 후 **Antigravity → Plugins**에서 **Coord Broker**와 아이콘을 확인하고, 우측 사이드 패인 **`+`** 메뉴 또는 좌측 사이드바에서 관제실을 바로 열 수 있습니다.
+
+## 주요 CLI & 환경 변수
+
+```bash
+coord-broker watch gitlab-pipeline --project <ORG/REPO> --pipeline <ID>
+coord-broker watch gitlab-job --project <ORG/REPO> --job <ID>
+coord-broker watch gitlab-mr --project <ORG/REPO> --iid <IID> --until merged|pipeline-done
+coord-broker watch http --url https://example.com/healthz --expect 200
+coord-broker guard pre-commit [--cwd PATH] [--session ID] [--json]
+coord-broker prune [--stale-minutes 20]
+coord-broker status [--repo PATH] [--include-done]
+```
+
+- `COORD_BROKER_DB`: SQLite DB 경로 재정의 (기본: `~/.local/state/coord-broker/broker.db`)
+- `COORD_EDITOR`: 관제실에서 열 에디터 지정 (`rscode`, `vscode`, `cursor`, `windsurf`, `zed`)
+- `GITLAB_TOKEN` / `GITLAB_API_URL` / `GITLAB_PROJECT`: GitLab CI 워처용 설정 (메모리에만 유지)
+
+## 라이선스
+
+[MIT License](LICENSE)

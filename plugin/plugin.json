@@ -1,0 +1,21 @@
+{
+  "name": "coord-broker",
+  "displayName": "Coord Broker",
+  "version": "0.1.0",
+  "description": "Local multi-session coordination broker, zero-pollution 3-way worktree conflict detector, zero-token CI/event watchers, and interactive multilingual Coord-chan MCP App dashboard for Antigravity.",
+  "logo": "assets/logo.png",
+  "author": {
+    "name": "Jin-Doh",
+    "url": "https://github.com/Jin-Doh"
+  },
+  "homepage": "https://github.com/Jin-Doh/coord-broker",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Jin-Doh/coord-broker"
+  },
+  "suggestedPrompts": [
+    "Open the Coord Broker control board to inspect active sessions and worktree conflicts",
+    "List active sibling sessions and check for overlapping files before editing",
+    "Start a 3-round coordination thread to negotiate file ownership with a sibling session"
+  ]
+}
