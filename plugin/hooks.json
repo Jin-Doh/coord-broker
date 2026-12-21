@@ -1,14 +1,14 @@
 {
   "SessionStart": [
     {
-      "command": "${PLUGIN_ROOT}/bin/coord-broker hook session-start",
+      "command": "./bin/coord-broker hook session-start",
       "timeout": 10,
       "type": "command"
     }
   ],
   "PreInvocation": [
     {
-      "command": "${PLUGIN_ROOT}/bin/coord-broker hook pre-invocation",
+      "command": "./bin/coord-broker hook pre-invocation",
       "timeout": 10,
       "type": "command"
     }
@@ -18,7 +18,7 @@
       "matcher": "schedule",
       "hooks": [
         {
-          "command": "${PLUGIN_ROOT}/bin/coord-broker hook pre-tool-use",
+          "command": "./bin/coord-broker hook pre-tool-use",
           "timeout": 10,
           "type": "command"
         }
@@ -27,7 +27,7 @@
   ],
   "Stop": [
     {
-      "command": "${PLUGIN_ROOT}/bin/coord-broker hook stop",
+      "command": "./bin/coord-broker hook stop",
       "timeout": 10,
       "type": "command"
     }

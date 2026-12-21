@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "broker": {
-      "command": "${PLUGIN_ROOT}/bin/coord-broker",
-      "args": ["serve-mcp"]
+      "command": "/bin/sh",
+      "args": ["-c", "exec \"${PLUGIN_ROOT}/bin/coord-broker\" serve-mcp"]
     }
   }
 }

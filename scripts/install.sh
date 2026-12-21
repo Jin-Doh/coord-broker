@@ -178,6 +178,26 @@ else
   fi
 fi
 
+render_plugin_mcp_config() {
+  local plugin_dir="$1"
+  local bin_path="${plugin_dir}/bin/coord-broker"
+  # Escape backslashes and double quotes for safe JSON embedding.
+  local escaped_bin
+  escaped_bin="$(printf '%s' "${bin_path}" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+  cat > "${plugin_dir}/mcp_config.json" <<EOF
+{
+  "mcpServers": {
+    "broker": {
+      "command": "${escaped_bin}",
+      "args": ["serve-mcp"]
+    }
+  }
+}
+EOF
+}
+
+render_plugin_mcp_config "${PLUGIN_DIR}"
+
 if [[ "${NO_SYMLINK}" -eq 0 ]]; then
   mkdir -p "$(dirname "${BIN_LINK}")"
   ln -sf "${PLUGIN_DIR}/bin/coord-broker" "${BIN_LINK}"
