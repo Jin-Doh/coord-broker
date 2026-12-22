@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Jin-Doh/coord-broker/internal/crypto"
 	"github.com/Jin-Doh/coord-broker/internal/model"
+	"github.com/Jin-Doh/coord-broker/internal/policy"
 	"github.com/Jin-Doh/coord-broker/internal/reconcile"
 )
 
@@ -125,16 +127,55 @@ type appPruneStaleArgs struct {
 	IncludeDone  bool `json:"include_done"`
 }
 
+type appResolveDecisionArgs struct {
+	DecisionID           string `json:"decision_id"`
+	Verdict              string `json:"verdict"`
+	ExpectedDiffTreeHash string `json:"expected_diff_tree_hash"`
+	Note                 string `json:"note"`
+	IncludeDone          bool   `json:"include_done"`
+}
+
+type appSetKillSwitchArgs struct {
+	Level       int    `json:"level"`
+	Reason      string `json:"reason"`
+	IncludeDone bool   `json:"include_done"`
+}
+
+type appBudgetStatusArgs struct{}
+
+type appBudgetStatusOutput struct {
+	KillSwitch model.KillSwitchState  `json:"kill_switch"`
+	Budgets    []model.AutonomyBudget `json:"budgets"`
+}
+
+type appDiffTimelineArgs struct {
+	JobID string `json:"job_id"`
+}
+
+type diffTimelineEntry struct {
+	Kind      string `json:"kind"`
+	ID        string `json:"id"`
+	Summary   string `json:"summary"`
+	State     string `json:"state,omitempty"`
+	Timestamp string `json:"timestamp"`
+}
+
+type appDiffTimelineOutput struct {
+	JobID   string              `json:"job_id"`
+	Entries []diffTimelineEntry `json:"entries"`
+}
+
 type boardSummary struct {
-	ActiveSessions int `json:"active_sessions"`
-	TotalSessions  int `json:"total_sessions"`
-	ConflictPairs  int `json:"conflict_pairs"`
-	MergeConflicts int `json:"merge_conflicts"`
-	OpenThreads    int `json:"open_threads"`
-	AgreedThreads  int `json:"agreed_threads"`
-	ActiveLocks    int `json:"active_locks"`
-	BehindSessions int `json:"behind_sessions"`
-	PendingHandoff int `json:"pending_handoffs"`
+	ActiveSessions  int `json:"active_sessions"`
+	TotalSessions   int `json:"total_sessions"`
+	StalledSessions int `json:"stalled_sessions"`
+	ConflictPairs   int `json:"conflict_pairs"`
+	MergeConflicts  int `json:"merge_conflicts"`
+	OpenThreads     int `json:"open_threads"`
+	AgreedThreads   int `json:"agreed_threads"`
+	ActiveLocks     int `json:"active_locks"`
+	BehindSessions  int `json:"behind_sessions"`
+	PendingHandoff  int `json:"pending_handoffs"`
 }
 
 type boardSnapshot struct {
@@ -147,6 +188,12 @@ type boardSnapshot struct {
 	Locks       []model.ResourceLock      `json:"locks"`
 	Handoffs    []model.HandoffJob        `json:"handoffs"`
 	Notes       []model.OverseerNote      `json:"notes"`
+	Decisions   []model.DecisionCard      `json:"decisions,omitempty"`
+	KillSwitch  *model.KillSwitchState    `json:"kill_switch,omitempty"`
+	Budgets     []model.AutonomyBudget    `json:"budgets,omitempty"`
+	TrainItems  []model.ShipItem          `json:"train_items,omitempty"`
+	Invariants  []model.InvariantRecord   `json:"invariants,omitempty"`
+	HealingJobs []model.HealingJob        `json:"healing_jobs,omitempty"`
 	Summary     boardSummary              `json:"summary"`
 }
 
@@ -330,6 +377,65 @@ func boardToolDefinitions() []toolDef {
 				AdditionalProperties: false,
 			},
 		},
+		{
+			Name:        "coord_app_resolve_decision",
+			Title:       "Coord App Resolve Decision",
+			Description: "App-only action to resolve a pending Decision Queue card (approved, rejected, or downgraded).",
+			Meta:        appOnlyMeta,
+			InputSchema: inputSchema{
+				Type: "object",
+				Properties: map[string]schemaProperty{
+					"decision_id":             {Type: "string", Description: "Decision card ID."},
+					"verdict":                 {Type: "string", Description: "approved|rejected|downgraded"},
+					"expected_diff_tree_hash": {Type: "string", Description: "Optional expected diff_tree_hash binding."},
+					"note":                    {Type: "string", Description: "Optional operator note."},
+					"include_done":            {Type: "boolean", Description: "Include sessions marked done in refreshed snapshot."},
+				},
+				Required:             []string{"decision_id", "verdict"},
+				AdditionalProperties: false,
+			},
+		},
+		{
+			Name:        "coord_app_set_kill_switch",
+			Title:       "Coord App Set Kill Switch",
+			Description: "App-only action to escalate the Global 3-Level Kill Switch (level 1-3). Lowering to 0 requires operator Ed25519 signature via CLI `coord-broker unkill`.",
+			Meta:        appOnlyMeta,
+			InputSchema: inputSchema{
+				Type: "object",
+				Properties: map[string]schemaProperty{
+					"level":        {Type: "integer", Description: "Kill switch level: 0 (requires signed CLI unkill), 1, 2, or 3."},
+					"reason":       {Type: "string", Description: "Reason for kill switch change."},
+					"include_done": {Type: "boolean", Description: "Include sessions marked done in refreshed snapshot."},
+				},
+				Required:             []string{"level", "reason"},
+				AdditionalProperties: false,
+			},
+		},
+		{
+			Name:        "coord_app_budget_status",
+			Title:       "Coord App Budget Status",
+			Description: "App-only query returning current global kill switch state and autonomy budgets.",
+			Meta:        appOnlyMeta,
+			InputSchema: inputSchema{
+				Type:                 "object",
+				Properties:           map[string]schemaProperty{},
+				AdditionalProperties: false,
+			},
+		},
+		{
+			Name:        "coord_app_diff_timeline",
+			Title:       "Coord App Diff Timeline",
+			Description: "App-only query returning checkpoints, healing state, and ship events for a given job_id.",
+			Meta:        appOnlyMeta,
+			InputSchema: inputSchema{
+				Type: "object",
+				Properties: map[string]schemaProperty{
+					"job_id": {Type: "string", Description: "Decision job ID, healing job ID, or session ID."},
+				},
+				Required:             []string{"job_id"},
+				AdditionalProperties: false,
+			},
+		},
 	}
 }
 
@@ -400,20 +506,36 @@ func (s *server) buildBoardSnapshot(ctx context.Context, filterRepo, cwd string,
 			}
 		}
 		// Fallback for non-git or removed repo paths so sessions remain visible and cleanable.
+		now := time.Now().UTC()
+		stalledAfter := reconcile.StalledThreshold()
 		for _, sess := range rawSessions {
 			if strings.TrimSpace(sess.RepoRoot) == r {
 				if _, dup := seenSess[sess.SessionID]; !dup {
 					seenSess[sess.SessionID] = struct{}{}
-					reconciled = append(reconciled, model.ReconciledSession{Session: sess})
+					stalled, reason, idleSec := reconcile.EvaluateSessionStalled(sess, now, stalledAfter)
+					reconciled = append(reconciled, model.ReconciledSession{
+						Session:       sess,
+						Stalled:       stalled,
+						StalledReason: reason,
+						IdleSeconds:   idleSec,
+					})
 				}
 			}
 		}
 	}
 	if resolvedRepo == "" {
+		now := time.Now().UTC()
+		stalledAfter := reconcile.StalledThreshold()
 		for _, sess := range rawSessions {
 			if _, dup := seenSess[sess.SessionID]; !dup {
 				seenSess[sess.SessionID] = struct{}{}
-				reconciled = append(reconciled, model.ReconciledSession{Session: sess})
+				stalled, reason, idleSec := reconcile.EvaluateSessionStalled(sess, now, stalledAfter)
+				reconciled = append(reconciled, model.ReconciledSession{
+					Session:       sess,
+					Stalled:       stalled,
+					StalledReason: reason,
+					IdleSeconds:   idleSec,
+				})
 			}
 		}
 	}
@@ -471,6 +593,9 @@ func (s *server) buildBoardSnapshot(ctx context.Context, filterRepo, cwd string,
 		if rs.Session.Status != model.StatusDone {
 			summary.ActiveSessions++
 		}
+		if rs.Stalled && rs.Session.Status != model.StatusDone {
+			summary.StalledSessions++
+		}
 		behind := rs.Session.BehindMain
 		if rs.Worktree != nil {
 			behind = rs.Worktree.BehindMain
@@ -507,6 +632,21 @@ func (s *server) buildBoardSnapshot(ctx context.Context, filterRepo, cwd string,
 		}
 	}
 
+	var (
+		decisions []model.DecisionCard
+		killState *model.KillSwitchState
+		budgets   []model.AutonomyBudget
+	)
+	if pol, pErr := policy.New(s.store, policy.Config{}); pErr == nil {
+		if ks, kErr := pol.GetKillState(ctx); kErr == nil {
+			killState = &ks
+		}
+		if ds, dErr := pol.ListPending(ctx, ""); dErr == nil && len(ds) > 0 {
+			decisions = ds
+		}
+	}
+	budgets = s.listAutonomyBudgets(ctx)
+
 	return boardSnapshot{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		FilterRepo:  resolvedRepo,
@@ -517,6 +657,9 @@ func (s *server) buildBoardSnapshot(ctx context.Context, filterRepo, cwd string,
 		Locks:       locks,
 		Handoffs:    handoffs,
 		Notes:       notes,
+		Decisions:   decisions,
+		KillSwitch:  killState,
+		Budgets:     budgets,
 		Summary:     summary,
 	}, nil
 }
@@ -529,6 +672,16 @@ func boardResult(snap boardSnapshot) callToolResult {
 		snap.Summary.OpenThreads,
 		snap.Summary.ActiveLocks,
 	)
+	if snap.Summary.StalledSessions > 0 {
+		summaryLine = fmt.Sprintf(
+			"Coord Broker snapshot: %d active session(s) (%d stalled), %d conflict pair(s), %d open thread(s), %d active lock(s).",
+			snap.Summary.ActiveSessions,
+			snap.Summary.StalledSessions,
+			snap.Summary.ConflictPairs,
+			snap.Summary.OpenThreads,
+			snap.Summary.ActiveLocks,
+		)
+	}
 	return callToolResult{
 		Content:           []contentBlock{{Type: "text", Text: summaryLine}},
 		StructuredContent: snap,
@@ -626,4 +779,230 @@ func (s *server) toolAppPruneStale(ctx context.Context, args appPruneStaleArgs) 
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
 	return boardResult(snap)
+}
+
+func (s *server) toolAppResolveDecision(ctx context.Context, args appResolveDecisionArgs) callToolResult {
+	if strings.TrimSpace(args.DecisionID) == "" || strings.TrimSpace(args.Verdict) == "" {
+		return errResult(errors.New("decision_id and verdict are required"))
+	}
+	var polCfg policy.Config
+	if pubB64 := strings.TrimSpace(os.Getenv("COORD_OPERATOR_PUB")); pubB64 != "" {
+		pub, err := crypto.ParsePublicKeyBase64(pubB64)
+		if err != nil {
+			return errResult(fmt.Errorf("invalid COORD_OPERATOR_PUB: %w", err))
+		}
+		polCfg.OperatorPub = pub
+	}
+	pol, err := policy.New(s.store, polCfg)
+	if err != nil {
+		return errResult(fmt.Errorf("init policy engine: %w", err))
+	}
+	if _, err := pol.ResolveDecision(ctx, policy.ResolveDecisionRequest{
+		DecisionID:           strings.TrimSpace(args.DecisionID),
+		Status:               strings.TrimSpace(args.Verdict),
+		ExpectedDiffTreeHash: strings.TrimSpace(args.ExpectedDiffTreeHash),
+		Note:                 strings.TrimSpace(args.Note),
+		LocalHumanUI:         true,
+	}); err != nil {
+		return errResult(fmt.Errorf("resolve decision failed: %w", err))
+	}
+	snap, err := s.buildBoardSnapshot(ctx, "", "", args.IncludeDone)
+	if err != nil {
+		return errResult(fmt.Errorf("refresh board failed: %w", err))
+	}
+	return boardResult(snap)
+}
+
+func (s *server) toolAppSetKillSwitch(ctx context.Context, args appSetKillSwitchArgs) callToolResult {
+	if args.Level < 0 || args.Level > 3 {
+		return errResult(errors.New("level must be 0, 1, 2, or 3"))
+	}
+	if args.Level == 0 {
+		return errResult(errors.New("clearing kill switch to level 0 requires operator Ed25519 signature via `coord-broker unkill --operator-pub <B64> --sig <B64> --nonce <N> --epoch <E>`"))
+	}
+	pol, err := policy.New(s.store, policy.Config{})
+	if err != nil {
+		return errResult(fmt.Errorf("init policy engine: %w", err))
+	}
+	if _, err := pol.TriggerKill(ctx, args.Level, strings.TrimSpace(args.Reason), "control-room"); err != nil {
+		return errResult(fmt.Errorf("trigger kill switch failed: %w", err))
+	}
+	snap, err := s.buildBoardSnapshot(ctx, "", "", args.IncludeDone)
+	if err != nil {
+		return errResult(fmt.Errorf("refresh board failed: %w", err))
+	}
+	return boardResult(snap)
+}
+
+func (s *server) toolAppBudgetStatus(ctx context.Context, _ appBudgetStatusArgs) callToolResult {
+	pol, err := policy.New(s.store, policy.Config{})
+	if err != nil {
+		return errResult(fmt.Errorf("init policy engine: %w", err))
+	}
+	ks, err := pol.GetKillState(ctx)
+	if err != nil {
+		return errResult(fmt.Errorf("read kill switch: %w", err))
+	}
+	budgets := s.listAutonomyBudgets(ctx)
+	if budgets == nil {
+		budgets = []model.AutonomyBudget{}
+	}
+	return jsonResult(appBudgetStatusOutput{
+		KillSwitch: ks,
+		Budgets:    budgets,
+	})
+}
+
+func (s *server) toolAppDiffTimeline(ctx context.Context, args appDiffTimelineArgs) callToolResult {
+	jobID := strings.TrimSpace(args.JobID)
+	if jobID == "" {
+		return errResult(errors.New("job_id is required"))
+	}
+	entries := make([]diffTimelineEntry, 0)
+
+	// Check healing_jobs matching job_id.
+	if rows, err := s.store.DB().QueryContext(ctx,
+		`SELECT job_id, state, service, tier, head_sha, updated_at FROM healing_jobs WHERE job_id = ?`, jobID); err == nil {
+		for rows.Next() {
+			var id, state, svc, tier, sha, ts string
+			if rows.Scan(&id, &state, &svc, &tier, &sha, &ts) == nil {
+				entries = append(entries, diffTimelineEntry{
+					Kind:      "healing_job",
+					ID:        id,
+					Summary:   fmt.Sprintf("service=%s tier=%s head=%s", svc, tier, sha),
+					State:     state,
+					Timestamp: ts,
+				})
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// Check ship_events matching item_id or train_id.
+	if rows, err := s.store.DB().QueryContext(ctx,
+		`SELECT seq, event_type, item_id, train_id, created_at FROM ship_events WHERE item_id = ? OR train_id = ? ORDER BY seq ASC LIMIT 50`, jobID, jobID); err == nil {
+		for rows.Next() {
+			var seq int64
+			var evType, itemID, trainID, ts string
+			if rows.Scan(&seq, &evType, &itemID, &trainID, &ts) == nil {
+				entries = append(entries, diffTimelineEntry{
+					Kind:      "ship_event",
+					ID:        fmt.Sprintf("ev-%d", seq),
+					Summary:   fmt.Sprintf("%s item=%s train=%s", evType, itemID, trainID),
+					Timestamp: ts,
+				})
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// Check checkpoints matching session_id or ckpt_id.
+	if rows, err := s.store.DB().QueryContext(ctx,
+		`SELECT ckpt_id, kind, trigger_tool, health_state, git_head_sha, created_at FROM checkpoints WHERE session_id = ? OR ckpt_id = ? ORDER BY created_at DESC LIMIT 30`, jobID, jobID); err == nil {
+		for rows.Next() {
+			var cid, kind, tool, health, sha, ts string
+			if rows.Scan(&cid, &kind, &tool, &health, &sha, &ts) == nil {
+				entries = append(entries, diffTimelineEntry{
+					Kind:      "checkpoint",
+					ID:        cid,
+					Summary:   fmt.Sprintf("kind=%s tool=%s head=%s", kind, tool, sha),
+					State:     health,
+					Timestamp: ts,
+				})
+			}
+		}
+		_ = rows.Close()
+	}
+
+	return jsonResult(appDiffTimelineOutput{
+		JobID:   jobID,
+		Entries: entries,
+	})
+}
+
+func (s *server) listAutonomyBudgets(ctx context.Context) []model.AutonomyBudget {
+	rows, err := s.store.DB().QueryContext(ctx,
+		`SELECT scope, auto_prs_hour, max_auto_prs_hour, auto_deploys_l1_day, auto_deploys_l2_day, tokens_used_day, max_tokens_day, active_healers, max_active_healers, window_reset_at
+		 FROM autonomy_budgets ORDER BY scope ASC`)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+	var out []model.AutonomyBudget
+	for rows.Next() {
+		var b model.AutonomyBudget
+		var resetRaw string
+		if err := rows.Scan(&b.Scope, &b.AutoPRsHour, &b.MaxAutoPRsHour, &b.AutoDeploysL1Day, &b.AutoDeploysL2Day, &b.TokensUsedDay, &b.MaxTokensDay, &b.ActiveHealers, &b.MaxActiveHealers, &resetRaw); err != nil {
+			continue
+		}
+		if t, tErr := time.Parse(time.RFC3339Nano, resetRaw); tErr == nil {
+			b.WindowResetAt = t.UTC()
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+func (s *server) listShipItems(ctx context.Context, repoRoot string, limit int) []model.ShipItem {
+	if limit <= 0 {
+		limit = 40
+	}
+	query := `SELECT item_id, repo_root, session_id, branch, pinned_sha, state, priority, train_id, ejection_count, enqueued_at, updated_at FROM ship_items`
+	var args []any
+	if strings.TrimSpace(repoRoot) != "" {
+		query += ` WHERE repo_root = ?`
+		args = append(args, strings.TrimSpace(repoRoot))
+	}
+	query += ` ORDER BY updated_at DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.store.DB().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+	var out []model.ShipItem
+	for rows.Next() {
+		var it model.ShipItem
+		var enqRaw, updRaw string
+		if err := rows.Scan(&it.ItemID, &it.RepoRoot, &it.SessionID, &it.Branch, &it.PinnedSHA, &it.State, &it.Priority, &it.TrainID, &it.EjectionCount, &enqRaw, &updRaw); err != nil {
+			continue
+		}
+		if t, tErr := time.Parse(time.RFC3339Nano, enqRaw); tErr == nil {
+			it.EnqueuedAt = t.UTC()
+		}
+		if t, tErr := time.Parse(time.RFC3339Nano, updRaw); tErr == nil {
+			it.UpdatedAt = t.UTC()
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+func (s *server) listHealingJobs(ctx context.Context, limit int) []model.HealingJob {
+	if limit <= 0 {
+		limit = 40
+	}
+	rows, err := s.store.DB().QueryContext(ctx,
+		`SELECT job_id, incident_id, fingerprint, repo_uid, service, tier, state, retry_count, spawn_depth, created_at, updated_at
+		 FROM healing_jobs ORDER BY updated_at DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+	var out []model.HealingJob
+	for rows.Next() {
+		var hj model.HealingJob
+		var cRaw, uRaw string
+		if err := rows.Scan(&hj.JobID, &hj.IncidentID, &hj.Fingerprint, &hj.RepoUID, &hj.Service, &hj.Tier, &hj.State, &hj.RetryCount, &hj.SpawnDepth, &cRaw, &uRaw); err != nil {
+			continue
+		}
+		if t, tErr := time.Parse(time.RFC3339Nano, cRaw); tErr == nil {
+			hj.CreatedAt = t.UTC()
+		}
+		if t, tErr := time.Parse(time.RFC3339Nano, uRaw); tErr == nil {
+			hj.UpdatedAt = t.UTC()
+		}
+		out = append(out, hj)
+	}
+	return out
 }

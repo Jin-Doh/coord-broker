@@ -697,6 +697,25 @@ func (s *Store) CommitCoordination(req CommitRequest) (model.CoordThread, error)
 		}
 
 		if req.Agreed {
+			// V1 fix: require 2-party participation before committing agreement (no self-rubber-stamp).
+			rounds, rErr := loadRoundsLocked(ctx, conn, req.ThreadID)
+			if rErr != nil {
+				return rErr
+			}
+			var sawInit, sawTarget bool
+			for _, r := range rounds {
+				if r.SenderSession == tr.thread.InitiatorSession {
+					sawInit = true
+				}
+				if r.SenderSession == tr.thread.TargetSession {
+					sawTarget = true
+				}
+			}
+			if !sawInit || !sawTarget {
+				return fmt.Errorf("cannot commit agreement on thread %s: both %s and %s must post a round first",
+					req.ThreadID, tr.thread.InitiatorSession, tr.thread.TargetSession)
+			}
+
 			if _, err := conn.ExecContext(ctx, `
 				UPDATE coord_threads SET status = ?, updated_at = ? WHERE thread_id = ?`,
 				model.ThreadAgreed, nowStr, req.ThreadID,
@@ -910,4 +929,32 @@ func (s *Store) ListRecentThreads(repoRoot string, limit int) ([]model.CoordThre
 		out = []model.CoordThread{}
 	}
 	return out, nil
+}
+
+// AgreedCoordinationTTL bounds how long an agreed coordination thread grants edit overlap allowance (V1 fix).
+const AgreedCoordinationTTL = 4 * time.Hour
+
+// HasAgreedCoordination reports whether sessionA and sessionB have a recent (within TTL)
+// 2-party agreed coordination thread in repoRoot (or with empty repo_root).
+func (s *Store) HasAgreedCoordination(sessionA, sessionB, repoRoot string) (bool, error) {
+	a := strings.TrimSpace(sessionA)
+	b := strings.TrimSpace(sessionB)
+	repo := strings.TrimSpace(repoRoot)
+	if a == "" || b == "" {
+		return false, nil
+	}
+	cutoff := formatTime(time.Now().UTC().Add(-AgreedCoordinationTTL))
+	var count int
+	err := s.db.QueryRow(`
+		SELECT COUNT(1) FROM coord_threads
+		WHERE status = ?
+		  AND updated_at >= ?
+		  AND ((initiator_session = ? AND target_session = ?) OR (initiator_session = ? AND target_session = ?))
+		  AND (repo_root = ? OR repo_root = '' OR ? = '')`,
+		model.ThreadAgreed, cutoff, a, b, b, a, repo, repo,
+	).Scan(&count)
+	if err != nil {
+		return false, fmt.Errorf("check agreed coordination %s/%s: %w", a, b, err)
+	}
+	return count > 0, nil
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Jin-Doh/coord-broker/internal/model"
+	"github.com/Jin-Doh/coord-broker/internal/policy"
 	"github.com/Jin-Doh/coord-broker/internal/store"
 )
 
@@ -82,8 +83,8 @@ func TestInitializeAndListTools(t *testing.T) {
 	if err := json.Unmarshal(rawList, &listRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(listRes.Tools) != 17 {
-		t.Fatalf("expected 17 tools (9 model + 1 open_board + 7 app-only), got %d", len(listRes.Tools))
+	if len(listRes.Tools) != 21 {
+		t.Fatalf("expected 21 tools (9 model + 1 open_board + 11 app-only), got %d", len(listRes.Tools))
 	}
 	for _, tool := range listRes.Tools {
 		if tool.InputSchema.AdditionalProperties {
@@ -359,5 +360,75 @@ func TestBoardResourcesAndAppTools(t *testing.T) {
 	})
 	if pruneTR := decodeToolResult(t, pruneResps[0]); pruneTR.IsError {
 		t.Fatalf("coord_app_prune_stale failed: %+v", pruneTR)
+	}
+}
+
+func TestKernelToolsAndBoardSnapshot(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "kernel-mcp.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	pol, err := policy.New(st, policy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, err := pol.CreateDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      "repo-abc",
+		JobID:        "job-42",
+		DiffTreeHash: "deadbeef",
+		Title:        "Approve deploy",
+		Evidence:     json.RawMessage(`{"summary":"ready"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"coord_app_snapshot","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coord_app_resolve_decision","arguments":{"decision_id":"` + card.DecisionID + `","verdict":"rejected","expected_diff_tree_hash":"deadbeef","note":"nope"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"coord_app_set_kill_switch","arguments":{"level":1,"reason":"pause test"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"coord_app_set_kill_switch","arguments":{"level":0,"reason":"try clear"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"coord_app_budget_status","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"coord_app_diff_timeline","arguments":{"job_id":"job-42"}}}`,
+	})
+	if len(resps) != 6 {
+		t.Fatalf("expected 6 responses, got %d", len(resps))
+	}
+
+	snapTR := decodeToolResult(t, resps[0])
+	if snapTR.IsError {
+		t.Fatalf("coord_app_snapshot failed: %+v", snapTR)
+	}
+	snapRaw, _ := json.Marshal(snapTR.StructuredContent)
+	var snap boardSnapshot
+	if err := json.Unmarshal(snapRaw, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.KillSwitch == nil || snap.KillSwitch.Level != 0 {
+		t.Fatalf("expected kill_switch level 0, got %+v", snap.KillSwitch)
+	}
+	if len(snap.Decisions) != 1 || snap.Decisions[0].DecisionID != card.DecisionID {
+		t.Fatalf("expected 1 pending decision in snapshot, got %+v", snap.Decisions)
+	}
+
+	if tr := decodeToolResult(t, resps[1]); tr.IsError {
+		t.Fatalf("coord_app_resolve_decision failed: %+v", tr)
+	}
+	if tr := decodeToolResult(t, resps[2]); tr.IsError {
+		t.Fatalf("coord_app_set_kill_switch(1) failed: %+v", tr)
+	}
+	if tr := decodeToolResult(t, resps[3]); !tr.IsError {
+		t.Fatalf("expected coord_app_set_kill_switch(0) rejected without Ed25519 signature, got %+v", tr)
+	}
+	if tr := decodeToolResult(t, resps[4]); tr.IsError || !strings.Contains(tr.Content[0].Text, `"level":1`) {
+		t.Fatalf("coord_app_budget_status unexpected: %+v", tr)
+	}
+	if tr := decodeToolResult(t, resps[5]); tr.IsError {
+		t.Fatalf("coord_app_diff_timeline failed: %+v", tr)
 	}
 }

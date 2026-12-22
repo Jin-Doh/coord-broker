@@ -341,12 +341,18 @@ func InspectRepo(ctx context.Context, st *store.Store, repoRoot string, includeD
 	}
 
 	reconciled := make([]model.ReconciledSession, 0)
+	now := time.Now().UTC()
+	stalledAfter := StalledThreshold()
 	for _, sess := range allSessions {
 		if canonicalPath(sess.RepoRoot) != canonRoot {
 			continue
 		}
+		stalled, stalledReason, idleSec := EvaluateSessionStalled(sess, now, stalledAfter)
 		rs := model.ReconciledSession{
-			Session: sess,
+			Session:       sess,
+			Stalled:       stalled,
+			StalledReason: stalledReason,
+			IdleSeconds:   idleSec,
 		}
 		if snap, ok := wtByPath[canonicalPath(sess.WorktreePath)]; ok {
 			snapCopy := *snap
@@ -381,11 +387,11 @@ func InspectRepo(ctx context.Context, st *store.Store, repoRoot string, includeD
 			wtJ := canonicalPath(reconciled[j].Session.WorktreePath)
 			diffWorktrees := wtI != "" && wtJ != "" && wtI != wtJ
 
-			pathsI := reconciled[i].Session.ClaimedPaths
-			pathsJ := reconciled[j].Session.ClaimedPaths
+			pathsI := append(append([]string(nil), reconciled[i].Session.ClaimedPaths...), reconciled[i].Session.TouchedPaths...)
+			pathsJ := append(append([]string(nil), reconciled[j].Session.ClaimedPaths...), reconciled[j].Session.TouchedPaths...)
 			if diffWorktrees {
-				pathsI = append(append([]string(nil), pathsI...), reconciled[i].UnclaimedFiles...)
-				pathsJ = append(append([]string(nil), pathsJ...), reconciled[j].UnclaimedFiles...)
+				pathsI = append(pathsI, reconciled[i].UnclaimedFiles...)
+				pathsJ = append(pathsJ, reconciled[j].UnclaimedFiles...)
 			}
 
 			var overlapPaths []string
@@ -441,4 +447,61 @@ func InspectRepo(ctx context.Context, st *store.Store, repoRoot string, includeD
 	}
 
 	return reconciled, snapshots, nil
+}
+
+// CheckWorktreePathModified reports whether relPath has uncommitted changes or commits ahead of origin/main
+// in wtPath. Uses a short timeout (400ms) for fast PreToolUse hook execution.
+func CheckWorktreePathModified(ctx context.Context, wtPath, relPath string) bool {
+	wtPath = strings.TrimSpace(wtPath)
+	rel := normalizeRelPath(relPath)
+	if wtPath == "" || rel == "" {
+		return false
+	}
+	gctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	if out, err := runGit(gctx, wtPath, "status", "--porcelain", "--", rel); err == nil && len(bytes.TrimSpace(out)) > 0 {
+		return true
+	}
+	if out, err := runGit(gctx, wtPath, "diff", "--name-only", "origin/main...HEAD", "--", rel); err == nil && len(bytes.TrimSpace(out)) > 0 {
+		return true
+	}
+	return false
+}
+
+// ListWorktreeChangedFiles returns unique sorted dirty and branch-diff files (relative to origin/main) in wtPath.
+func ListWorktreeChangedFiles(ctx context.Context, wtPath string) []string {
+	wtPath = strings.TrimSpace(wtPath)
+	if wtPath == "" {
+		return nil
+	}
+	gctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	var combined []string
+	if dirty, err := queryDirtyFiles(gctx, wtPath); err == nil {
+		combined = append(combined, dirty...)
+	}
+	combined = append(combined, queryBranchDiffFiles(gctx, wtPath)...)
+	return uniqueSorted(combined)
+}
+
+// ListWorktreeDirtyFiles returns unique sorted uncommitted (staged, unstaged, untracked) files in wtPath.
+func ListWorktreeDirtyFiles(ctx context.Context, wtPath string) ([]string, error) {
+	wtPath = strings.TrimSpace(wtPath)
+	if wtPath == "" {
+		return nil, nil
+	}
+	gctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return queryDirtyFiles(gctx, wtPath)
+}
+
+// ListWorktreeBranchDiffFiles returns unique sorted files changed in origin/main...HEAD for wtPath.
+func ListWorktreeBranchDiffFiles(ctx context.Context, wtPath string) []string {
+	wtPath = strings.TrimSpace(wtPath)
+	if wtPath == "" {
+		return nil
+	}
+	gctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return queryBranchDiffFiles(gctx, wtPath)
 }

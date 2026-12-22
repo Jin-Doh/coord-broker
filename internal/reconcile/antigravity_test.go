@@ -83,19 +83,78 @@ func TestReconcileAntigravitySessions(t *testing.T) {
 	defer srv.Close()
 
 	pruned, enriched := ReconcileAntigravitySessions(context.Background(), st, srv.URL, "tok-1", 20*time.Minute)
-	if pruned != 3 || enriched != 2 {
-		t.Fatalf("expected pruned=3 enriched=2, got pruned=%d enriched=%d", pruned, enriched)
+	// V8 fix: single 404 on top-gone must NOT immediately prune (only sub-idle + top-arch = 2).
+	if pruned != 2 || enriched != 2 {
+		t.Fatalf("expected pruned=2 enriched=2 (top-gone protected from single 404), got pruned=%d enriched=%d", pruned, enriched)
 	}
 
 	active, err := st.ListActiveSessions("", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(active) != 2 {
-		t.Fatalf("expected 2 active sessions, got %+v", active)
+	if len(active) != 3 {
+		t.Fatalf("expected 3 active sessions (top-gone kept after 1st 404), got %+v", active)
 	}
 	top, err := st.GetSession("top-live")
 	if err != nil || top.Title != "Main Feature Work" {
 		t.Fatalf("expected enriched title on top-live, got %+v err=%v", top, err)
+	}
+	if top.RunState != "RUN_STATE_RUNNING" {
+		t.Fatalf("expected RunState persisted on top-live, got %q", top.RunState)
+	}
+}
+
+func TestEvaluateSessionStalled(t *testing.T) {
+	now := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+	old := now.Add(-30 * time.Minute)
+	recent := now.Add(-2 * time.Minute)
+
+	cases := []struct {
+		name        string
+		sess        model.SessionRecord
+		wantStalled bool
+	}{
+		{
+			name:        "done never stalled",
+			sess:        model.SessionRecord{Status: model.StatusDone, RunState: "RUN_STATE_IDLE", HeartbeatAt: old},
+			wantStalled: false,
+		},
+		{
+			name:        "running never stalled",
+			sess:        model.SessionRecord{Status: model.StatusImplementing, RunState: "RUN_STATE_RUNNING", HeartbeatAt: old},
+			wantStalled: false,
+		},
+		{
+			name:        "idle implementing past threshold is stalled",
+			sess:        model.SessionRecord{Status: model.StatusImplementing, RunState: "RUN_STATE_IDLE", HeartbeatAt: old, LastActiveAt: &old},
+			wantStalled: true,
+		},
+		{
+			name:        "idle implementing recent is not stalled",
+			sess:        model.SessionRecord{Status: model.StatusImplementing, RunState: "RUN_STATE_IDLE", HeartbeatAt: recent},
+			wantStalled: false,
+		},
+		{
+			name:        "idle analyzing with pending external past threshold is stalled",
+			sess:        model.SessionRecord{Status: model.StatusAnalyzing, RunState: "RUN_STATE_IDLE", HeartbeatAt: old, PendingExternal: &model.PendingExternal{Kind: "gitlab-pipeline", Ref: "123"}},
+			wantStalled: true,
+		},
+		{
+			name:        "no run_state past 2x threshold is stalled",
+			sess:        model.SessionRecord{Status: model.StatusImplementing, HeartbeatAt: now.Add(-35 * time.Minute)},
+			wantStalled: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stalled, reason, idleSec := EvaluateSessionStalled(tc.sess, now, 15*time.Minute)
+			if stalled != tc.wantStalled {
+				t.Fatalf("stalled=%v (reason=%q, idle=%ds), want %v", stalled, reason, idleSec, tc.wantStalled)
+			}
+			if stalled && reason == "" {
+				t.Fatalf("expected non-empty stalled reason")
+			}
+		})
 	}
 }

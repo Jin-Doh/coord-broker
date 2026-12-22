@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Jin-Doh/coord-broker/internal/model"
@@ -14,9 +16,39 @@ import (
 )
 
 const (
-	agTotalTimeout = 1500 * time.Millisecond
-	agCallTimeout  = 400 * time.Millisecond
+	agTotalTimeout        = 1500 * time.Millisecond
+	agCallTimeout         = 400 * time.Millisecond
+	agNotFoundStrikeLimit = 3
 )
+
+type agNotFoundStrike struct {
+	count     int
+	firstSeen time.Time
+}
+
+var (
+	agNotFoundMu      sync.Mutex
+	agNotFoundStrikes = map[string]agNotFoundStrike{}
+)
+
+func recordNotFoundStrike(convID string, now time.Time) bool {
+	agNotFoundMu.Lock()
+	defer agNotFoundMu.Unlock()
+	st, ok := agNotFoundStrikes[convID]
+	if !ok {
+		agNotFoundStrikes[convID] = agNotFoundStrike{count: 1, firstSeen: now}
+		return false
+	}
+	st.count++
+	agNotFoundStrikes[convID] = st
+	return st.count >= agNotFoundStrikeLimit && now.Sub(st.firstSeen) >= 90*time.Second
+}
+
+func clearNotFoundStrike(convID string) {
+	agNotFoundMu.Lock()
+	defer agNotFoundMu.Unlock()
+	delete(agNotFoundStrikes, convID)
+}
 
 type agGetConvRequest struct {
 	ConversationID string `json:"conversationId"`
@@ -136,11 +168,24 @@ func ReconcileAntigravitySessions(ctx context.Context, st *store.Store, lsAddr, 
 					continue
 				}
 				if notFound {
+					// V8 fix: never prune on a single 404 (LS restart or remote host session).
+					localHost, _ := os.Hostname()
+					if sess.HostID != "" && localHost != "" && sess.HostID != localHost {
+						continue
+					}
+					if now.Sub(sess.HeartbeatAt) <= 120*time.Second {
+						continue
+					}
+					if !recordNotFoundStrike(sess.SessionID, now) {
+						continue
+					}
+					clearNotFoundStrike(sess.SessionID)
 					if _, doneErr := st.MarkSessionDone(sess.SessionID); doneErr == nil {
 						pruned++
 					}
 					continue
 				}
+				clearNotFoundStrike(sess.SessionID)
 				if conv.Annotations.Archived {
 					if _, doneErr := st.MarkSessionDone(sess.SessionID); doneErr == nil {
 						pruned++
@@ -155,17 +200,18 @@ func ReconcileAntigravitySessions(ctx context.Context, st *store.Store, lsAddr, 
 				}
 
 				_, holdsLock := lockedOwners[sess.SessionID]
+				lastActive := sess.HeartbeatAt
+				if t, pErr := time.Parse(time.RFC3339Nano, conv.State.UpdateTime); pErr == nil && t.After(lastActive) {
+					lastActive = t.UTC()
+				}
 				if staleIdleAfter > 0 &&
 					conv.State.RunState == "RUN_STATE_IDLE" &&
 					sess.Status == model.StatusAnalyzing &&
 					len(sess.ClaimedPaths) == 0 &&
+					len(sess.TouchedPaths) == 0 &&
 					len(sess.ClaimedResources) == 0 &&
 					sess.PendingExternal == nil &&
 					!holdsLock {
-					lastActive := sess.HeartbeatAt
-					if t, pErr := time.Parse(time.RFC3339Nano, conv.State.UpdateTime); pErr == nil && t.After(lastActive) {
-						lastActive = t.UTC()
-					}
 					if now.Sub(lastActive) >= staleIdleAfter {
 						if _, doneErr := st.MarkSessionDone(sess.SessionID); doneErr == nil {
 							pruned++
@@ -175,10 +221,13 @@ func ReconcileAntigravitySessions(ctx context.Context, st *store.Store, lsAddr, 
 				}
 
 				title := firstNonEmpty(conv.Annotations.Title, conv.State.Summary)
-				if title != "" && title != sess.Title {
-					if err := st.SetSessionTitle(sess.SessionID, title); err == nil {
-						enriched++
-					}
+				titleChanged := title != "" && title != sess.Title
+				updateTitle := ""
+				if titleChanged {
+					updateTitle = title
+				}
+				if err := st.UpdateSessionRuntimeState(sess.SessionID, updateTitle, conv.State.RunState, lastActive); err == nil && titleChanged {
+					enriched++
 				}
 			}
 		}

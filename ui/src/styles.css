@@ -626,7 +626,7 @@ html, body {
 /* Unified 1px hairline metric frame */
 .metric-frame {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   border-radius: var(--radius-md);
   background: var(--surface-0);
   box-shadow: inset 0 0 0 1px var(--inner-line);
@@ -1236,10 +1236,519 @@ details.disclosure[open] summary::before { transform: rotate(90deg); }
     gap: 16px;
   }
   .section-block[data-hidden-narrow="true"] { display: flex !important; }
+  .kernel-stack[data-hidden-narrow="true"] { display: flex !important; }
 }
 
 @container board (max-width: 719px) {
   .section-block[data-hidden-narrow="true"] { display: none; }
+  .kernel-stack[data-hidden-narrow="true"] { display: none; }
+}
+
+/* =========================================================
+   Phase 0-3 OS Kernel Control Room Additions
+   ========================================================= */
+
+/* Top Global Kill Switch Bar */
+.ks-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  padding: 7px 11px;
+  border-radius: var(--radius-lg);
+  background: var(--surface-1);
+  box-shadow: inset 0 0 0 1px var(--mint-line);
+  min-width: 0;
+}
+.ks-bar.is-l1,
+.ks-bar.is-l2 {
+  background: var(--amber-bg);
+  box-shadow: inset 0 0 0 1px var(--amber-line);
+}
+.ks-bar.is-l3,
+.ks-bar.is-safe-halt {
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      transparent,
+      transparent 10px,
+      var(--hazard-stripe) 10px,
+      var(--hazard-stripe) 18px
+    ),
+    var(--coral-bg);
+  box-shadow: inset 0 0 0 1px var(--coral-line);
+}
+.ks-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.ks-state-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+.ks-state-badge.nominal {
+  background: var(--mint-bg);
+  color: var(--mint-ink);
+  box-shadow: inset 0 0 0 1px var(--mint-line);
+}
+.ks-state-badge.l1,
+.ks-state-badge.l2 {
+  background: var(--amber-bg);
+  color: var(--amber-ink);
+  box-shadow: inset 0 0 0 1px var(--amber-line);
+}
+.ks-state-badge.l3,
+.ks-state-badge.safe-halt {
+  background: var(--coral-bg);
+  color: var(--coral-ink);
+  box-shadow: inset 0 0 0 1px var(--coral-line);
+}
+.ks-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .board-shell[data-motion="running"] .ks-state-badge.l3 .ks-dot,
+  .board-shell[data-motion="running"] .ks-state-badge.safe-halt .ks-dot {
+    animation: beacon-pulse 1.4s ease-in-out infinite;
+  }
+}
+.ks-epoch {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ink-2);
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--surface-0);
+  box-shadow: inset 0 0 0 1px var(--inner-line);
+  font-variant-numeric: tabular-nums;
+}
+.ks-reason {
+  font-size: 11px;
+  color: var(--ink-2);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ks-budgets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.ks-pill {
+  appearance: none;
+  border: none;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-2);
+  background: var(--surface-0);
+  box-shadow: inset 0 0 0 1px var(--inner-line);
+  border-radius: 99px;
+  padding: 2px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 0.14s var(--snap), color 0.14s var(--snap), box-shadow 0.14s var(--snap);
+}
+.ks-pill:hover {
+  background: var(--surface-2);
+  color: var(--ink-1);
+  box-shadow: inset 0 0 0 1px var(--inner-line-hover);
+}
+.ks-pill.is-warn {
+  background: var(--amber-bg);
+  color: var(--amber-ink);
+  box-shadow: inset 0 0 0 1px var(--amber-line);
+}
+.ks-pill.is-alert {
+  background: var(--coral-bg);
+  color: var(--coral-ink);
+  box-shadow: inset 0 0 0 1px var(--coral-line);
+}
+.ks-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* Kernel Action Buttons */
+.btn-mint,
+.btn-amber {
+  appearance: none;
+  border: none;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 9px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: background-color 0.14s var(--snap), color 0.14s var(--snap), box-shadow 0.14s var(--snap);
+}
+.btn-mint {
+  background: var(--mint-bg);
+  color: var(--mint-ink);
+  box-shadow: inset 0 0 0 1px var(--mint-line);
+}
+.btn-mint:hover {
+  background: light-dark(#ccf2ec, rgba(45, 212, 191, 0.22));
+}
+.btn-amber {
+  background: var(--amber-bg);
+  color: var(--amber-ink);
+  box-shadow: inset 0 0 0 1px var(--amber-line);
+}
+.btn-amber:hover {
+  background: light-dark(#fdecc8, rgba(251, 191, 36, 0.22));
+}
+.btn-mint:disabled,
+.btn-amber:disabled,
+.btn-danger:disabled,
+.ks-pill:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.btn-mint:focus-visible,
+.btn-amber:focus-visible,
+.ks-pill:focus-visible,
+.telemetry-toggle:focus-visible,
+.timeline-range:focus-visible,
+.hash-chip:focus-visible {
+  outline: 2px solid var(--cta-bg);
+  outline-offset: 2px;
+}
+
+/* Primary Decision Queue */
+.decision-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.decision-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.decision-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.decision-card {
+  gap: 8px;
+  box-shadow: inset 0 0 0 1px var(--amber-line), var(--shadow-elev);
+}
+.decision-card.is-l3 {
+  box-shadow: inset 0 0 0 1px var(--coral-line), var(--shadow-elev);
+  background-image:
+    linear-gradient(var(--tick-alert), var(--tick-alert)),
+    linear-gradient(var(--tick-alert), var(--tick-alert)),
+    linear-gradient(var(--tick-alert), var(--tick-alert)),
+    linear-gradient(var(--tick-alert), var(--tick-alert)),
+    linear-gradient(var(--tick-alert), var(--tick-alert)),
+    linear-gradient(var(--tick-alert), var(--tick-alert)),
+    linear-gradient(var(--tick-alert), var(--tick-alert)),
+    linear-gradient(var(--tick-alert), var(--tick-alert));
+  background-repeat: no-repeat;
+  background-size: 9px 1.5px, 1.5px 9px, 9px 1.5px, 1.5px 9px, 9px 1.5px, 1.5px 9px, 9px 1.5px, 1.5px 9px;
+  background-position: 0 0, 0 0, 100% 0, 100% 0, 0 100%, 0 100%, 100% 100%, 100% 100%;
+}
+.decision-card.is-resolved {
+  opacity: 0.78;
+  box-shadow: inset 0 0 0 1px var(--inner-line);
+  background-image: none;
+}
+.decision-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-1);
+  line-height: 1.38;
+  overflow-wrap: anywhere;
+}
+.hash-chip {
+  appearance: none;
+  border: none;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-2);
+  background: var(--surface-0);
+  box-shadow: inset 0 0 0 1px var(--inner-line);
+  padding: 1px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s var(--snap), color 0.14s var(--snap);
+}
+.hash-chip:hover {
+  background: var(--sky-bg);
+  color: var(--sky-ink);
+  box-shadow: inset 0 0 0 1px var(--sky-line);
+}
+.decision-evidence {
+  padding: 7px 9px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--inner-line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.evidence-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.evidence-kv {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.evidence-key {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+.evidence-val {
+  color: var(--ink-1);
+  overflow-wrap: anywhere;
+  min-width: 0;
+  flex: 1 1 140px;
+}
+.decision-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--inner-line);
+}
+.decision-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.decision-note-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Diff Time-Machine Scrubber */
+.timeline-panel {
+  padding: 9px 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-0);
+  box-shadow: inset 0 0 0 1px var(--sky-line);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.timeline-controls {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.timeline-range {
+  flex: 1 1 auto;
+  min-width: 80px;
+  cursor: pointer;
+}
+.timeline-counter {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--sky-ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.timeline-frame-card {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+  box-shadow: inset 0 0 0 1px var(--inner-line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.empty-state.is-calm {
+  border-style: solid;
+  border-color: var(--mint-line);
+  background: var(--mint-bg);
+  color: var(--mint-ink);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-weight: 600;
+}
+.calm-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+/* Collapsible Mesh Telemetry Drawer */
+.telemetry-drawer {
+  border-radius: var(--radius-lg);
+  background: var(--surface-1);
+  box-shadow: inset 0 0 0 1px var(--inner-line);
+  overflow: hidden;
+}
+.telemetry-drawer.has-attention {
+  box-shadow: inset 0 0 0 1px var(--amber-line);
+}
+.telemetry-toggle {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  width: 100%;
+  padding: 10px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.14s var(--snap);
+}
+.telemetry-toggle:hover {
+  background: var(--surface-2);
+}
+.telemetry-title-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.telemetry-chev {
+  font-size: 11px;
+  color: var(--ink-3);
+  transition: transform 0.16s var(--snap);
+  display: inline-block;
+}
+.telemetry-drawer.is-open .telemetry-chev {
+  transform: rotate(90deg);
+}
+.telemetry-title-left h2 {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--ink-1);
+  white-space: nowrap;
+}
+.telemetry-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.telemetry-chip {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-2);
+  background: var(--surface-0);
+  box-shadow: inset 0 0 0 1px var(--inner-line);
+  padding: 1px 6px;
+  border-radius: 99px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.telemetry-chip.is-warn {
+  background: var(--amber-bg);
+  color: var(--amber-ink);
+  box-shadow: inset 0 0 0 1px var(--amber-line);
+}
+.telemetry-chip.is-alert {
+  background: var(--coral-bg);
+  color: var(--coral-ink);
+  box-shadow: inset 0 0 0 1px var(--coral-line);
+}
+.telemetry-body {
+  padding: 12px;
+  border-top: 1px solid var(--inner-line);
+  background: var(--surface-0);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Kernel Telemetry Stack (Ship Train, Invariants, Healing) */
+.kernel-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.kernel-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.kernel-row-card {
+  padding: 8px 10px;
+  gap: 5px;
+}
+.kernel-metrics {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+@container board (max-width: 520px) {
+  .metric-frame {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .metric-num { font-size: 15px; }
+  .metric-lbl { font-size: 9px; }
+  .ks-reason { max-width: 100%; }
+  .telemetry-body { padding: 10px 8px; }
 }
 
 @supports not (container-type: inline-size) {

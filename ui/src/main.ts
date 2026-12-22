@@ -37,9 +37,12 @@ interface SessionRecord {
   status: string;
   summary: string;
   claimed_paths: string[];
+  touched_paths?: string[];
   claimed_resources: string[];
   delegated_issues: DelegatedIssue[];
   pending_external?: PendingExternal;
+  run_state?: string;
+  last_active_at?: string;
   updated_at: string;
   heartbeat_at: string;
 }
@@ -65,6 +68,9 @@ interface ReconciledSession {
   worktree?: WorktreeSnapshot;
   unclaimed_files?: string[];
   conflicts?: ConflictInfo[];
+  stalled?: boolean;
+  stalled_reason?: string;
+  idle_seconds?: number;
 }
 interface CoordRound {
   thread_id: string;
@@ -114,6 +120,7 @@ interface OverseerNote {
 interface BoardSummary {
   active_sessions: number;
   total_sessions: number;
+  stalled_sessions?: number;
   conflict_pairs: number;
   merge_conflicts: number;
   open_threads: number;
@@ -121,6 +128,77 @@ interface BoardSummary {
   active_locks: number;
   behind_sessions: number;
   pending_handoffs: number;
+}
+interface DecisionCard {
+  decision_id: string;
+  kind: string;
+  tier: string;
+  repo_uid: string;
+  session_id?: string;
+  job_id?: string;
+  head_sha?: string;
+  diff_tree_hash?: string;
+  title: string;
+  evidence?: unknown;
+  status: string;
+  note?: string;
+  created_at: string;
+  resolved_at?: string;
+}
+interface KillSwitchState {
+  level: number;
+  kill_epoch: number;
+  safe_halt: boolean;
+  reason?: string;
+  updated_by?: string;
+  updated_at: string;
+}
+interface AutonomyBudget {
+  scope: string;
+  auto_prs_hour: number;
+  max_auto_prs_hour: number;
+  auto_deploys_l1_day: number;
+  auto_deploys_l2_day: number;
+  tokens_used_day: number;
+  max_tokens_day: number;
+  active_healers: number;
+  max_active_healers: number;
+}
+interface ShipItem {
+  item_id: string;
+  session_id: string;
+  branch: string;
+  pinned_sha: string;
+  state: string;
+  priority: string;
+  ejection_count: number;
+  train_id?: string;
+}
+interface InvariantRecord {
+  id: string;
+  authority_class: string;
+  state: string;
+  tier: string;
+  severity: string;
+  kind: string;
+  true_hits: number;
+  override_hits: number;
+}
+interface HealingJob {
+  job_id: string;
+  incident_id: string;
+  service: string;
+  tier: string;
+  state: string;
+  retry_count: number;
+  spawn_depth: number;
+}
+interface TimelineState {
+  loading: boolean;
+  error: string;
+  frames: unknown[];
+  raw: unknown;
+  index: number;
 }
 interface BoardSnapshot {
   generated_at: string;
@@ -133,9 +211,15 @@ interface BoardSnapshot {
   handoffs: HandoffJob[];
   notes: OverseerNote[];
   summary: BoardSummary;
+  decisions?: DecisionCard[];
+  kill_switch?: KillSwitchState;
+  budgets?: AutonomyBudget[];
+  train_items?: ShipItem[];
+  invariants?: InvariantRecord[];
+  healing_jobs?: HealingJob[];
 }
 
-type NarrowTab = "sessions" | "conflicts" | "threads" | "locks";
+type NarrowTab = "sessions" | "conflicts" | "threads" | "locks" | "kernel";
 
 const STATUS_TONE: Record<string, string> = {
   analyzing: "sky",
@@ -186,7 +270,10 @@ let autoRefresh = true;
 let motionPaused = false;
 let heroCompact = readCompactPref();
 let showAllSessions = false;
+let showResolvedDecisions = false;
 let noteComposerSession = "";
+let decisionNoteOpen = "";
+let telemetryUserToggled: boolean | null = null;
 let activeTab: NarrowTab = "sessions";
 let quipOverride = "";
 let quipTimer: number | undefined;
@@ -198,6 +285,10 @@ let toastTimer: number | undefined;
 
 const expandedDetails = new Set<string>();
 const collapsedByUser = new Set<string>();
+const decisionNotes = new Map<string, string>();
+const resolvingDecisions = new Set<string>();
+const openTimelines = new Set<string>();
+const diffTimelines = new Map<string, TimelineState>();
 
 function t(): Messages {
   return getMessages(currentLocale);
@@ -280,6 +371,9 @@ function sortSessionsForDisplay(sessions: ReconciledSession[]): ReconciledSessio
     if (mA !== mB) return mB - mA;
     const confDiff = (b.conflicts?.length ?? 0) - (a.conflicts?.length ?? 0);
     if (confDiff !== 0) return confDiff;
+    const stA = a.stalled ? 1 : 0;
+    const stB = b.stalled ? 1 : 0;
+    if (stA !== stB) return stB - stA;
     const priA = STATUS_PRIORITY[a.session.status] ?? 9;
     const priB = STATUS_PRIORITY[b.session.status] ?? 9;
     if (priA !== priB) return priA - priB;
@@ -291,20 +385,449 @@ function sortSessionsForDisplay(sessions: ReconciledSession[]): ReconciledSessio
 
 function computeMood(snap: BoardSnapshot): { mood: MascotMood; line: string } {
   const msg = t();
+  const ks = snap.kill_switch;
+  const pendingCount = (snap.decisions ?? []).filter((d) => d.status === "pending").length;
   const mergeCnt = snap.summary.merge_conflicts ?? 0;
   if (quipOverride) {
     const baseMood: MascotMood =
-      snap.summary.conflict_pairs > 0 ? "alert" :
-      snap.summary.open_threads > 0 ? "sync" :
+      ks?.safe_halt || (ks?.level ?? 0) >= 3 || snap.summary.conflict_pairs > 0 ? "alert" :
+      pendingCount > 0 || (ks?.level ?? 0) >= 1 || snap.summary.open_threads > 0 ? "sync" :
       snap.summary.active_sessions > 0 ? "celebrate" : "idle";
     return { mood: baseMood, line: quipOverride };
+  }
+  if (ks?.safe_halt) return { mood: "alert", line: msg.briefSafeHalt };
+  if ((ks?.level ?? 0) >= 1) return { mood: (ks?.level ?? 0) >= 3 ? "alert" : "sync", line: msg.briefKillSwitch(killSwitchLabel(ks?.level ?? 0, false, msg)) };
+  if (pendingCount > 0) {
+    const hasL3 = (snap.decisions ?? []).some((d) => d.status === "pending" && d.tier === "L3");
+    return { mood: hasL3 ? "alert" : "sync", line: msg.briefDecisions(pendingCount) };
   }
   if (mergeCnt > 0) return { mood: "alert", line: msg.briefAlertMerge(mergeCnt) };
   if (snap.summary.conflict_pairs > 0) return { mood: "alert", line: msg.briefAlertOverlap(snap.summary.conflict_pairs) };
   if (snap.summary.open_threads > 0) return { mood: "sync", line: msg.briefSync(snap.summary.open_threads) };
   if (snap.summary.active_sessions === 0) return { mood: "idle", line: msg.briefEmpty };
+  if ((snap.summary.stalled_sessions ?? 0) > 0) return { mood: "idle", line: msg.briefStalled(snap.summary.stalled_sessions ?? 0) };
   if (snap.summary.behind_sessions > 0) return { mood: "idle", line: msg.briefBehind(snap.summary.behind_sessions) };
   return { mood: "celebrate", line: msg.briefClean(snap.summary.active_sessions) };
+}
+
+function killSwitchLabel(level: number, safeHalt: boolean, msg: Messages): string {
+  if (safeHalt) return msg.ksSafeHalt;
+  if (level >= 3) return msg.ksL3;
+  if (level === 2) return msg.ksL2;
+  if (level === 1) return msg.ksL1;
+  return msg.ksNominal;
+}
+
+function killSwitchClass(level: number, safeHalt: boolean): string {
+  if (safeHalt) return "safe-halt";
+  if (level >= 3) return "l3";
+  if (level === 2) return "l2";
+  if (level === 1) return "l1";
+  return "nominal";
+}
+
+function fmtCompact(n: number): string {
+  if (!Number.isFinite(n)) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(Math.round(n));
+}
+
+function shortHash(h?: string): string {
+  if (!h) return "";
+  return h.length > 10 ? h.slice(0, 10) : h;
+}
+
+function isTrainAttention(it: ShipItem): boolean {
+  if (it.ejection_count > 0) return true;
+  const s = (it.state || "").toLowerCase();
+  return /fail|eject|conflict|bisect|error|quarantin|abort|block/.test(s);
+}
+
+function isHealingAttention(hj: HealingJob): boolean {
+  const s = (hj.state || "").toLowerCase();
+  return /fail|error|escalat|abort|block|quarantin|dead_letter|timeout/.test(s);
+}
+
+function budgetTone(used: number, max: number): string {
+  if (max <= 0) return "";
+  const ratio = used / max;
+  if (ratio >= 1) return "is-alert";
+  if (ratio >= 0.8) return "is-warn";
+  return "";
+}
+
+function selectPrimaryBudget(budgets?: AutonomyBudget[]): AutonomyBudget | null {
+  if (!budgets || budgets.length === 0) return null;
+  const globalB = budgets.find((b) => b.scope.toLowerCase() === "global");
+  return globalB ?? budgets[0];
+}
+
+function formatBudgetTooltip(budgets: AutonomyBudget[]): string {
+  return budgets
+    .map((b) => `${b.scope}: PR ${b.auto_prs_hour}/${b.max_auto_prs_hour}, Tokens ${fmtCompact(b.tokens_used_day)}/${fmtCompact(b.max_tokens_day)}, Healers ${b.active_healers}/${b.max_active_healers}`)
+    .join("\n");
+}
+
+function extractToolError(res: { content?: Array<{ type: string; text?: string }> }): string {
+  const txt = res.content?.find((c) => c.type === "text");
+  return txt && "text" in txt && txt.text ? txt.text : t().genericError;
+}
+
+async function copyHash(hash: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(hash);
+    showToast(t().copiedHashToast(shortHash(hash)));
+  } catch {
+    showToast(hash);
+  }
+}
+
+async function setKillSwitch(level: 0 | 1 | 2 | 3, reason: string): Promise<void> {
+  if (isBusy) return;
+  isBusy = true;
+  renderStatusOnly();
+  try {
+    const res = await app.callServerTool({
+      name: "coord_app_set_kill_switch",
+      arguments: { level, reason, include_done: includeDone },
+    });
+    if (res.isError) {
+      lastError = extractToolError(res);
+      showToast(lastError);
+    } else {
+      const next = extractSnapshot(res);
+      if (next && Array.isArray(next.sessions)) {
+        snapshot = next;
+      } else if (snapshot && res.structuredContent && typeof res.structuredContent === "object") {
+        const sc = res.structuredContent as Partial<KillSwitchState> & { kill_switch?: KillSwitchState };
+        if (sc.kill_switch) snapshot.kill_switch = sc.kill_switch;
+        else if (typeof sc.level === "number") snapshot.kill_switch = sc as KillSwitchState;
+      }
+      lastError = "";
+      showToast(t().ksUpdatedToast(killSwitchLabel(level, false, t())));
+    }
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err);
+    showToast(lastError);
+  } finally {
+    isBusy = false;
+    render();
+  }
+}
+
+async function refreshBudgets(): Promise<void> {
+  try {
+    const res = await app.callServerTool({
+      name: "coord_app_budget_status",
+      arguments: {},
+    });
+    if (res.isError) {
+      lastError = extractToolError(res);
+      showToast(lastError);
+      render();
+      return;
+    }
+    const sc = res.structuredContent;
+    if (snapshot && sc) {
+      if (Array.isArray(sc)) {
+        snapshot.budgets = sc as AutonomyBudget[];
+      } else if (typeof sc === "object") {
+        const obj = sc as { budgets?: AutonomyBudget[]; sessions?: unknown[] };
+        if (Array.isArray(obj.sessions)) {
+          snapshot = sc as BoardSnapshot;
+        } else if (Array.isArray(obj.budgets)) {
+          snapshot.budgets = obj.budgets;
+        }
+      }
+    }
+    lastError = "";
+    showToast(t().budgetUpdatedToast);
+    render();
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err);
+    showToast(lastError);
+    render();
+  }
+}
+
+async function resolveDecision(d: DecisionCard, verdict: "approved" | "rejected" | "downgraded"): Promise<void> {
+  if (resolvingDecisions.has(d.decision_id)) return;
+  resolvingDecisions.add(d.decision_id);
+  render();
+  const note = (decisionNotes.get(d.decision_id) ?? "").trim();
+  const args: Record<string, unknown> = {
+    decision_id: d.decision_id,
+    verdict,
+    include_done: includeDone,
+  };
+  if (d.diff_tree_hash) args.expected_diff_tree_hash = d.diff_tree_hash;
+  if (note) args.note = note;
+  try {
+    const res = await app.callServerTool({
+      name: "coord_app_resolve_decision",
+      arguments: args,
+    });
+    if (res.isError) {
+      lastError = extractToolError(res);
+      showToast(lastError);
+    } else {
+      const next = extractSnapshot(res);
+      if (next && Array.isArray(next.sessions)) {
+        snapshot = next;
+      } else if (snapshot?.decisions) {
+        d.status = verdict;
+        if (note) d.note = note;
+      }
+      decisionNotes.delete(d.decision_id);
+      if (decisionNoteOpen === d.decision_id) decisionNoteOpen = "";
+      lastError = "";
+      showToast(t().decResolvedToast(t().decStatusLabels[verdict] ?? verdict));
+    }
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : String(err);
+    showToast(lastError);
+  } finally {
+    resolvingDecisions.delete(d.decision_id);
+    render();
+  }
+}
+
+function extractTimelineFrames(payload: unknown): unknown[] {
+  if (Array.isArray(payload)) return payload;
+  if (payload && typeof payload === "object") {
+    const obj = payload as Record<string, unknown>;
+    for (const key of ["frames", "timeline", "checkpoints", "events", "entries", "steps"]) {
+      if (Array.isArray(obj[key])) return obj[key] as unknown[];
+    }
+  }
+  return [];
+}
+
+async function toggleDiffTimeline(jobId: string): Promise<void> {
+  if (openTimelines.has(jobId)) {
+    openTimelines.delete(jobId);
+    render();
+    return;
+  }
+  openTimelines.add(jobId);
+  diffTimelines.set(jobId, { loading: true, error: "", frames: [], raw: null, index: 0 });
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "coord_app_diff_timeline",
+      arguments: { job_id: jobId },
+    });
+    if (res.isError) {
+      diffTimelines.set(jobId, { loading: false, error: extractToolError(res), frames: [], raw: null, index: 0 });
+    } else {
+      let payload: unknown = res.structuredContent;
+      if (payload === undefined) {
+        const txt = res.content?.find((c) => c.type === "text");
+        if (txt && "text" in txt && txt.text) {
+          try {
+            payload = JSON.parse(txt.text);
+          } catch {
+            payload = txt.text;
+          }
+        }
+      }
+      const frames = extractTimelineFrames(payload);
+      diffTimelines.set(jobId, {
+        loading: false,
+        error: "",
+        frames,
+        raw: payload,
+        index: frames.length > 0 ? frames.length - 1 : 0,
+      });
+    }
+  } catch (err) {
+    diffTimelines.set(jobId, {
+      loading: false,
+      error: err instanceof Error ? err.message : String(err),
+      frames: [],
+      raw: null,
+      index: 0,
+    });
+  }
+  render();
+}
+
+function renderEvidence(evidence: unknown, msg: Messages): HTMLElement {
+  const wrap = el("div", "decision-evidence");
+  if (evidence === null || evidence === undefined || evidence === "") {
+    wrap.appendChild(el("span", "summary-note", msg.decNoEvidence));
+    return wrap;
+  }
+  if (typeof evidence === "string") {
+    wrap.appendChild(el("p", "summary-note", evidence));
+    return wrap;
+  }
+  if (typeof evidence === "object" && !Array.isArray(evidence)) {
+    const entries = Object.entries(evidence as Record<string, unknown>);
+    if (entries.length === 0) {
+      wrap.appendChild(el("span", "summary-note", msg.decNoEvidence));
+      return wrap;
+    }
+    const list = el("div", "evidence-kv-list");
+    for (const [k, v] of entries.slice(0, 6)) {
+      const row = el("div", "evidence-kv");
+      row.appendChild(el("span", "evidence-key", k));
+      let valStr = "";
+      if (typeof v === "string") valStr = v;
+      else if (typeof v === "number" || typeof v === "boolean") valStr = String(v);
+      else {
+        try {
+          valStr = JSON.stringify(v);
+        } catch {
+          valStr = String(v);
+        }
+      }
+      row.appendChild(el("span", "evidence-val", valStr.length > 180 ? `${valStr.slice(0, 180)}…` : valStr));
+      list.appendChild(row);
+    }
+    wrap.appendChild(list);
+    if (entries.length > 6 || JSON.stringify(evidence).length > 260) {
+      const det = el("details", "disclosure");
+      det.appendChild(el("summary", undefined, msg.decEvidenceRaw));
+      const pre = el("pre", "round-payload");
+      try {
+        pre.textContent = JSON.stringify(evidence, null, 2);
+      } catch {
+        pre.textContent = String(evidence);
+      }
+      det.appendChild(pre);
+      wrap.appendChild(det);
+    }
+    return wrap;
+  }
+  const pre = el("pre", "round-payload");
+  try {
+    pre.textContent = JSON.stringify(evidence, null, 2);
+  } catch {
+    pre.textContent = String(evidence);
+  }
+  wrap.appendChild(pre);
+  return wrap;
+}
+
+function renderTimelinePanel(jobId: string, msg: Messages): HTMLElement {
+  const state = diffTimelines.get(jobId);
+  const panel = el("div", "timeline-panel");
+  if (!state || state.loading) {
+    panel.appendChild(el("span", "summary-note", msg.decTimelineLoading));
+    return panel;
+  }
+  if (state.error) {
+    panel.appendChild(el("span", "error-banner", msg.decTimelineError(state.error)));
+    return panel;
+  }
+  if (state.frames.length === 0) {
+    if (state.raw !== null && state.raw !== undefined) {
+      const pre = el("pre", "round-payload");
+      try {
+        pre.textContent = typeof state.raw === "string" ? state.raw : JSON.stringify(state.raw, null, 2);
+      } catch {
+        pre.textContent = String(state.raw);
+      }
+      panel.appendChild(pre);
+    } else {
+      panel.appendChild(el("span", "summary-note", msg.decTimelineEmpty));
+    }
+    return panel;
+  }
+
+  const total = state.frames.length;
+  const clampedIdx = Math.max(0, Math.min(state.index, total - 1));
+  state.index = clampedIdx;
+
+  const controls = el("div", "timeline-controls");
+  const prevBtn = el("button", "btn-link", msg.decTimelinePrev);
+  prevBtn.type = "button";
+  prevBtn.disabled = clampedIdx <= 0;
+  prevBtn.addEventListener("click", () => {
+    state.index = Math.max(0, state.index - 1);
+    render();
+  });
+  controls.appendChild(prevBtn);
+
+  const range = document.createElement("input");
+  range.type = "range";
+  range.className = "timeline-range";
+  range.min = "0";
+  range.max = String(total - 1);
+  range.value = String(clampedIdx);
+  range.setAttribute("aria-label", msg.decTimelineBtn);
+  range.addEventListener("input", () => {
+    state.index = Number(range.value) || 0;
+    const counter = panel.querySelector(".timeline-counter");
+    if (counter) counter.textContent = msg.decTimelineFrame(state.index + 1, total);
+    const frameSlot = panel.querySelector(".timeline-frame-slot");
+    if (frameSlot) frameSlot.replaceChildren(buildTimelineFrameCard(state.frames[state.index]));
+    prevBtn.disabled = state.index <= 0;
+    nextBtn.disabled = state.index >= total - 1;
+  });
+  controls.appendChild(range);
+
+  const nextBtn = el("button", "btn-link", msg.decTimelineNext);
+  nextBtn.type = "button";
+  nextBtn.disabled = clampedIdx >= total - 1;
+  nextBtn.addEventListener("click", () => {
+    state.index = Math.min(total - 1, state.index + 1);
+    render();
+  });
+  controls.appendChild(nextBtn);
+
+  controls.appendChild(el("span", "timeline-counter", msg.decTimelineFrame(clampedIdx + 1, total)));
+  panel.appendChild(controls);
+
+  const frameSlot = el("div", "timeline-frame-slot");
+  frameSlot.appendChild(buildTimelineFrameCard(state.frames[clampedIdx]));
+  panel.appendChild(frameSlot);
+  return panel;
+}
+
+function buildTimelineFrameCard(frame: unknown): HTMLElement {
+  const card = el("div", "timeline-frame-card");
+  if (!frame || typeof frame !== "object") {
+    card.appendChild(el("pre", "round-payload", String(frame ?? "")));
+    return card;
+  }
+  const f = frame as Record<string, unknown>;
+  const head = el("div", "card-row");
+  const tg = el("div", "card-title-group");
+  const label = String(f.kind ?? f.state ?? f.health_state ?? f.event ?? f.label ?? f.step ?? "frame");
+  tg.appendChild(el("span", "badge sky", label));
+  const sha = typeof f.git_head_sha === "string" ? f.git_head_sha
+    : typeof f.shadow_tree_sha === "string" ? f.shadow_tree_sha
+    : typeof f.head_sha === "string" ? f.head_sha
+    : typeof f.tree_oid === "string" ? f.tree_oid
+    : "";
+  if (sha) tg.appendChild(el("span", "sid-badge", shortHash(sha)));
+  head.appendChild(tg);
+  const ts = typeof f.created_at === "string" ? f.created_at : typeof f.timestamp === "string" ? f.timestamp : "";
+  if (ts) head.appendChild(el("span", "brand-sub", formatClock(ts)));
+  card.appendChild(head);
+
+  const summary = typeof f.summary === "string" ? f.summary
+    : typeof f.detail === "string" ? f.detail
+    : typeof f.trigger_tool === "string" ? f.trigger_tool
+    : "";
+  if (summary) card.appendChild(el("p", "summary-note", summary));
+
+  const body = typeof f.diff === "string" ? f.diff : typeof f.patch === "string" ? f.patch : "";
+  const pre = el("pre", "round-payload");
+  if (body) {
+    pre.textContent = body;
+  } else {
+    try {
+      pre.textContent = JSON.stringify(f, null, 2);
+    } catch {
+      pre.textContent = String(f);
+    }
+  }
+  card.appendChild(pre);
+  return card;
 }
 
 function showToast(msg: string): void {
@@ -545,6 +1068,18 @@ function render(): void {
 
   const conflicts = dedupeConflicts(snap.sessions);
   const mergeConflicts = conflicts.filter((c) => c.severity === "merge_conflict");
+  const allDecisions = snap.decisions ?? [];
+  const pendingDecisions = allDecisions.filter((d) => d.status === "pending");
+  const resolvedDecisions = allDecisions.filter((d) => d.status !== "pending");
+  const trainItems = snap.train_items ?? [];
+  const invariants = snap.invariants ?? [];
+  const healingJobs = snap.healing_jobs ?? [];
+  const failedTrainCount = trainItems.filter(isTrainAttention).length;
+  const failedHealingCount = healingJobs.filter(isHealingAttention).length;
+  const stalledCount = snap.summary.stalled_sessions ?? snap.sessions.filter((rs) => rs.stalled && rs.session.status !== "done").length;
+  const autoExpandTelemetry = conflicts.length > 0 || stalledCount > 0 || failedTrainCount > 0 || failedHealingCount > 0;
+  const telemetryOpen = telemetryUserToggled !== null ? telemetryUserToggled : autoExpandTelemetry;
+
   const notesBySession = new Map<string, OverseerNote[]>();
   for (const n of snap.notes ?? []) {
     const arr = notesBySession.get(n.session_id) ?? [];
@@ -569,10 +1104,9 @@ function render(): void {
     const jumpBtn = el("button", "alert-ribbon-btn", msg.jumpToConflicts);
     jumpBtn.type = "button";
     jumpBtn.addEventListener("click", () => {
-      if (activeTab !== "conflicts") {
-        activeTab = "conflicts";
-        render();
-      }
+      telemetryUserToggled = true;
+      activeTab = "conflicts";
+      render();
       document.getElementById("section-conflicts")?.scrollIntoView({ behavior: motionPaused ? "auto" : "smooth", block: "start" });
     });
     ribbon.appendChild(jumpBtn);
@@ -661,6 +1195,76 @@ function render(): void {
 
   if (lastError) inner.appendChild(el("div", "error-banner", lastError));
 
+  // Top Global Kill Switch Bar
+  const ks = snap.kill_switch;
+  const ksLevel = ks?.level ?? 0;
+  const ksSafeHalt = Boolean(ks?.safe_halt);
+  const ksCls = killSwitchClass(ksLevel, ksSafeHalt);
+  const ksBar = el("section", `ks-bar is-${ksCls}`);
+  ksBar.setAttribute("aria-label", msg.ksAria);
+
+  const ksLeft = el("div", "ks-left");
+  const ksBadge = el("span", `ks-state-badge ${ksCls}`);
+  ksBadge.appendChild(el("span", "ks-dot"));
+  ksBadge.appendChild(document.createTextNode(killSwitchLabel(ksLevel, ksSafeHalt, msg)));
+  ksLeft.appendChild(ksBadge);
+  ksLeft.appendChild(el("span", "ks-epoch", msg.ksEpoch(ks?.kill_epoch ?? 0)));
+  if ((ksLevel > 0 || ksSafeHalt) && ks?.reason) {
+    const r = el("span", "ks-reason", ks.reason);
+    r.title = ks.reason;
+    ksLeft.appendChild(r);
+  }
+  ksBar.appendChild(ksLeft);
+
+  const budgetsWrap = el("div", "ks-budgets");
+  const budgets = snap.budgets ?? [];
+  const primaryBudget = selectPrimaryBudget(budgets);
+  if (primaryBudget) {
+    const tip = `${formatBudgetTooltip(budgets)}\n${msg.budgetRefresh}`;
+    const mkPill = (text: string, tone: string) => {
+      const p = el("button", tone ? `ks-pill ${tone}` : "ks-pill", text);
+      p.type = "button";
+      p.title = tip;
+      p.addEventListener("click", () => void refreshBudgets());
+      return p;
+    };
+    budgetsWrap.appendChild(mkPill(`${msg.budgetPr} ${primaryBudget.auto_prs_hour}/${primaryBudget.max_auto_prs_hour}`, budgetTone(primaryBudget.auto_prs_hour, primaryBudget.max_auto_prs_hour)));
+    budgetsWrap.appendChild(mkPill(`${msg.budgetTokens} ${fmtCompact(primaryBudget.tokens_used_day)}/${fmtCompact(primaryBudget.max_tokens_day)}`, budgetTone(primaryBudget.tokens_used_day, primaryBudget.max_tokens_day)));
+    budgetsWrap.appendChild(mkPill(`${msg.budgetHealers} ${primaryBudget.active_healers}/${primaryBudget.max_active_healers}`, budgetTone(primaryBudget.active_healers, primaryBudget.max_active_healers)));
+  } else {
+    const emptyB = el("button", "ks-pill", msg.budgetEmpty);
+    emptyB.type = "button";
+    emptyB.title = msg.budgetRefresh;
+    emptyB.addEventListener("click", () => void refreshBudgets());
+    budgetsWrap.appendChild(emptyB);
+  }
+  ksBar.appendChild(budgetsWrap);
+
+  const ksActs = el("div", "ks-actions");
+  if (ksLevel > 0 && ksLevel < 3 && !ksSafeHalt) {
+    const resumeBtn = el("button", "btn-mint", msg.ksBtnResume);
+    resumeBtn.type = "button";
+    resumeBtn.disabled = isBusy;
+    resumeBtn.addEventListener("click", () => void setKillSwitch(0, msg.ksReasonResume));
+    ksActs.appendChild(resumeBtn);
+  }
+  const freezeBtn = el("button", "btn-amber", msg.ksBtnFreeze);
+  freezeBtn.type = "button";
+  freezeBtn.disabled = isBusy || ksSafeHalt || ksLevel === 1;
+  if (ksSafeHalt) freezeBtn.title = msg.ksSafeHaltHint;
+  freezeBtn.addEventListener("click", () => void setKillSwitch(1, msg.ksReasonFreeze));
+  ksActs.appendChild(freezeBtn);
+
+  const stopBtn = el("button", "btn-danger", msg.ksBtnHardStop);
+  stopBtn.type = "button";
+  stopBtn.disabled = isBusy || ksLevel >= 3;
+  if (ksSafeHalt) stopBtn.title = msg.ksSafeHaltHint;
+  stopBtn.addEventListener("click", () => void setKillSwitch(3, msg.ksReasonHardStop));
+  ksActs.appendChild(stopBtn);
+
+  ksBar.appendChild(ksActs);
+  inner.appendChild(ksBar);
+
   // Hero Coord-chan Stage
   const hero = el("section", heroCompact ? "hero-card hud-ticks is-compact" : "hero-card hud-ticks");
   hero.setAttribute("aria-label", msg.heroAria);
@@ -704,6 +1308,7 @@ function render(): void {
   if (heroCompact) {
     const cm = el("div", "compact-metrics");
     const addMini = (label: string, val: number, cls: string) => cm.appendChild(el("span", cls || undefined, `${label} ${val}`));
+    addMini("D", pendingDecisions.length, pendingDecisions.length > 0 ? "is-alert" : "");
     addMini("S", snap.summary.active_sessions, "");
     addMini("C", snap.summary.conflict_pairs, snap.summary.conflict_pairs > 0 ? "is-alert" : "");
     addMini("T", snap.summary.open_threads, snap.summary.open_threads > 0 ? "is-sync" : "");
@@ -717,6 +1322,7 @@ function render(): void {
       cell.appendChild(el("span", "metric-lbl", lbl));
       metrics.appendChild(cell);
     };
+    addMetric(pendingDecisions.length, msg.statDecisions, pendingDecisions.length > 0 ? "is-alert" : "");
     addMetric(snap.summary.active_sessions, msg.statSessions, "");
     addMetric(snap.summary.conflict_pairs, msg.statConflicts, snap.summary.conflict_pairs > 0 ? "is-alert" : "");
     addMetric(snap.summary.open_threads, msg.statThreads, snap.summary.open_threads > 0 ? "is-sync" : "");
@@ -735,6 +1341,201 @@ function render(): void {
   hero.appendChild(toggleBtn);
   inner.appendChild(hero);
 
+  // Primary Decision Queue (above telemetry)
+  const decSec = el("section", "decision-section");
+  decSec.id = "section-decisions";
+  const decHead = el("div", "section-head");
+  const decTitleGrp = el("div", "section-title-group");
+  decTitleGrp.appendChild(el("span", "section-kicker", "DECISIONS"));
+  decTitleGrp.appendChild(el("span", "section-sep", "/"));
+  decTitleGrp.appendChild(el("h2", undefined, msg.secDecisions));
+  decHead.appendChild(decTitleGrp);
+  const decHeadRight = el("div", "decision-head-right");
+  if (resolvedDecisions.length > 0) {
+    const filterBtn = el("button", "btn-link", showResolvedDecisions ? `${msg.decPendingOnly} (${pendingDecisions.length})` : `${msg.decShowAll} (${allDecisions.length})`);
+    filterBtn.type = "button";
+    filterBtn.addEventListener("click", () => {
+      showResolvedDecisions = !showResolvedDecisions;
+      render();
+    });
+    decHeadRight.appendChild(filterBtn);
+  }
+  decHeadRight.appendChild(el("span", "section-count", `(${pad2(pendingDecisions.length)})`));
+  decHead.appendChild(decHeadRight);
+  decSec.appendChild(decHead);
+
+  const visibleDecisions = showResolvedDecisions ? allDecisions : pendingDecisions;
+  if (visibleDecisions.length === 0) {
+    const calm = el("div", "empty-state is-calm");
+    calm.appendChild(el("span", "calm-dot"));
+    calm.appendChild(document.createTextNode(msg.emptyDecisions));
+    decSec.appendChild(calm);
+  } else {
+    const dList = el("div", "decision-list");
+    for (const d of visibleDecisions) {
+      const isPending = d.status === "pending";
+      const isL3 = (d.tier || "").toUpperCase() === "L3";
+      const cardCls = !isPending ? "card decision-card is-resolved" : isL3 ? "card decision-card is-l3" : "card decision-card";
+      const card = el("article", cardCls);
+
+      const top = el("div", "card-row");
+      const tg = el("div", "card-title-group");
+      const tierTone = isL3 ? "coral" : "amber";
+      tg.appendChild(el("span", `badge ${tierTone}`, d.tier || "L2"));
+      const kindLabel = msg.decKindLabels[d.kind] ?? d.kind;
+      const kindTone = d.kind === "CONSTITUTION_AMENDMENT" || d.kind === "BUDGET_OR_LOOP_BREACH" ? "lav" : isL3 ? "coral" : "sky";
+      tg.appendChild(el("span", `badge ${kindTone}`, kindLabel));
+      if (!isPending) {
+        const sTone = d.status === "approved" ? "mint" : d.status === "rejected" ? "coral" : "amber";
+        tg.appendChild(el("span", `badge ${sTone}`, msg.decStatusLabels[d.status] ?? d.status));
+      }
+      top.appendChild(tg);
+      top.appendChild(el("span", "brand-sub", formatRelative(d.created_at)));
+      card.appendChild(top);
+
+      card.appendChild(el("h3", "decision-title", d.title || d.decision_id));
+
+      const meta = el("div", "meta-row");
+      if (d.repo_uid) meta.appendChild(el("span", "meta-tag", d.repo_uid));
+      if (d.session_id) {
+        const sBtn = el("button", "hash-chip", `sess:${shortID(d.session_id)}`);
+        sBtn.type = "button";
+        sBtn.title = msg.copyLinkTitle(d.session_id);
+        sBtn.addEventListener("click", () => void copyConversationLink(d.session_id!));
+        meta.appendChild(sBtn);
+      }
+      if (d.job_id) meta.appendChild(el("span", "meta-tag", `job:${shortID(d.job_id)}`));
+      if (d.head_sha) {
+        const hBtn = el("button", "hash-chip", `head:${shortHash(d.head_sha)}`);
+        hBtn.type = "button";
+        hBtn.title = d.head_sha;
+        hBtn.addEventListener("click", () => void copyHash(d.head_sha!));
+        meta.appendChild(hBtn);
+      }
+      if (d.diff_tree_hash) {
+        const tBtn = el("button", "hash-chip", `tree:${shortHash(d.diff_tree_hash)}`);
+        tBtn.type = "button";
+        tBtn.title = d.diff_tree_hash;
+        tBtn.addEventListener("click", () => void copyHash(d.diff_tree_hash!));
+        meta.appendChild(tBtn);
+      }
+      card.appendChild(meta);
+
+      card.appendChild(renderEvidence(d.evidence, msg));
+
+      if (d.job_id && openTimelines.has(d.job_id)) {
+        card.appendChild(renderTimelinePanel(d.job_id, msg));
+      }
+
+      if (isPending && decisionNoteOpen === d.decision_id) {
+        const noteRow = el("div", "decision-note-row");
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.id = `decision-note-${d.decision_id}`;
+        inp.className = "note-input";
+        inp.maxLength = 300;
+        inp.placeholder = msg.decNotePlaceholder;
+        inp.value = decisionNotes.get(d.decision_id) ?? "";
+        inp.addEventListener("input", () => decisionNotes.set(d.decision_id, inp.value));
+        noteRow.appendChild(inp);
+        card.appendChild(noteRow);
+      }
+
+      const footer = el("div", "decision-footer");
+      const leftTools = el("div", "decision-actions");
+      if (d.job_id) {
+        const tlBtn = el("button", "btn-ghost", openTimelines.has(d.job_id) ? msg.decTimelineHide : msg.decTimelineBtn);
+        tlBtn.type = "button";
+        tlBtn.addEventListener("click", () => void toggleDiffTimeline(d.job_id!));
+        leftTools.appendChild(tlBtn);
+      }
+      if (isPending) {
+        const noteBtn = el("button", "btn-link", decisionNoteOpen === d.decision_id ? msg.closeBtn : msg.decNoteToggle);
+        noteBtn.type = "button";
+        noteBtn.addEventListener("click", () => {
+          decisionNoteOpen = decisionNoteOpen === d.decision_id ? "" : d.decision_id;
+          render();
+          if (decisionNoteOpen === d.decision_id) {
+            const inp = document.getElementById(`decision-note-${d.decision_id}`) as HTMLInputElement | null;
+            inp?.focus();
+          }
+        });
+        leftTools.appendChild(noteBtn);
+      } else if (d.note) {
+        leftTools.appendChild(el("span", "summary-note", d.note));
+      }
+      footer.appendChild(leftTools);
+
+      if (isPending) {
+        const busy = resolvingDecisions.has(d.decision_id);
+        const acts = el("div", "decision-actions");
+        const approveBtn = el("button", "btn-mint", msg.decApprove);
+        approveBtn.type = "button";
+        approveBtn.disabled = busy;
+        approveBtn.addEventListener("click", () => void resolveDecision(d, "approved"));
+        acts.appendChild(approveBtn);
+
+        const downBtn = el("button", "btn-amber", msg.decDowngrade);
+        downBtn.type = "button";
+        downBtn.disabled = busy;
+        downBtn.addEventListener("click", () => void resolveDecision(d, "downgraded"));
+        acts.appendChild(downBtn);
+
+        const rejectBtn = el("button", "btn-danger", msg.decReject);
+        rejectBtn.type = "button";
+        rejectBtn.disabled = busy;
+        rejectBtn.addEventListener("click", () => void resolveDecision(d, "rejected"));
+        acts.appendChild(rejectBtn);
+
+        footer.appendChild(acts);
+      } else if (d.resolved_at) {
+        footer.appendChild(el("span", "brand-sub", formatRelative(d.resolved_at)));
+      }
+      card.appendChild(footer);
+      dList.appendChild(card);
+    }
+    decSec.appendChild(dList);
+  }
+  inner.appendChild(decSec);
+
+  // Collapsible Mesh Telemetry Drawer
+  const hasTelemetryAttention = autoExpandTelemetry;
+  const drawer = el("section", `telemetry-drawer${telemetryOpen ? " is-open" : ""}${hasTelemetryAttention ? " has-attention" : ""}`);
+  drawer.id = "mesh-telemetry-drawer";
+
+  const drawerToggle = el("button", "telemetry-toggle");
+  drawerToggle.type = "button";
+  drawerToggle.setAttribute("aria-expanded", String(telemetryOpen));
+  drawerToggle.addEventListener("click", () => {
+    telemetryUserToggled = !telemetryOpen;
+    render();
+  });
+
+  const tLeft = el("div", "telemetry-title-left");
+  tLeft.appendChild(el("span", "telemetry-chev", "▸"));
+  tLeft.appendChild(el("span", "section-kicker", "TELEMETRY"));
+  tLeft.appendChild(el("h2", undefined, msg.telemetryTitle));
+  if (autoExpandTelemetry && telemetryUserToggled === null) {
+    tLeft.appendChild(el("span", "meta-tag is-behind", msg.telemetryAutoTag));
+  }
+  drawerToggle.appendChild(tLeft);
+
+  const tChips = el("div", "telemetry-chips");
+  const addChip = (text: string, cls = "") => tChips.appendChild(el("span", cls ? `telemetry-chip ${cls}` : "telemetry-chip", text));
+  addChip(`${msg.tabConflicts} ${conflicts.length}`, conflicts.length > 0 ? "is-alert" : "");
+  addChip(`${msg.tabSessions} ${snap.sessions.length}${stalledCount > 0 ? ` · ${msg.stalledBadge} ${stalledCount}` : ""}`, stalledCount > 0 ? "is-warn" : "");
+  addChip(`${msg.tabThreads} ${snap.threads.length}`);
+  addChip(`${msg.tabLocks} ${snap.locks.length + snap.handoffs.length}`);
+  addChip(`Train ${trainItems.length}`, failedTrainCount > 0 ? "is-alert" : "");
+  addChip(`Inv ${invariants.length}`);
+  addChip(`Heal ${healingJobs.length}`, failedHealingCount > 0 ? "is-alert" : "");
+  tChips.appendChild(el("span", "btn-link", telemetryOpen ? msg.telemetryCollapse : msg.telemetryExpand));
+  drawerToggle.appendChild(tChips);
+  drawer.appendChild(drawerToggle);
+
+  const drawerBody = el("div", "telemetry-body");
+  if (!telemetryOpen) drawerBody.hidden = true;
+
   // Narrow-mode Tabs
   const tabs = el("nav", "tab-bar");
   tabs.setAttribute("aria-label", msg.tabsAria);
@@ -743,6 +1544,7 @@ function render(): void {
     { id: "conflicts", label: msg.tabConflicts, count: conflicts.length },
     { id: "threads", label: msg.tabThreads, count: snap.threads.length },
     { id: "locks", label: msg.tabLocks, count: snap.locks.length + snap.handoffs.length },
+    { id: "kernel", label: msg.tabKernel, count: trainItems.length + invariants.length + healingJobs.length },
   ];
   for (const td of tabDefs) {
     const b = el("button", `tab-btn${activeTab === td.id ? " is-active" : ""}`);
@@ -755,7 +1557,7 @@ function render(): void {
     });
     tabs.appendChild(b);
   }
-  inner.appendChild(tabs);
+  drawerBody.appendChild(tabs);
 
   const grid = el("main", "board-grid");
   const leftCol = el("div", "col-stack");
@@ -846,6 +1648,11 @@ function render(): void {
       const tg = el("div", "card-title-group");
       tg.appendChild(el("span", "sid-badge", shortID(s.session_id)));
       tg.appendChild(el("span", `badge ${stTone}`, stLabel));
+      if (rs.stalled && s.status !== "done") {
+        const stalledBadge = el("span", "badge amber", msg.stalledBadge);
+        if (rs.stalled_reason) stalledBadge.title = rs.stalled_reason;
+        tg.appendChild(stalledBadge);
+      }
       row.appendChild(tg);
 
       const rightActs = el("div", "controls");
@@ -1108,9 +1915,108 @@ function render(): void {
   }
   rightCol.appendChild(lockSec);
 
+  // Ship Train Queue (leftCol)
+  const trainSec = el("section", "section-block");
+  if (activeTab !== "kernel") trainSec.setAttribute("data-hidden-narrow", "true");
+  trainSec.appendChild(makeSectionHead("SHIP TRAIN", msg.secTrain, trainItems.length));
+  if (trainItems.length === 0) {
+    trainSec.appendChild(el("div", "empty-state", msg.emptyTrain));
+  } else {
+    const list = el("div", "kernel-card-list");
+    for (const it of trainItems) {
+      const card = el("article", "card kernel-row-card");
+      const row = el("div", "card-row");
+      const tg = el("div", "card-title-group");
+      tg.appendChild(el("span", "sid-badge", shortID(it.item_id)));
+      const stTone = isTrainAttention(it) ? "coral" : /merged|promoted|green|done|shipped/i.test(it.state) ? "mint" : "sky";
+      tg.appendChild(el("span", `badge ${stTone}`, it.state));
+      if (it.priority && it.priority !== "normal") {
+        const pTone = it.priority === "hotfix" ? "coral" : "amber";
+        tg.appendChild(el("span", `badge ${pTone}`, it.priority));
+      }
+      row.appendChild(tg);
+      if (it.ejection_count > 0) {
+        row.appendChild(el("span", "meta-tag is-behind", msg.trainEjections(it.ejection_count)));
+      }
+      card.appendChild(row);
+      const meta = el("div", "meta-row");
+      meta.appendChild(el("span", "branch-text", it.branch || "-"));
+      if (it.pinned_sha) meta.appendChild(el("span", "meta-tag", shortHash(it.pinned_sha)));
+      if (it.session_id) meta.appendChild(el("span", "meta-tag", `sess:${shortID(it.session_id)}`));
+      if (it.train_id) meta.appendChild(el("span", "meta-tag", `train:${shortID(it.train_id)}`));
+      card.appendChild(meta);
+      list.appendChild(card);
+    }
+    trainSec.appendChild(list);
+  }
+  leftCol.appendChild(trainSec);
+
+  // Invariant Firewall + Self-Healing Jobs (rightCol)
+  const kernelRight = el("div", "kernel-stack");
+  if (activeTab !== "kernel") kernelRight.setAttribute("data-hidden-narrow", "true");
+
+  const invSec = el("section", "section-block");
+  invSec.appendChild(makeSectionHead("INVARIANTS", msg.secInvariants, invariants.length));
+  if (invariants.length === 0) {
+    invSec.appendChild(el("div", "empty-state", msg.emptyInvariants));
+  } else {
+    const list = el("div", "kernel-card-list");
+    for (const inv of invariants) {
+      const card = el("article", "card kernel-row-card");
+      const row = el("div", "card-row");
+      const tg = el("div", "card-title-group");
+      tg.appendChild(el("span", "sid-badge", shortID(inv.id)));
+      const authTone = inv.authority_class === "constitutional" ? "coral" : inv.authority_class === "prod_immunity" ? "sky" : "neutral";
+      tg.appendChild(el("span", `badge ${authTone}`, inv.authority_class));
+      const stTone = inv.state === "active" ? "mint" : inv.state === "quarantined" ? "coral" : "neutral";
+      tg.appendChild(el("span", `badge ${stTone}`, inv.state));
+      row.appendChild(tg);
+      row.appendChild(el("span", "meta-tag", `${inv.tier} · ${inv.severity}`));
+      card.appendChild(row);
+      const meta = el("div", "card-row");
+      meta.appendChild(el("span", "branch-text", inv.kind));
+      meta.appendChild(el("span", "kernel-metrics", msg.invHits(inv.true_hits, inv.override_hits)));
+      card.appendChild(meta);
+      list.appendChild(card);
+    }
+    invSec.appendChild(list);
+  }
+  kernelRight.appendChild(invSec);
+
+  const healSec = el("section", "section-block");
+  healSec.appendChild(makeSectionHead("HEALING", msg.secHealing, healingJobs.length));
+  if (healingJobs.length === 0) {
+    healSec.appendChild(el("div", "empty-state", msg.emptyHealing));
+  } else {
+    const list = el("div", "kernel-card-list");
+    for (const hj of healingJobs) {
+      const card = el("article", "card kernel-row-card");
+      const row = el("div", "card-row");
+      const tg = el("div", "card-title-group");
+      tg.appendChild(el("span", "sid-badge", shortID(hj.job_id)));
+      const hTone = isHealingAttention(hj) ? "coral" : /done|verified|promoted|resolved|closed/i.test(hj.state) ? "mint" : "lav";
+      tg.appendChild(el("span", `badge ${hTone}`, hj.state));
+      tg.appendChild(el("span", "meta-tag", hj.tier));
+      row.appendChild(tg);
+      row.appendChild(el("span", "brand-sub", hj.service || "-"));
+      card.appendChild(row);
+      const meta = el("div", "meta-row");
+      if (hj.incident_id) meta.appendChild(el("span", "meta-tag", `inc:${shortID(hj.incident_id)}`));
+      meta.appendChild(el("span", "meta-tag", msg.healRetries(hj.retry_count)));
+      meta.appendChild(el("span", "meta-tag", msg.healDepth(hj.spawn_depth)));
+      card.appendChild(meta);
+      list.appendChild(card);
+    }
+    healSec.appendChild(list);
+  }
+  kernelRight.appendChild(healSec);
+  rightCol.appendChild(kernelRight);
+
   grid.appendChild(leftCol);
   grid.appendChild(rightCol);
-  inner.appendChild(grid);
+  drawerBody.appendChild(grid);
+  drawer.appendChild(drawerBody);
+  inner.appendChild(drawer);
 
   root.replaceChildren(inner);
 }
@@ -1122,7 +2028,7 @@ function schedulePolling(): void {
   }
   if (!autoRefresh) return;
   refreshTimer = window.setInterval(() => {
-    if (document.hidden || isBusy || noteComposerSession !== "") return;
+    if (document.hidden || isBusy || noteComposerSession !== "" || decisionNoteOpen !== "") return;
     void callSnapshotTool("coord_app_snapshot", { include_done: includeDone });
   }, 3000);
 }

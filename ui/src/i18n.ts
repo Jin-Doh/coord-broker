@@ -39,8 +39,10 @@ export interface Messages {
   briefAlertOverlap: (count: number) => string;
   briefSync: (count: number) => string;
   briefEmpty: string;
+  briefStalled: (count: number) => string;
   briefBehind: (count: number) => string;
   briefClean: (count: number) => string;
+  stalledBadge: string;
   quips: string[];
   statSessions: string;
   statConflicts: string;
@@ -51,6 +53,74 @@ export interface Messages {
   tabConflicts: string;
   tabThreads: string;
   tabLocks: string;
+  tabKernel: string;
+  // Kill switch & budgets
+  ksAria: string;
+  ksNominal: string;
+  ksL1: string;
+  ksL2: string;
+  ksL3: string;
+  ksSafeHalt: string;
+  ksEpoch: (epoch: number) => string;
+  ksBtnFreeze: string;
+  ksBtnHardStop: string;
+  ksBtnResume: string;
+  ksReasonFreeze: string;
+  ksReasonHardStop: string;
+  ksReasonResume: string;
+  ksSafeHaltHint: string;
+  ksUpdatedToast: (levelLabel: string) => string;
+  budgetPr: string;
+  budgetTokens: string;
+  budgetHealers: string;
+  budgetRefresh: string;
+  budgetEmpty: string;
+  budgetUpdatedToast: string;
+  // Briefings for kernel state
+  briefSafeHalt: string;
+  briefKillSwitch: (levelLabel: string) => string;
+  briefDecisions: (count: number) => string;
+  statDecisions: string;
+  // Decision Queue
+  secDecisions: string;
+  emptyDecisions: string;
+  decShowAll: string;
+  decPendingOnly: string;
+  decApprove: string;
+  decReject: string;
+  decDowngrade: string;
+  decNoteToggle: string;
+  decNotePlaceholder: string;
+  decTimelineBtn: string;
+  decTimelineHide: string;
+  decTimelineLoading: string;
+  decTimelineEmpty: string;
+  decTimelineError: (msg: string) => string;
+  decTimelineFrame: (idx: number, total: number) => string;
+  decTimelinePrev: string;
+  decTimelineNext: string;
+  decEvidenceRaw: string;
+  decNoEvidence: string;
+  decResolvedToast: (verdict: string) => string;
+  decKindLabels: Record<string, string>;
+  decStatusLabels: Record<string, string>;
+  // Collapsible Telemetry Drawer
+  telemetryTitle: string;
+  telemetryExpand: string;
+  telemetryCollapse: string;
+  telemetryAutoTag: string;
+  // Kernel telemetry sections
+  secTrain: string;
+  emptyTrain: string;
+  secInvariants: string;
+  emptyInvariants: string;
+  secHealing: string;
+  emptyHealing: string;
+  trainEjections: (n: number) => string;
+  invHits: (trueHits: number, overrideHits: number) => string;
+  healRetries: (n: number) => string;
+  healDepth: (n: number) => string;
+  copiedHashToast: (h: string) => string;
   secConflicts: string;
   secSessions: string;
   secThreads: string;
@@ -138,8 +208,10 @@ const EN: Messages = {
   briefAlertOverlap: (n) => `${n} overlapping path pair(s) found. Review 3-way check results and claims.`,
   briefSync: (n) => `${n} three-round coordination thread(s) currently active.`,
   briefEmpty: "No active sessions yet. New turns register automatically.",
+  briefStalled: (n) => `Zero conflicts. ${n} session(s) look stalled (idle without completion).`,
   briefBehind: (n) => `Zero conflicts. ${n} session(s) are behind origin/main.`,
   briefClean: (n) => `All ${n} active session(s) are conflict-free.`,
+  stalledBadge: "Stalled",
   quips: [
     "All clear for conflict-free merges. Checking worktrees.",
     "Overlapping files get a zero-pollution 3-way merge check.",
@@ -156,6 +228,80 @@ const EN: Messages = {
   tabConflicts: "Conflicts",
   tabThreads: "Threads",
   tabLocks: "Locks",
+  tabKernel: "Kernel",
+  ksAria: "Global kill switch and autonomy budgets",
+  ksNominal: "NOMINAL",
+  ksL1: "L1 FREEZE",
+  ksL2: "L2 NO-MUTATE",
+  ksL3: "L3 HARD STOP",
+  ksSafeHalt: "SAFE_HALT",
+  ksEpoch: (epoch) => `E${epoch}`,
+  ksBtnFreeze: "L1 Freeze",
+  ksBtnHardStop: "L3 Hard Stop",
+  ksBtnResume: "Resume",
+  ksReasonFreeze: "Manual L1 freeze from Control Room",
+  ksReasonHardStop: "Manual L3 hard stop from Control Room",
+  ksReasonResume: "Manual resume from Control Room",
+  ksSafeHaltHint: "SAFE_HALT latched — requires signed CLI unkill",
+  ksUpdatedToast: (lvl) => `Kill switch set to ${lvl}`,
+  budgetPr: "PR/h",
+  budgetTokens: "Tokens",
+  budgetHealers: "Healers",
+  budgetRefresh: "Click to refresh autonomy budgets",
+  budgetEmpty: "Budgets —",
+  budgetUpdatedToast: "Autonomy budgets refreshed",
+  briefSafeHalt: "SAFE_HALT is latched. All autonomous actions are stopped until signed CLI recovery.",
+  briefKillSwitch: (lvl) => `Global kill switch is active: ${lvl}.`,
+  briefDecisions: (n) => `${n} decision card(s) awaiting operator approval.`,
+  statDecisions: "Decisions",
+  secDecisions: "Decision Queue",
+  emptyDecisions: "All clear — no pending decisions awaiting review.",
+  decShowAll: "All",
+  decPendingOnly: "Pending",
+  decApprove: "Approve",
+  decReject: "Reject",
+  decDowngrade: "Downgrade",
+  decNoteToggle: "Note",
+  decNotePlaceholder: "Optional operator note for verdict audit…",
+  decTimelineBtn: "Timeline",
+  decTimelineHide: "Hide Timeline",
+  decTimelineLoading: "Loading diff timeline…",
+  decTimelineEmpty: "No timeline frames recorded for this job yet.",
+  decTimelineError: (m) => `Timeline error: ${m}`,
+  decTimelineFrame: (i, n) => `${i} / ${n}`,
+  decTimelinePrev: "Prev",
+  decTimelineNext: "Next",
+  decEvidenceRaw: "Raw evidence JSON",
+  decNoEvidence: "No evidence attached.",
+  decResolvedToast: (v) => `Decision marked ${v}`,
+  decKindLabels: {
+    L3_MUTATION_APPROVAL: "L3 Mutation",
+    CONSTITUTION_AMENDMENT: "Constitution",
+    ESCALATED_CONFLICT_OR_BISECT: "Escalated Conflict",
+    BUDGET_OR_LOOP_BREACH: "Budget / Loop Breach",
+  },
+  decStatusLabels: {
+    pending: "Pending",
+    approved: "Approved",
+    rejected: "Rejected",
+    downgraded: "Downgraded",
+    expired: "Expired",
+  },
+  telemetryTitle: "Mesh Telemetry",
+  telemetryExpand: "Expand",
+  telemetryCollapse: "Collapse",
+  telemetryAutoTag: "Auto",
+  secTrain: "Ship Train Queue",
+  emptyTrain: "No items in the Ship Train queue.",
+  secInvariants: "Invariant Firewall",
+  emptyInvariants: "No invariants registered.",
+  secHealing: "Self-Healing Jobs",
+  emptyHealing: "No active self-healing jobs.",
+  trainEjections: (n) => `eject ×${n}`,
+  invHits: (tr, ov) => `hit ${tr} · ovr ${ov}`,
+  healRetries: (n) => `retry ${n}`,
+  healDepth: (n) => `depth ${n}`,
+  copiedHashToast: (h) => `Copied hash: ${h}`,
   secConflicts: "Worktree Conflicts",
   secSessions: "Active Sessions & Worktrees",
   secThreads: "3-Round Coordination",
@@ -254,8 +400,10 @@ const KO: Messages = {
   briefAlertOverlap: (n) => `경로 중복 ${n}쌍이 있어요. 3-way 검사 결과와 점유 범위를 확인해 주세요.`,
   briefSync: (n) => `3라운드 조율 스레드 ${n}건이 진행 중이에요.`,
   briefEmpty: "활성 세션이 없어요. 새 턴이 시작되면 자동 등록됩니다.",
+  briefStalled: (n) => `충돌 0건. 다만 정지 의심(stalled) 세션이 ${n}개 있어요.`,
   briefBehind: (n) => `충돌 0건. 다만 origin/main보다 뒤처진 세션이 ${n}개 있어요.`,
   briefClean: (n) => `활성 세션 ${n}개 전부 충돌 0건. 정상 상태예요.`,
+  stalledBadge: "정지 의심",
   quips: [
     "무충돌 머지 준비 완료. 워크트리 상태 확인 중.",
     "겹치는 파일은 3-way로 라인 단위까지 검증하고 있어요.",
@@ -272,6 +420,80 @@ const KO: Messages = {
   tabConflicts: "충돌",
   tabThreads: "조율",
   tabLocks: "락·인계",
+  tabKernel: "커널",
+  ksAria: "전역 킬 스위치 및 자율성 예산",
+  ksNominal: "NOMINAL",
+  ksL1: "L1 동결",
+  ksL2: "L2 변경 차단",
+  ksL3: "L3 강제 정지",
+  ksSafeHalt: "SAFE_HALT",
+  ksEpoch: (epoch) => `E${epoch}`,
+  ksBtnFreeze: "L1 동결",
+  ksBtnHardStop: "L3 정지",
+  ksBtnResume: "재개",
+  ksReasonFreeze: "관제실 수동 L1 동결",
+  ksReasonHardStop: "관제실 수동 L3 강제 정지",
+  ksReasonResume: "관제실 수동 정상 재개",
+  ksSafeHaltHint: "SAFE_HALT 래치됨 — 서명된 CLI unkill 필요",
+  ksUpdatedToast: (lvl) => `킬 스위치 상태 변경: ${lvl}`,
+  budgetPr: "PR/h",
+  budgetTokens: "토큰",
+  budgetHealers: "힐러",
+  budgetRefresh: "클릭하여 자율성 예산 새로고침",
+  budgetEmpty: "예산 —",
+  budgetUpdatedToast: "자율성 예산을 새로고침했습니다",
+  briefSafeHalt: "SAFE_HALT가 잠겨 있습니다. 서명된 CLI 복구 전까지 모든 자율 실행이 중단됩니다.",
+  briefKillSwitch: (lvl) => `전역 킬 스위치가 활성화되어 있습니다: ${lvl}.`,
+  briefDecisions: (n) => `운영자 승인이 필요한 결정 카드 ${n}건이 대기 중이에요.`,
+  statDecisions: "대기 결정",
+  secDecisions: "결정 큐 (Decision Queue)",
+  emptyDecisions: "정상 상태 — 승인 대기 중인 결정이 없습니다.",
+  decShowAll: "전체",
+  decPendingOnly: "대기만",
+  decApprove: "승인",
+  decReject: "반려",
+  decDowngrade: "강등",
+  decNoteToggle: "메모",
+  decNotePlaceholder: "판결 감사 로그용 선택 메모…",
+  decTimelineBtn: "타임라인",
+  decTimelineHide: "타임라인 닫기",
+  decTimelineLoading: "Diff 타임라인 불러오는 중…",
+  decTimelineEmpty: "이 작업에 기록된 타임라인 프레임이 없습니다.",
+  decTimelineError: (m) => `타임라인 오류: ${m}`,
+  decTimelineFrame: (i, n) => `${i} / ${n}`,
+  decTimelinePrev: "이전",
+  decTimelineNext: "다음",
+  decEvidenceRaw: "증거 원본 JSON",
+  decNoEvidence: "첨부된 증거가 없습니다.",
+  decResolvedToast: (v) => `결정 처리됨: ${v}`,
+  decKindLabels: {
+    L3_MUTATION_APPROVAL: "L3 변경 승인",
+    CONSTITUTION_AMENDMENT: "헌법 개정",
+    ESCALATED_CONFLICT_OR_BISECT: "에스컬레이션 충돌",
+    BUDGET_OR_LOOP_BREACH: "예산/루프 위반",
+  },
+  decStatusLabels: {
+    pending: "대기",
+    approved: "승인됨",
+    rejected: "반려됨",
+    downgraded: "강등됨",
+    expired: "만료됨",
+  },
+  telemetryTitle: "메쉬 텔레메트리",
+  telemetryExpand: "펼치기",
+  telemetryCollapse: "접기",
+  telemetryAutoTag: "자동",
+  secTrain: "Ship Train 큐",
+  emptyTrain: "Ship Train 큐에 대기 항목이 없습니다.",
+  secInvariants: "불변성 방화벽",
+  emptyInvariants: "등록된 불변성 규칙이 없습니다.",
+  secHealing: "자가 치유 작업",
+  emptyHealing: "실행 중인 자가 치유 작업이 없습니다.",
+  trainEjections: (n) => `퇴출 ×${n}`,
+  invHits: (tr, ov) => `적중 ${tr} · 우회 ${ov}`,
+  healRetries: (n) => `재시도 ${n}`,
+  healDepth: (n) => `깊이 ${n}`,
+  copiedHashToast: (h) => `해시 복사됨: ${h}`,
   secConflicts: "교차 워크트리 충돌",
   secSessions: "활성 세션 & 워크트리",
   secThreads: "3라운드 조율 타임라인",
@@ -370,8 +592,10 @@ const ZH: Messages = {
   briefAlertOverlap: (n) => `发现 ${n} 组路径重叠，请查看 3-way 检测结果与声明范围。`,
   briefSync: (n) => `当前有 ${n} 个 3 轮协调线程正在进行。`,
   briefEmpty: "暂无活跃会话，新回合开始时会自动注册。",
+  briefStalled: (n) => `0 冲突。但有 ${n} 个会话疑似卡住（闲置未完成）。`,
   briefBehind: (n) => `0 冲突。但有 ${n} 个会话落后于 origin/main。`,
   briefClean: (n) => `全部 ${n} 个活跃会话均无冲突，状态良好。`,
+  stalledBadge: "疑似卡住",
   quips: [
     "无冲突合并就绪，正在检查工作树状态。",
     "重叠文件会执行零污染 3-way 合并预检。",
@@ -388,6 +612,80 @@ const ZH: Messages = {
   tabConflicts: "冲突",
   tabThreads: "协调",
   tabLocks: "锁·交接",
+  tabKernel: "内核",
+  ksAria: "全局熔断开关与自治预算",
+  ksNominal: "NOMINAL",
+  ksL1: "L1 冻结",
+  ksL2: "L2 禁改",
+  ksL3: "L3 急停",
+  ksSafeHalt: "SAFE_HALT",
+  ksEpoch: (epoch) => `E${epoch}`,
+  ksBtnFreeze: "L1 冻结",
+  ksBtnHardStop: "L3 急停",
+  ksBtnResume: "恢复",
+  ksReasonFreeze: "控制室手动 L1 冻结",
+  ksReasonHardStop: "控制室手动 L3 急停",
+  ksReasonResume: "控制室手动恢复运行",
+  ksSafeHaltHint: "SAFE_HALT 已锁定 — 需通过签名 CLI unkill 解除",
+  ksUpdatedToast: (lvl) => `熔断开关已设为 ${lvl}`,
+  budgetPr: "PR/h",
+  budgetTokens: "Tokens",
+  budgetHealers: "自愈器",
+  budgetRefresh: "点击刷新自治预算",
+  budgetEmpty: "预算 —",
+  budgetUpdatedToast: "自治预算已刷新",
+  briefSafeHalt: "SAFE_HALT 已锁定。在签名 CLI 恢复前所有自治操作已停止。",
+  briefKillSwitch: (lvl) => `全局熔断开关已激活: ${lvl}。`,
+  briefDecisions: (n) => `有 ${n} 张决策卡等待操作员审批。`,
+  statDecisions: "待决策",
+  secDecisions: "决策队列 (Decision Queue)",
+  emptyDecisions: "一切正常 — 暂无待审批决策。",
+  decShowAll: "全部",
+  decPendingOnly: "仅待处理",
+  decApprove: "批准",
+  decReject: "拒绝",
+  decDowngrade: "降级",
+  decNoteToggle: "备注",
+  decNotePlaceholder: "可选的审批审计备注…",
+  decTimelineBtn: "时间线",
+  decTimelineHide: "收起时间线",
+  decTimelineLoading: "正在加载 Diff 时间线…",
+  decTimelineEmpty: "该任务暂无时间线帧记录。",
+  decTimelineError: (m) => `时间线错误: ${m}`,
+  decTimelineFrame: (i, n) => `${i} / ${n}`,
+  decTimelinePrev: "上一帧",
+  decTimelineNext: "下一帧",
+  decEvidenceRaw: "原始证据 JSON",
+  decNoEvidence: "暂无附加证据。",
+  decResolvedToast: (v) => `决策已标记为 ${v}`,
+  decKindLabels: {
+    L3_MUTATION_APPROVAL: "L3 变更审批",
+    CONSTITUTION_AMENDMENT: "宪章修订",
+    ESCALATED_CONFLICT_OR_BISECT: "升级冲突/二分",
+    BUDGET_OR_LOOP_BREACH: "预算/循环越界",
+  },
+  decStatusLabels: {
+    pending: "待处理",
+    approved: "已批准",
+    rejected: "已拒绝",
+    downgraded: "已降级",
+    expired: "已过期",
+  },
+  telemetryTitle: "网格遥测",
+  telemetryExpand: "展开",
+  telemetryCollapse: "收起",
+  telemetryAutoTag: "自动",
+  secTrain: "Ship Train 队列",
+  emptyTrain: "Ship Train 队列为空。",
+  secInvariants: "不变量防火墙",
+  emptyInvariants: "暂无已注册的不变量规则。",
+  secHealing: "自愈任务",
+  emptyHealing: "暂无活跃的自愈任务。",
+  trainEjections: (n) => `剔除 ×${n}`,
+  invHits: (tr, ov) => `命中 ${tr} · 豁免 ${ov}`,
+  healRetries: (n) => `重试 ${n}`,
+  healDepth: (n) => `深度 ${n}`,
+  copiedHashToast: (h) => `已复制哈希: ${h}`,
   secConflicts: "跨工作树冲突",
   secSessions: "活跃会话与工作树",
   secThreads: "3 轮协调时间线",
@@ -486,8 +784,10 @@ const JA: Messages = {
   briefAlertOverlap: (n) => `パス重複が ${n}組 あります。3-way 検査結果と担当範囲を確認してください。`,
   briefSync: (n) => `3ラウンド調整スレッドが ${n}件 進行中です。`,
   briefEmpty: "アクティブなセッションはありません。新規ターン開始時に自動登録されます。",
+  briefStalled: (n) => `競合 0件。ただし停止疑いのセッションが ${n}件 あります。`,
   briefBehind: (n) => `競合 0件。ただし origin/main より遅れているセッションが ${n}件 あります。`,
   briefClean: (n) => `全 ${n} セッション競合 0件。正常稼働中です。`,
+  stalledBadge: "停止疑い",
   quips: [
     "無衝突マージ準備完了。ワークツリーを確認中。",
     "重複ファイルはゼロ汚染 3-way チェックで行単位まで検証します。",
@@ -504,6 +804,80 @@ const JA: Messages = {
   tabConflicts: "競合",
   tabThreads: "調整",
   tabLocks: "ロック",
+  tabKernel: "カーネル",
+  ksAria: "グローバルキルスイッチと自律予算",
+  ksNominal: "NOMINAL",
+  ksL1: "L1 凍結",
+  ksL2: "L2 変更禁止",
+  ksL3: "L3 強制停止",
+  ksSafeHalt: "SAFE_HALT",
+  ksEpoch: (epoch) => `E${epoch}`,
+  ksBtnFreeze: "L1 凍結",
+  ksBtnHardStop: "L3 停止",
+  ksBtnResume: "再開",
+  ksReasonFreeze: "管制室から手動 L1 凍結",
+  ksReasonHardStop: "管制室から手動 L3 強制停止",
+  ksReasonResume: "管制室から手動再開",
+  ksSafeHaltHint: "SAFE_HALT ラッチ中 — 署名付き CLI unkill が必要",
+  ksUpdatedToast: (lvl) => `キルスイッチを ${lvl} に設定しました`,
+  budgetPr: "PR/h",
+  budgetTokens: "Tokens",
+  budgetHealers: "ヒーラー",
+  budgetRefresh: "クリックで自律予算を更新",
+  budgetEmpty: "予算 —",
+  budgetUpdatedToast: "自律予算を更新しました",
+  briefSafeHalt: "SAFE_HALT がラッチされています。署名付き CLI で復旧するまで自律処理は停止中です。",
+  briefKillSwitch: (lvl) => `グローバルキルスイッチが有効です: ${lvl}。`,
+  briefDecisions: (n) => `オペレーター承認待ちの決定カードが ${n}件 あります。`,
+  statDecisions: "承認待ち",
+  secDecisions: "決定キュー (Decision Queue)",
+  emptyDecisions: "異常なし — 承認待ちの決定はありません。",
+  decShowAll: "すべて",
+  decPendingOnly: "待機中のみ",
+  decApprove: "承認",
+  decReject: "却下",
+  decDowngrade: "降格",
+  decNoteToggle: "メモ",
+  decNotePlaceholder: "監査用の任意メモ…",
+  decTimelineBtn: "タイムライン",
+  decTimelineHide: "タイムラインを閉じる",
+  decTimelineLoading: "Diff タイムラインを読込中…",
+  decTimelineEmpty: "このジョブのタイムラインフレームはありません。",
+  decTimelineError: (m) => `タイムラインエラー: ${m}`,
+  decTimelineFrame: (i, n) => `${i} / ${n}`,
+  decTimelinePrev: "前へ",
+  decTimelineNext: "次へ",
+  decEvidenceRaw: "証拠 JSON 原文",
+  decNoEvidence: "証拠データはありません。",
+  decResolvedToast: (v) => `決定を ${v} に更新しました`,
+  decKindLabels: {
+    L3_MUTATION_APPROVAL: "L3 変更承認",
+    CONSTITUTION_AMENDMENT: "憲法改正",
+    ESCALATED_CONFLICT_OR_BISECT: "競合エスカレーション",
+    BUDGET_OR_LOOP_BREACH: "予算/ループ違反",
+  },
+  decStatusLabels: {
+    pending: "待機中",
+    approved: "承認済",
+    rejected: "却下",
+    downgraded: "降格",
+    expired: "期限切れ",
+  },
+  telemetryTitle: "メッシュテレメトリ",
+  telemetryExpand: "展開",
+  telemetryCollapse: "折りたたむ",
+  telemetryAutoTag: "自動",
+  secTrain: "Ship Train キュー",
+  emptyTrain: "Ship Train キューに項目はありません。",
+  secInvariants: "不変条件ファイアウォール",
+  emptyInvariants: "登録された不変条件はありません。",
+  secHealing: "自己修復ジョブ",
+  emptyHealing: "稼働中の自己修復ジョブはありません。",
+  trainEjections: (n) => `除外 ×${n}`,
+  invHits: (tr, ov) => `検出 ${tr} · 上書き ${ov}`,
+  healRetries: (n) => `再試行 ${n}`,
+  healDepth: (n) => `深さ ${n}`,
+  copiedHashToast: (h) => `ハッシュをコピーしました: ${h}`,
   secConflicts: "ワークツリー競合",
   secSessions: "稼働セッション & ワークツリー",
   secThreads: "3ラウンド調整タイムライン",

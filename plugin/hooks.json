@@ -1,35 +1,49 @@
 {
-  "SessionStart": [
-    {
-      "command": "./bin/coord-broker hook session-start",
-      "timeout": 10,
-      "type": "command"
-    }
-  ],
-  "PreInvocation": [
-    {
-      "command": "./bin/coord-broker hook pre-invocation",
-      "timeout": 10,
-      "type": "command"
-    }
-  ],
-  "PreToolUse": [
-    {
-      "matcher": "schedule",
-      "hooks": [
-        {
-          "command": "./bin/coord-broker hook pre-tool-use",
-          "timeout": 10,
-          "type": "command"
-        }
-      ]
-    }
-  ],
-  "Stop": [
-    {
-      "command": "./bin/coord-broker hook stop",
-      "timeout": 10,
-      "type": "command"
-    }
-  ]
+  "coord-broker": {
+    "SessionStart": [
+      {
+        "command": "./bin/coord-broker hook session-start",
+        "timeout": 10,
+        "type": "command"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "command": "./bin/coord-broker hook pre-invocation",
+        "timeout": 10,
+        "type": "command"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "schedule|edit_file|write_file|run_command|coord_.*",
+        "hooks": [
+          {
+            "command": "./bin/coord-broker hook pre-tool-use",
+            "timeout": 10,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "command": "./bin/coord-broker hook post-tool-use",
+            "timeout": 10,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "command": "./bin/coord-broker hook stop",
+        "timeout": 10,
+        "type": "command"
+      }
+    ]
+  }
 }

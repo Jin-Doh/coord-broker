@@ -33,9 +33,10 @@
 - **무오염 3-way 워크트리 충돌 감지** — 임시 `GIT_INDEX_FILE` + `GIT_OBJECT_DIRECTORY` + `GIT_ALTERNATE_OBJECT_DIRECTORIES`로 `git merge-tree --write-tree`를 실행해 실제 `.git/objects` 오염 **0건**으로 `merge_conflict`(실제 충돌)와 `clean_merge`(자동 병합 가능)를 정밀 구분합니다.
 - **최대 3라운드 수평 조율 프로토콜** — 사전순 데드락 방지 락, 4라운드 자동 에스컬레이션, 합의 시 소유권 원자적 갱신.
 - **제로 토큰 블로킹 워처** — GitLab 파이프라인/잡/MR, HTTP 헬스체크, 형제 세션, 자원 락 해제를 LLM 턴 낭비 없이 대기합니다.
-- **Antigravity 라이프사이클 훅** — `SessionStart`, `PreInvocation`(충돌·형제 세션·Overseer 메모 주입), `PreToolUse[schedule]`(60초 초과 무조건 타이머 차단), `Stop` 가드. 종료된 자식 서브에이전트 및 아카이브 세션은 자동으로 필터링·정리됩니다.
-- **옵트인 `pre-commit` 가드 CLI** — 저장소의 `core.hooksPath`를 건드리지 않고, 스테이징 파일이 타 세션 점유 범위와 겹치면 커밋을 차단합니다.
-- **다국어 인터랙티브 MCP App 관제실** — **한국어 · English · 简体中文 · 日本語** 실시간 전환, 라이트/다크 적응형 UI, 1줄 컴팩트 히어로 토글, Overseer 1줄 지시 메모, 로컬 에디터(**RSCode / VS Code / Cursor / Windsurf / Zed**) 직접 열기 지원.
+- **Antigravity 라이프사이클 훅** — `SessionStart`, `PreInvocation`(충돌·멈춘 세션(`stalled`)·Overseer 메모 주입), `PreToolUse`(Option A 파일 편집/`git commit`/`git push` 충돌 가드, 선택형 `COORD_PROTECTED_PATHS`, 60초 초과 무조건 타이머 차단, 전역 Kill Switch, opt-in AST Hypervisor), `PostToolUse`(`touched_paths` 자동 추적), 다국어 `Stop` 가드. 같은 `.gemini/antigravity/worktrees/` 워크트리의 부모·서브에이전트 상호 차단은 자동 제외합니다.
+- **opt-in AST Hypervisor & OS 샌드박스 (`v0.2.0`)** — `mvdan.cc/sh/v3` 셸 AST 분석(`COORD_HYPERVISOR_ENFORCE=1`): 읽기 전용 SSH 점검(`systemctl status`, `journalctl`, `docker ps/logs`, `git -C ... status`)은 허용하고 변경/불투명 Tier 3 명령은 Control Room 단일 사용 승인 카드 또는 Ed25519 서명 `coord-broker exec`로 게이팅합니다. macOS Seatbelt fail-closed 포트 allowlist 및 Linux `bubblewrap` 격리 지원.
+- **CoW 스냅샷 & 워크트리 포크 (`v0.2.0`)** — APFS/reflink `clonefile` 체크포인트, WAL-safe SQLite `VACUUM INTO` 백업, 스파스 파일 폭탄 방어, 롤백 및 격리 포크(`coord-broker snapshot`).
+- **다국어 인터랙티브 MCP App 관제실** — **전역 Kill Switch 바**, **Decision Queue 승인 대기 패널**(`L3_MUTATION_APPROVAL` 1-클릭 승인/다운그레이드/거절), `stalled` 배지, **한국어 · English · 简体中文 · 日本語** 실시간 전환, Overseer 1줄 지시 메모, 로컬 에디터(**RSCode / VS Code / Cursor / Windsurf / Zed**) 직접 열기 지원.
 
 ## Antigravity 간편 설치
 

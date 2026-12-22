@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Jin-Doh/coord-broker/internal/crypto"
 	"github.com/Jin-Doh/coord-broker/internal/model"
 	"github.com/Jin-Doh/coord-broker/internal/store"
 )
@@ -46,6 +47,9 @@ type Config struct {
 	ErgoBin    string
 	Targets    []string
 	HTTPClient *http.Client
+	// ClaimFn is an optional local atomic claim hook invoked before executing a job.
+	// Returning (false, nil) skips the job cleanly without error.
+	ClaimFn func(ctx context.Context, jobID string) (bool, error)
 }
 
 // Bridge pulls pending ACP handoffs from Master and dispatches them locally.
@@ -69,9 +73,13 @@ type handoffPayload struct {
 	Title    string   `json:"title,omitempty"`
 }
 
+type agPromptBlock struct {
+	Text string `json:"text"`
+}
+
 type createConversationRequest struct {
-	Prompt string `json:"prompt"`
-	Title  string `json:"title,omitempty"`
+	Prompt []agPromptBlock `json:"prompt"`
+	Title  string          `json:"title,omitempty"`
 }
 
 type createConversationResponse struct {
@@ -234,6 +242,19 @@ func (b *Bridge) processJob(ctx context.Context, masterURL string, job model.Han
 		return false, fmt.Errorf("decode handoff payload %s: %w", job.ID, err)
 	}
 
+	if err := validatePayloadPaths(payload); err != nil {
+		return false, fmt.Errorf("handoff %s rejected: %w", job.ID, err)
+	}
+	if b.cfg.ClaimFn != nil {
+		ok, claimErr := b.cfg.ClaimFn(ctx, job.ID)
+		if claimErr != nil {
+			return true, fmt.Errorf("handoff %s local claim: %s", job.ID, b.redact(claimErr.Error()))
+		}
+		if !ok {
+			return false, nil
+		}
+	}
+
 	job.Status = "running"
 	job.UpdatedAt = time.Now().UTC()
 	if b.store != nil {
@@ -301,6 +322,7 @@ func (b *Bridge) runAuditOnly(ctx context.Context, payload handoffPayload) (json
 	}
 
 	cmd := exec.CommandContext(ctx, b.cfg.ErgoBin, args...)
+	cmd.Env = scrubbedEnv(os.Environ())
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -344,7 +366,7 @@ func (b *Bridge) runPatchAndMR(ctx context.Context, job model.HandoffJob, payloa
 		title = fmt.Sprintf("Handoff %s", job.ID)
 	}
 	reqBytes, err := json.Marshal(createConversationRequest{
-		Prompt: structuredPrompt,
+		Prompt: []agPromptBlock{{Text: structuredPrompt}},
 		Title:  title,
 	})
 	if err != nil {
@@ -418,9 +440,6 @@ func (b *Bridge) patchHandoff(ctx context.Context, masterURL, id string, body pa
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
-		return nil
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("patch handoff HTTP %d", resp.StatusCode)
 	}
@@ -444,7 +463,59 @@ func (b *Bridge) redact(s string) string {
 	if csrf := strings.TrimSpace(b.cfg.CSRFToken); csrf != "" {
 		out = strings.ReplaceAll(out, csrf, "[REDACTED:CSRF_TOKEN]")
 	}
+	return string(crypto.RedactSecrets([]byte(out)))
+}
+
+var allowedEnvKeys = map[string]struct{}{
+	"PATH":            {},
+	"HOME":            {},
+	"USER":            {},
+	"LOGNAME":         {},
+	"SHELL":           {},
+	"TERM":            {},
+	"LANG":            {},
+	"LC_ALL":          {},
+	"LC_CTYPE":        {},
+	"TZ":              {},
+	"TMPDIR":          {},
+	"XDG_CONFIG_HOME": {},
+	"XDG_CACHE_HOME":  {},
+	"XDG_DATA_HOME":   {},
+	"GOPATH":          {},
+	"GOMODCACHE":      {},
+	"GOCACHE":         {},
+}
+
+func scrubbedEnv(base []string) []string {
+	out := make([]string, 0, len(allowedEnvKeys))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if _, allow := allowedEnvKeys[k]; allow {
+			out = append(out, entry)
+		}
+	}
 	return out
+}
+
+func validatePayloadPaths(payload handoffPayload) error {
+	if root := strings.TrimSpace(payload.RepoRoot); root != "" {
+		if !filepath.IsAbs(root) {
+			return fmt.Errorf("repo_root must be absolute: %q", root)
+		}
+		if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
+			return fmt.Errorf("repo_root does not exist or is not a directory: %q", root)
+		}
+	}
+	for _, f := range payload.Files {
+		cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(f)))
+		if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+			return fmt.Errorf("path traversal rejected in files: %q", f)
+		}
+	}
+	return nil
 }
 
 func buildPatchAndMRPrompt(job model.HandoffJob, payload handoffPayload) string {

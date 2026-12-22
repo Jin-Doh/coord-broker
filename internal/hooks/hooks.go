@@ -15,7 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Jin-Doh/coord-broker/internal/hypervisor"
 	"github.com/Jin-Doh/coord-broker/internal/model"
+	"github.com/Jin-Doh/coord-broker/internal/policy"
 	"github.com/Jin-Doh/coord-broker/internal/reconcile"
 	"github.com/Jin-Doh/coord-broker/internal/store"
 )
@@ -100,8 +102,8 @@ var (
 	// Require explicit CI/deploy/MR/job/session/resource-lock keywords; avoid matching bare numbers or generic words ("verify", "lock").
 	systemWaitPromptRe = regexp.MustCompile(`(?i)(\b(pipeline|gitlab|build-and-sign|promote-stable|deploy|rollout|healthz|session|ci|merge)\b|verify[- ](stage|job)|verify\s+(ci|mr|deploy|pipeline|build)|(resource|deploy|merge|migration)\s+lock|lock\s+release|mr\s*!?\d+|job\s+\d+|형제|세션|배포|파이프라인|빌드)`)
 
-	falseWaitSubjectRe = regexp.MustCompile(`(?i)(파이프라인|\bci\b|배포|빌드|테스트|알림|타이머|형제\s*세션|워커|task-|롤아웃|검증|완료|pipeline|deploy|build|job|流水线|部署|构建|测试|パイプライン|デプロイ|ビルド|テスト)`)
-	falseWaitVerbRe    = regexp.MustCompile(`(?i)(기다리겠|대기하겠|기다립니다|대기합니다|대기\s*중|기다리는\s*중|후\s*확인하겠|알림을\s*기다|재개하겠|will\s+wait|waiting\s+for|等待|稍等|完成后|待ちます|待機|待って)`)
+	falseWaitSubjectRe = regexp.MustCompile(`(?i)(파이프라인|\bci\b|배포|빌드|테스트|알림|타이머|형제\s*세션|워커|task-|롤아웃|검증|완료|잡|\bmr\b|이미지|승격|promote|파이프|워크플로|pipeline|deploy|build|job|流水线|部署|构建|测试|パイプライン|デプロイ|ビルド|テスト)`)
+	falseWaitVerbRe    = regexp.MustCompile(`(?i)(기다리겠|대기하겠|기다립니다|대기합니다|대기\s*중|기다리는\s*중|후\s*확인하겠|알림을\s*기다|재개하겠|후\s*(?:[가-힣a-zA-Z0-9_\s]{0,20})?(?:확인(?:해|하고|하겠|합니다|할\s*예정)|재개|진행|머지|배포|이어갑니다|이어가겠)|(?:통과|완료|성공)\s*(?:즉시|시|되면|후)\s*(?:[가-힣a-zA-Z0-9_\s]{0,20})?(?:머지|배포|진행|이어|재개|확인)(?:합니다|하겠|할\s*예정)|(?:실행|진행|빌드|배포)\s*중(?:입니다|이며).*(?:확인|머지|배포|이어|재개)|(?:check|verify|resume|proceed|merge|deploy)\s+(?:again\s+)?(?:in|after)\s+\d+\s*(?:s|sec|seconds?|m|min|minutes?)|will\s+(?:check|verify|resume|merge|deploy)\s+(?:once|when|after)|will\s+wait|waiting\s+for|等待|稍等|完成后|待ちます|待機|待って)`)
 
 	humanWaitRe = regexp.MustCompile(`(?i)(승인(?:을|이|\s)*(?:기다|부탁|필요|후\s*진행)|답변(?:을|이|\s)*(?:기다|부탁)|알려주|결정해|선택해|확인\s*부탁|할까요\?|어떨까요\?|please\s+confirm|let\s+me\s+know|请确认|请问|ご確認ください|よろしいですか)`)
 
@@ -158,18 +160,26 @@ func HandleSessionStart(ctx context.Context, st *store.Store, in HookInput) ([]b
 	return []byte(emptyResponseJSON), nil
 }
 
-// HandlePreInvocation injects a debounced coordination notice on invocation 0 when signals exist.
+// HandlePreInvocation injects a debounced coordination notice on invocation 0 (and periodic mid-turn checks)
+// while refreshing session heartbeat and surfacing stalled sibling sessions.
 func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]byte, error) {
-	if in.InvocationNum > 0 || isChildSubagentEnv(in.ConversationID) {
+	if isChildSubagentEnv(in.ConversationID) {
 		return []byte(emptyResponseJSON), nil
 	}
 	if st == nil || strings.TrimSpace(in.ConversationID) == "" {
 		return []byte(emptyResponseJSON), nil
 	}
+	isMidTurn := in.InvocationNum > 0
+	hasUrgent := false
+	if isMidTurn && in.InvocationNum%5 != 0 {
+		return []byte(emptyResponseJSON), nil
+	}
 
-	rctx, rcancel := context.WithTimeout(ctx, time.Second)
-	reconcile.ReconcileAntigravitySessions(rctx, st, os.Getenv("ANTIGRAVITY_LS_ADDRESS"), os.Getenv("ANTIGRAVITY_CSRF_TOKEN"), 20*time.Minute)
-	rcancel()
+	if !isMidTurn {
+		rctx, rcancel := context.WithTimeout(ctx, time.Second)
+		reconcile.ReconcileAntigravitySessions(rctx, st, os.Getenv("ANTIGRAVITY_LS_ADDRESS"), os.Getenv("ANTIGRAVITY_CSRF_TOKEN"), 20*time.Minute)
+		rcancel()
+	}
 
 	cwd := pickCwd(in)
 	var repoRoot, wtPath, branch, headSHA string
@@ -213,7 +223,7 @@ func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]
 		signals = append(signals, fmt.Sprintf("미처리 조율 스레드 %d건: %s (coord_get_thread로 확인)", len(threads), strings.Join(parts, ", ")))
 	}
 
-	// (b) Active sibling sessions and path/resource conflicts in same repoRoot.
+	// (b) Active sibling sessions and path/resource conflicts in same repoRoot (claimed + touched).
 	if repoRoot != "" {
 		if active, err := st.ListActiveSessions(repoRoot, false); err == nil {
 			var siblings []model.SessionRecord
@@ -224,9 +234,17 @@ func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]
 				siblings = append(siblings, s)
 			}
 			if len(siblings) > 0 {
+				now := time.Now().UTC()
+				stalledAfter := reconcile.StalledThreshold()
+				selfPaths := combinePaths(self.ClaimedPaths, self.TouchedPaths)
 				var conflicts []string
+				var stalledParts []string
 				for _, sib := range siblings {
-					pOverlap := findPathOverlaps(self.ClaimedPaths, sib.ClaimedPaths)
+					if stalled, reason, _ := reconcile.EvaluateSessionStalled(sib, now, stalledAfter); stalled {
+						stalledParts = append(stalledParts, fmt.Sprintf("%s(%s)", shortID(sib.SessionID), reason))
+					}
+					sibPaths := combinePaths(sib.ClaimedPaths, sib.TouchedPaths)
+					pOverlap := findPathOverlaps(selfPaths, sibPaths)
 					rOverlap := findExactOverlaps(self.ClaimedResources, sib.ClaimedResources)
 					if len(pOverlap) > 0 || len(rOverlap) > 0 {
 						detail := []string{}
@@ -241,15 +259,18 @@ func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]
 				}
 				if len(conflicts) > 0 {
 					signals = append(signals, fmt.Sprintf("형제 세션 %d개 활성 · 충돌 감지: %s (coord_coordinate_session으로 조율)", len(siblings), strings.Join(conflicts, ", ")))
-				} else {
+				} else if !isMidTurn {
 					signals = append(signals, fmt.Sprintf("동일 저장소 활성 형제 세션 %d개 (coord_list_active_sessions로 소유 범위 확인)", len(siblings)))
+				}
+				if !isMidTurn && len(stalledParts) > 0 {
+					signals = append(signals, fmt.Sprintf("정지(stalled) 의심 형제 세션 %d개: %s", len(stalledParts), strings.Join(stalledParts, ", ")))
 				}
 			}
 		}
 	}
 
-	// (c) Branch behind origin/main.
-	if behindMain > 0 {
+	// (c) Branch behind origin/main (turn-start only).
+	if !isMidTurn && behindMain > 0 {
 		signals = append(signals, fmt.Sprintf("현재 워크트리가 origin/main 대비 %d커밋 뒤처져 있습니다", behindMain))
 	}
 
@@ -259,7 +280,7 @@ func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]
 
 	notice := "[coord-broker] " + strings.Join(signals, " | ")
 
-	if strings.TrimSpace(in.ArtifactDirectoryPath) != "" {
+	if !hasUrgent && strings.TrimSpace(in.ArtifactDirectoryPath) != "" {
 		sum := sha256.Sum256([]byte(notice))
 		hash := hex.EncodeToString(sum[:])
 		if shouldSkipDebounce(in.ArtifactDirectoryPath, in.ConversationID, hash) {
@@ -283,9 +304,324 @@ func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]
 
 // HandlePreToolUse guards schedule tool calls against blind >60s polling timers for system waits.
 func HandlePreToolUse(in HookInput) ([]byte, error) {
-	if in.ToolCall.Name != "" && in.ToolCall.Name != "schedule" {
+	return HandlePreToolUseWithStore(context.Background(), nil, in)
+}
+
+// HandlePreToolUseWithStore guards schedule (blind >60s timers), coord_* (kill switch),
+// edit_file/write_file (kill switch + Option A sibling conflict block),
+// and run_command (kill switch, opt-in AST hypervisor Tier 3 gate with Control Room DecisionCard loop, git commit/push conflict block).
+func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInput) ([]byte, error) {
+	toolName := in.ToolCall.Name
+	switch {
+	case toolName == "" || toolName == "schedule":
+		return handleSchedulePreToolUse(in)
+
+	case strings.HasPrefix(toolName, "coord_"):
+		if isReadOnlyCoordTool(toolName) {
+			return marshalDecision("allow", "")
+		}
+		if st != nil {
+			if blocked, reason := checkKillSwitchDenied(ctx, st, 2); blocked {
+				return marshalDecision("deny", reason)
+			}
+		}
+		return marshalDecision("allow", "")
+
+	case toolName == "edit_file" || toolName == "write_file":
+		if st == nil {
+			return marshalDecision("allow", "")
+		}
+		if blocked, reason := checkKillSwitchDenied(ctx, st, 2); blocked {
+			return marshalDecision("deny", reason)
+		}
+		targetPath := extractTargetPathArg(in.ToolCall.Args)
+		if targetPath == "" {
+			return marshalDecision("allow", "")
+		}
+		cwd := pickCwd(in)
+
+		res, err := CheckEditGuard(ctx, st, targetPath, cwd, in.ConversationID)
+		if err == nil && !res.Allowed {
+			var parts []string
+			for _, bc := range res.Blocked {
+				branch := bc.Branch
+				if branch == "" {
+					branch = "?"
+				}
+				parts = append(parts, fmt.Sprintf("%s(branch=%s, source=%s, files=%s)", shortID(bc.OtherSessionID), branch, bc.Source, strings.Join(bc.OverlapPaths, ",")))
+			}
+			reason := fmt.Sprintf("[coord-broker] Editing %q blocked (Option A conflict guard): overlaps active sibling session %s. "+
+				"Coordinate first with `coord_coordinate_session` and commit agreement via `coord_commit_coordination(agreed=true)`, "+
+				"or wait until the sibling session finishes/releases this path.",
+				res.RelPath, strings.Join(parts, "; "))
+			return marshalDecision("deny", reason)
+		}
+		return marshalDecision("allow", "")
+
+	case toolName == "run_command":
+		if st == nil {
+			return marshalDecision("allow", "")
+		}
+		if blocked, reason := checkKillSwitchDenied(ctx, st, 2); blocked {
+			return marshalDecision("deny", reason)
+		}
+		cmdLine := extractCommandLineArg(in.ToolCall.Args)
+		if cmdLine == "" {
+			return marshalDecision("allow", "")
+		}
+		cwd := pickCwd(in)
+		if isHypervisorEnforced(ctx, st) {
+			var touched []string
+			if sid := strings.TrimSpace(in.ConversationID); sid != "" {
+				if sess, sErr := st.GetSession(sid); sErr == nil {
+					touched = sess.TouchedPaths
+				}
+			}
+			cls := hypervisor.ClassifyCommand(cmdLine, cwd, touched)
+			if cls.RiskTier >= hypervisor.TierIrreversibleRemote {
+				if consumeApprovedExecDecision(ctx, st, in.ConversationID, cls.CanonicalASTHash) {
+					// Single-use L3 approval consumed from Control Room Decision Queue; proceed to sibling git guard.
+				} else {
+					decID := enqueueExecApprovalDecision(ctx, st, in.ConversationID, cwd, cmdLine, cls)
+					decHint := ""
+					if decID != "" {
+						decHint = fmt.Sprintf(" Decision card queued in Control Room: %s.", decID)
+					}
+					reason := fmt.Sprintf("[coord-broker] Command blocked by AST Hypervisor (Tier %d, flags=%s, ast_hash=%s).%s "+
+						"Approve in the Coord Broker Control Room (Decision Queue) or execute via `coord-broker exec --verdict-file <PATH> -- <argv...>`.",
+						cls.RiskTier, strings.Join(cls.Flags, ","), shortID(cls.CanonicalASTHash), decHint)
+					return marshalDecision("deny", reason)
+				}
+			}
+		}
+
+		res, checked, err := CheckCommandGuard(ctx, st, cmdLine, cwd, in.ConversationID)
+		if err != nil || !checked || res.Allowed {
+			return marshalDecision("allow", "")
+		}
+		var parts []string
+		for _, bc := range res.Blocked {
+			branch := bc.Branch
+			if branch == "" {
+				branch = "?"
+			}
+			parts = append(parts, fmt.Sprintf("%s(branch=%s, source=%s, files=%s)", shortID(bc.OtherSessionID), branch, bc.Source, strings.Join(bc.OverlapPaths, ",")))
+		}
+		reason := fmt.Sprintf("[coord-broker] `git %s` blocked: modified files overlap active sibling session %s. "+
+			"Coordinate via `coord_coordinate_session` + `coord_commit_coordination(agreed=true)` or wait for the sibling session to finish.",
+			res.Action, strings.Join(parts, "; "))
+		return marshalDecision("deny", reason)
+
+	default:
 		return marshalDecision("allow", "")
 	}
+}
+
+// HandlePostToolUse auto-records edited file paths into touched_paths.
+func HandlePostToolUse(ctx context.Context, st *store.Store, in HookInput) ([]byte, error) {
+	if st == nil {
+		return []byte(emptyResponseJSON), nil
+	}
+	sessionID := strings.TrimSpace(in.ConversationID)
+	if isChildSubagentEnv(sessionID) {
+		sessionID = strings.TrimSpace(os.Getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID"))
+	}
+
+	isErr := strings.TrimSpace(in.Error) != ""
+	if !isErr && (in.ToolCall.Name == "edit_file" || in.ToolCall.Name == "write_file") && sessionID != "" {
+		if targetPath := extractTargetPathArg(in.ToolCall.Args); targetPath != "" {
+			gitCtx, cancel := context.WithTimeout(ctx, gitResolveTimeout)
+			repoRoot, wtPath, branch, headSHA, behindMain, rp, ok := resolveTargetRepoRelPath(gitCtx, targetPath, pickCwd(in))
+			cancel()
+			if ok && rp != "" {
+				_ = st.RecordTouchedPath(sessionID, repoRoot, wtPath, branch, headSHA, behindMain, rp)
+			}
+		}
+	}
+
+	return []byte(emptyResponseJSON), nil
+}
+
+func isReadOnlyCoordTool(name string) bool {
+	switch name {
+	case "coord_list_active_sessions", "coord_get_thread", "coord_open_board", "coord_app_snapshot":
+		return true
+	default:
+		return false
+	}
+}
+
+func isHypervisorEnforced(ctx context.Context, st *store.Store) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("COORD_HYPERVISOR_ENFORCE")))
+	if v == "1" || v == "true" || v == "strict" {
+		return true
+	}
+	if strings.TrimSpace(os.Getenv("COORD_SWARM_BOT")) == "1" {
+		return true
+	}
+	if st != nil && st.DB() != nil {
+		var flagVal string
+		if err := st.DB().QueryRowContext(ctx, `SELECT value FROM daemon_flags WHERE key = 'hypervisor_enforce'`).Scan(&flagVal); err == nil {
+			fv := strings.ToLower(strings.TrimSpace(flagVal))
+			if fv == "1" || fv == "true" || fv == "strict" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func consumeApprovedExecDecision(ctx context.Context, st *store.Store, sessionID, astHash string) bool {
+	if st == nil || st.DB() == nil || strings.TrimSpace(astHash) == "" {
+		return false
+	}
+	sid := strings.TrimSpace(sessionID)
+	cutoff := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339Nano)
+	var decID string
+	err := st.DB().QueryRowContext(ctx, `
+		SELECT decision_id FROM decision_queue
+		WHERE kind = 'L3_MUTATION_APPROVAL'
+		  AND status = 'approved'
+		  AND session_id = ?
+		  AND diff_tree_hash = ?
+		  AND resolved_at != ''
+		  AND resolved_at >= ?
+		ORDER BY resolved_at DESC
+		LIMIT 1`, sid, astHash, cutoff).Scan(&decID)
+	if err != nil || decID == "" {
+		return false
+	}
+	res, err := st.DB().ExecContext(ctx, `
+		UPDATE decision_queue SET status = 'consumed'
+		WHERE decision_id = ? AND status = 'approved'`, decID)
+	if err != nil {
+		return false
+	}
+	n, err := res.RowsAffected()
+	return err == nil && n == 1
+}
+
+func enqueueExecApprovalDecision(ctx context.Context, st *store.Store, sessionID, cwd, cmdLine string, cls hypervisor.Classification) string {
+	if st == nil {
+		return ""
+	}
+	sid := strings.TrimSpace(sessionID)
+	if st.DB() != nil && cls.CanonicalASTHash != "" {
+		var existingID string
+		if err := st.DB().QueryRowContext(ctx, `
+			SELECT decision_id FROM decision_queue
+			WHERE kind = 'L3_MUTATION_APPROVAL'
+			  AND status = 'pending'
+			  AND session_id = ?
+			  AND diff_tree_hash = ?
+			ORDER BY created_at DESC
+			LIMIT 1`, sid, cls.CanonicalASTHash).Scan(&existingID); err == nil && existingID != "" {
+			return existingID
+		}
+	}
+	pol, err := policy.New(st, policy.Config{})
+	if err != nil {
+		return ""
+	}
+	repoUID := cwd
+	if cwd != "" {
+		gitCtx, cancel := context.WithTimeout(ctx, gitResolveTimeout)
+		if rr, _, _, _, _, ok := reconcile.ResolveGitInfo(gitCtx, cwd); ok && rr != "" {
+			repoUID = rr
+		}
+		cancel()
+	}
+	title := truncateStr(strings.TrimSpace(cmdLine), 96)
+	if title == "" {
+		title = "Tier 3 command approval"
+	}
+	ev, _ := json.Marshal(map[string]any{
+		"command":   truncateStr(cmdLine, 1024),
+		"cwd":       cwd,
+		"flags":     cls.Flags,
+		"ast_hash":  cls.CanonicalASTHash,
+		"risk_tier": cls.RiskTier,
+	})
+	card, err := pol.CreateDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      repoUID,
+		SessionID:    sid,
+		DiffTreeHash: cls.CanonicalASTHash,
+		Title:        "Approve Tier 3 command: " + title,
+		Evidence:     ev,
+	})
+	if err != nil {
+		return ""
+	}
+	return card.DecisionID
+}
+
+func checkKillSwitchDenied(ctx context.Context, st *store.Store, minBlockLevel int) (bool, string) {
+	eng, err := policy.New(st, policy.Config{})
+	if err != nil {
+		return true, fmt.Sprintf("[coord-broker] Kill switch check failed (fail-closed): %v", err)
+	}
+	if err := eng.CheckAllowed(ctx, minBlockLevel); err != nil {
+		return true, fmt.Sprintf("[coord-broker] Blocked by global kill switch: %v", err)
+	}
+	return false, ""
+}
+
+func truncateStr(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max]
+}
+
+func extractTargetPathArg(raw json.RawMessage) string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	for _, key := range []string{"Path", "path", "file_path", "TargetFile"} {
+		if v, ok := m[key].(string); ok {
+			if t := strings.TrimSpace(v); t != "" {
+				return t
+			}
+		}
+	}
+	return ""
+}
+
+func extractCommandLineArg(raw json.RawMessage) string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	for _, key := range []string{"CommandLine", "command"} {
+		if v, ok := m[key].(string); ok {
+			if t := strings.TrimSpace(v); t != "" {
+				return t
+			}
+		}
+	}
+	return ""
+}
+
+func combinePaths(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(a)+len(b))
+	out = append(out, a...)
+	out = append(out, b...)
+	return out
+}
+
+func handleSchedulePreToolUse(in HookInput) ([]byte, error) {
 	if len(bytes.TrimSpace(in.ToolCall.Args)) == 0 {
 		return marshalDecision("allow", "")
 	}
@@ -295,7 +631,16 @@ func HandlePreToolUse(in HookInput) ([]byte, error) {
 		return marshalDecision("allow", "")
 	}
 
-	if strings.TrimSpace(args.CronExpression) != "" {
+	cronWaitRe := strings.TrimSpace(args.CronExpression)
+	if cronWaitRe != "" {
+		// V8 fix: still allow standard crons, but deny short-interval polling crons for CI/deploy/lock waits.
+		isShortCron := strings.HasPrefix(cronWaitRe, "* ") ||
+			strings.HasPrefix(cronWaitRe, "*/1 ") ||
+			strings.HasPrefix(cronWaitRe, "*/2 ") ||
+			strings.HasPrefix(cronWaitRe, "*/3 ")
+		if isShortCron && !userTimerRe.MatchString(in.LastUserInput) && systemWaitPromptRe.MatchString(args.Prompt) {
+			return marshalDecision("deny", "[coord-broker] Avoid short-interval polling cron jobs for CI/deploy/session/lock waits. Use `coord-broker watch` or `coord_yield_until` instead.")
+		}
 		return marshalDecision("allow", "")
 	}
 	if args.DurationSeconds <= 60 {
@@ -624,10 +969,15 @@ func isHumanWait(text string) bool {
 	if trimmed == "" {
 		return false
 	}
-	if strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？") {
+	cleaned := stripCodeSpans(trimmed)
+	if humanWaitRe.MatchString(cleaned) {
 		return true
 	}
-	return humanWaitRe.MatchString(stripCodeSpans(trimmed))
+	// V8 fix: a trailing '?' alone must not bypass Stop Guard if the message declares an active system wait.
+	if (strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？")) && !isFalseWait(trimmed) {
+		return true
+	}
+	return false
 }
 
 func stripQuotedAndCode(s string) string {

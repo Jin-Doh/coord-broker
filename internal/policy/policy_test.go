@@ -1,0 +1,429 @@
+package policy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Jin-Doh/coord-broker/internal/crypto"
+	"github.com/Jin-Doh/coord-broker/internal/model"
+	"github.com/Jin-Doh/coord-broker/internal/store"
+)
+
+func openTestStore(t *testing.T) (*store.Store, string) {
+	t.Helper()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "broker.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st, dir
+}
+
+func TestAxioms(t *testing.T) {
+	protected := []string{
+		"constitution.yaml",
+		"services/api/constitution.yaml",
+		"internal/policy/engine.go",
+		"internal/hooks/guard.go",
+		".coord-train.toml",
+		".gitlab-ci.yml",
+		".github/workflows/deploy.yml",
+		"infra/secrets/policies/admin.hcl",
+		"k8s/prod/rbac/clusterrole.yaml",
+		"../escape.go",
+		"/etc/passwd",
+	}
+	for _, p := range protected {
+		if err := CheckNoSelfAmendment([]string{p}); err == nil {
+			t.Errorf("expected path %q to be blocked by NO_SELF_AMENDMENT", p)
+		}
+	}
+	allowed := []string{"internal/app/engine.go", "cmd/app/main.go", "web/src/App.tsx"}
+	if err := CheckNoSelfAmendment(allowed); err != nil {
+		t.Errorf("expected normal paths allowed, got: %v", err)
+	}
+
+	if err := CheckZeroSecretExfil([]byte("Authorization: Bearer supersecretvalue12345")); !errors.Is(err, ErrSecretExfil) {
+		t.Errorf("expected ErrSecretExfil for bearer token, got %v", err)
+	}
+	if err := CheckZeroSecretExfil([]byte("token=hvs.CAESIJ0123456789abcdefghijk")); !errors.Is(err, ErrSecretExfil) {
+		t.Errorf("expected ErrSecretExfil for vault token, got %v", err)
+	}
+	if err := CheckZeroSecretExfil([]byte("func Add(a, b int) int { return a + b }")); err != nil {
+		t.Errorf("expected clean code allowed, got %v", err)
+	}
+
+	badSQLs := []string{
+		"DROP TABLE users;",
+		"ALTER TABLE orders DROP COLUMN legacy_id;",
+		"TRUNCATE sessions;",
+		"DELETE FROM audit_logs;",
+		"DROP SCHEMA public;",
+	}
+	for _, q := range badSQLs {
+		if bad, _ := ContainsDestructiveSQL(q); !bad {
+			t.Errorf("expected destructive SQL detected: %q", q)
+		}
+	}
+	if bad, _ := ContainsDestructiveSQL("DELETE FROM sessions WHERE expired = true;"); bad {
+		t.Errorf("expected scoped DELETE WITH WHERE allowed")
+	}
+}
+
+func TestKillSwitchAndSafeHalt(t *testing.T) {
+	ctx := context.Background()
+	st, dir := openTestStore(t)
+	opKP, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherKP, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	sentinel := filepath.Join(dir, "KILL_SENTINEL")
+	eng, err := New(st, Config{
+		OperatorPub:  opKP.Public,
+		SentinelPath: sentinel,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Initially allowed.
+	if err := eng.CheckAllowed(ctx, model.KillLevelFreezeAutonomy); err != nil {
+		t.Fatalf("expected initially allowed: %v", err)
+	}
+
+	// Trigger Level 1 freezes autonomy but allows level-2-gated mutations check.
+	ks, err := eng.TriggerKill(ctx, model.KillLevelFreezeAutonomy, "noisy alerts", "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ks.Level != model.KillLevelFreezeAutonomy || ks.KillEpoch != 1 {
+		t.Fatalf("unexpected ks: %+v", ks)
+	}
+	if err := eng.CheckAllowed(ctx, model.KillLevelFreezeAutonomy); !errors.Is(err, ErrKillSwitchOpen) {
+		t.Fatalf("expected autonomy blocked at L1, got %v", err)
+	}
+	if err := eng.CheckAllowed(ctx, model.KillLevelFreezeMutations); err != nil {
+		t.Fatalf("expected mutations allowed at L1, got %v", err)
+	}
+
+	// Wrong signature rejected on Unkill.
+	badReq, _ := SignKillControlRequest(otherKP.Private, KillControlRequest{
+		Action: "unkill", Nonce: "n1", TargetLevel: model.KillLevelNone,
+		KillEpoch: ks.KillEpoch, IssuedAt: now, ExpiresAt: now.Add(time.Minute),
+	})
+	if _, err := eng.Unkill(ctx, badReq); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature, got %v", err)
+	}
+
+	// Valid Unkill succeeds once, replay fails.
+	goodReq, _ := SignKillControlRequest(opKP.Private, KillControlRequest{
+		Action: "unkill", Nonce: "n-unkill-1", TargetLevel: model.KillLevelNone,
+		KillEpoch: ks.KillEpoch, IssuedAt: now, ExpiresAt: now.Add(time.Minute),
+	})
+	ks, err = eng.Unkill(ctx, goodReq)
+	if err != nil {
+		t.Fatalf("Unkill failed: %v", err)
+	}
+	if ks.Level != model.KillLevelNone {
+		t.Fatalf("expected level 0, got %d", ks.Level)
+	}
+	// Replay with same nonce must fail even with bumped epoch or exact replay.
+	if _, err := eng.Unkill(ctx, goodReq); err == nil {
+		t.Fatalf("expected replay failure")
+	}
+
+	// Latch SAFE_HALT -> Unkill refuses to clear it.
+	ks, err = eng.LatchSafeHalt(ctx, "canary rollback", "healer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ks.SafeHalt {
+		t.Fatalf("expected SafeHalt=true")
+	}
+	unkillAttempt, _ := SignKillControlRequest(opKP.Private, KillControlRequest{
+		Action: "unkill", Nonce: "n-unkill-2", TargetLevel: model.KillLevelNone,
+		KillEpoch: ks.KillEpoch, IssuedAt: now, ExpiresAt: now.Add(time.Minute),
+	})
+	if _, err := eng.Unkill(ctx, unkillAttempt); !errors.Is(err, ErrSafeHaltActive) {
+		t.Fatalf("expected ErrSafeHaltActive, got %v", err)
+	}
+
+	// Read-only sentinel overrides everything even during ResetSafeHalt.
+	if err := os.WriteFile(sentinel, []byte("halt"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.CheckAllowed(ctx, model.KillLevelFreezeAutonomy); !errors.Is(err, ErrSentinelActive) {
+		t.Fatalf("expected ErrSentinelActive, got %v", err)
+	}
+	resetReq, _ := SignKillControlRequest(opKP.Private, KillControlRequest{
+		Action: "reset_safe_halt", Nonce: "n-reset-1", TargetLevel: model.KillLevelNone,
+		KillEpoch: ks.KillEpoch, IssuedAt: now, ExpiresAt: now.Add(time.Minute),
+	})
+	if _, err := eng.ResetSafeHalt(ctx, resetReq); !errors.Is(err, ErrSentinelActive) {
+		t.Fatalf("expected sentinel to block ResetSafeHalt, got %v", err)
+	}
+	_ = os.Remove(sentinel)
+
+	// After sentinel removal, signed ResetSafeHalt clears latch.
+	ks, err = eng.ResetSafeHalt(ctx, resetReq)
+	if err != nil {
+		t.Fatalf("ResetSafeHalt failed: %v", err)
+	}
+	if ks.SafeHalt || ks.Level != model.KillLevelNone {
+		t.Fatalf("expected cleared state, got %+v", ks)
+	}
+	// Nonce replay on ResetSafeHalt blocked.
+	replayReset, _ := SignKillControlRequest(opKP.Private, KillControlRequest{
+		Action: "reset_safe_halt", Nonce: "n-reset-1", TargetLevel: model.KillLevelNone,
+		KillEpoch: ks.KillEpoch, IssuedAt: now, ExpiresAt: now.Add(time.Minute),
+	})
+	if _, err := eng.ResetSafeHalt(ctx, replayReset); !errors.Is(err, ErrNonceReplayed) {
+		t.Fatalf("expected ErrNonceReplayed, got %v", err)
+	}
+}
+
+func TestDelegationLeaseVerification(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	opKP, _ := crypto.GenerateKeyPair()
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	eng, _ := New(st, Config{OperatorPub: opKP.Public, Now: func() time.Time { return now }})
+
+	baseLease := model.SignedDelegationLease{
+		LeaseID:     "lease-1",
+		RepoUID:     "repo-abc",
+		Services:    []string{"api"},
+		PolicyEpoch: 0,
+		KillEpoch:   0,
+		MaxRollouts: 2,
+		MaxDiffLOC:  200,
+		IssuedAt:    now,
+		ExpiresAt:   now.Add(12 * time.Hour),
+	}
+	signed, err := SignDelegationLease(opKP.Private, baseLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okAction := LeaseAction{
+		RepoUID: "repo-abc", RepoRoot: "/repo", SessionID: "sess-1",
+		Services: []string{"api"}, TouchedPaths: []string{"internal/api/handler.go"},
+		DiffLOC: 50, RolloutCount: 0,
+	}
+	if err := eng.VerifyDelegationLease(ctx, signed, okAction); err != nil {
+		t.Fatalf("expected valid lease: %v", err)
+	}
+
+	// TTL > 12h rejected.
+	longLease, _ := SignDelegationLease(opKP.Private, model.SignedDelegationLease{
+		LeaseID: "lease-long", RepoUID: "repo-abc", MaxRollouts: 1,
+		IssuedAt: now, ExpiresAt: now.Add(13 * time.Hour),
+	})
+	if err := eng.VerifyDelegationLease(ctx, longLease, okAction); !errors.Is(err, ErrLeaseTTLTooLong) {
+		t.Fatalf("expected ErrLeaseTTLTooLong, got %v", err)
+	}
+
+	// max_rollouts > 2 rejected.
+	tooMany, _ := SignDelegationLease(opKP.Private, model.SignedDelegationLease{
+		LeaseID: "lease-roll", RepoUID: "repo-abc", MaxRollouts: 3,
+		IssuedAt: now, ExpiresAt: now.Add(2 * time.Hour),
+	})
+	if err := eng.VerifyDelegationLease(ctx, tooMany, okAction); !errors.Is(err, ErrLeaseRolloutLimit) {
+		t.Fatalf("expected ErrLeaseRolloutLimit, got %v", err)
+	}
+
+	// Protected path blocked.
+	badPath := okAction
+	badPath.TouchedPaths = []string{".gitlab-ci.yml"}
+	if err := eng.VerifyDelegationLease(ctx, signed, badPath); !errors.Is(err, ErrSelfAmendment) {
+		t.Fatalf("expected ErrSelfAmendment, got %v", err)
+	}
+
+	// Destructive SQL blocked.
+	badSQL := okAction
+	badSQL.SQLDiff = "DROP TABLE invoices;"
+	if err := eng.VerifyDelegationLease(ctx, signed, badSQL); !errors.Is(err, ErrDestructiveSQL) {
+		t.Fatalf("expected ErrDestructiveSQL, got %v", err)
+	}
+
+	// Block-severity invariant override invalidates the lease!
+	_, err = st.DB().Exec(`
+		INSERT INTO invariants (id, fingerprint, repo_root, owner_session, severity, kind, expires_at, created_at, updated_at)
+		VALUES ('inv-1', 'fp-1', '/repo', 'sess-1', 'block', 'pattern_guard', ?, ?, ?)`,
+		formatTime(now.Add(time.Hour)), formatTime(now), formatTime(now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.DB().Exec(`
+		INSERT INTO invariant_overrides (invariant_id, verified_session_id, file_path, tree_oid, reason, created_at)
+		VALUES ('inv-1', 'sess-1', 'a.go', 'tree1', 'urgent', ?)`, formatTime(now.Add(time.Minute)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.VerifyDelegationLease(ctx, signed, okAction); !errors.Is(err, ErrLeaseInvalidated) {
+		t.Fatalf("expected ErrLeaseInvalidated after block override, got %v", err)
+	}
+	// Stays invalidated even if override query context changes.
+	otherSess := okAction
+	otherSess.SessionID = "sess-2"
+	if err := eng.VerifyDelegationLease(ctx, signed, otherSess); !errors.Is(err, ErrLeaseInvalidated) {
+		t.Fatalf("expected lease to remain invalidated, got %v", err)
+	}
+}
+
+func TestScopedShipTicketAndBudgetRefund(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	opKP, _ := crypto.GenerateKeyPair()
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	eng, _ := New(st, Config{OperatorPub: opKP.Public, Now: func() time.Time { return now }})
+
+	if _, err := eng.ReserveAutoPR(ctx, "repo-1"); err != nil {
+		t.Fatal(err)
+	}
+	tkt, err := eng.IssueScopedShipTicket(ctx, opKP.Private, IssueTicketRequest{
+		TrainID: "trn-1", RepoUID: "repo-1",
+		ExpectedBaseMainSHA: "aaa111", FinalTreeOID: "tree111", ImageDigest: "sha256:img1",
+		Epoch: 1, RolloutSeq: 1, BudgetScope: "repo-1", BudgetKind: "auto_pr",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tkt.ExpiresAt.Sub(now) != ScopedShipTicketTTL {
+		t.Fatalf("expected 300s TTL, got %s", tkt.ExpiresAt.Sub(now))
+	}
+
+	// Drift (409 CAS mismatch) fails and atomically refunds budget exactly once.
+	err = eng.ConsumeScopedShipTicket(ctx, opKP.Public, tkt, ConsumeTicketRequest{
+		TrainID: "trn-1", RepoUID: "repo-1",
+		ExpectedBaseMainSHA: "bbb222", FinalTreeOID: "tree111", ImageDigest: "sha256:img1",
+		Epoch: 1, RolloutSeq: 1,
+	})
+	if !errors.Is(err, ErrTicketCASMismatch) {
+		t.Fatalf("expected ErrTicketCASMismatch, got %v", err)
+	}
+	b, _ := eng.GetBudget(ctx, "repo-1")
+	if b.AutoPRsHour != 0 {
+		t.Fatalf("expected refunded AutoPRsHour=0, got %d", b.AutoPRsHour)
+	}
+	// Idempotent duplicate refund does not underflow or decrement unrelated reservations.
+	if _, err := eng.ReserveAutoPR(ctx, "repo-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.RefundShipTicketOnDrift(ctx, tkt.TicketID, "repo-1", "auto_pr"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = eng.GetBudget(ctx, "repo-1")
+	if b.AutoPRsHour != 1 {
+		t.Fatalf("expected idempotent refund to leave AutoPRsHour=1, got %d", b.AutoPRsHour)
+	}
+
+	// Exact CAS match consumes nonce once; second consume fails.
+	goodReq := ConsumeTicketRequest{
+		TrainID: "trn-1", RepoUID: "repo-1",
+		ExpectedBaseMainSHA: "aaa111", FinalTreeOID: "tree111", ImageDigest: "sha256:img1",
+		Epoch: 1, RolloutSeq: 1,
+	}
+	if err := eng.ConsumeScopedShipTicket(ctx, opKP.Public, tkt, goodReq); err != nil {
+		t.Fatalf("ConsumeScopedShipTicket failed: %v", err)
+	}
+	if err := eng.ConsumeScopedShipTicket(ctx, opKP.Public, tkt, goodReq); !errors.Is(err, ErrNonceReplayed) {
+		t.Fatalf("expected ErrNonceReplayed on reuse, got %v", err)
+	}
+}
+
+func TestBudgetConcurrencyAndDecisionQueue(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	opKP, _ := crypto.GenerateKeyPair()
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	eng, _ := New(st, Config{OperatorPub: opKP.Public, Now: func() time.Time { return now }})
+
+	if _, err := eng.ConfigureBudget(ctx, "g", 7, 1000, 2); err == nil {
+		t.Fatalf("expected max_auto_prs_hour=7 to exceed hard cap 6")
+	}
+	if _, err := eng.ConfigureBudget(ctx, "g", 6, 1000, 2); err != nil {
+		t.Fatal(err)
+	}
+
+	var okCount atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := eng.ReserveAutoPR(ctx, "g"); err == nil {
+				okCount.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if okCount.Load() != 6 {
+		t.Fatalf("expected exactly 6 concurrent auto-PR reservations, got %d", okCount.Load())
+	}
+
+	// Healer cap <= 2.
+	if _, err := eng.AcquireHealerSlot(ctx, "g"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.AcquireHealerSlot(ctx, "g"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.AcquireHealerSlot(ctx, "g"); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded on 3rd healer slot, got %v", err)
+	}
+
+	// Decision queue L3 verification.
+	card, err := eng.CreateDecision(ctx, model.DecisionCard{
+		Kind:         "CONSTITUTION_AMENDMENT",
+		Tier:         "L3",
+		RepoUID:      "repo-1",
+		DiffTreeHash: "deadbeef",
+		Title:        "Update workflow",
+		Evidence:     json.RawMessage(`{"diff":"x"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := eng.ListPending(ctx, "repo-1")
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("expected 1 pending decision, got %d (%v)", len(pending), err)
+	}
+	// Diff tree mismatch rejected.
+	if _, err := eng.ResolveDecision(ctx, ResolveDecisionRequest{
+		DecisionID: card.DecisionID, Status: "approved", ExpectedDiffTreeHash: "wrong",
+	}); !errors.Is(err, ErrDiffTreeMismatch) {
+		t.Fatalf("expected ErrDiffTreeMismatch, got %v", err)
+	}
+	// Missing signature rejected for L3/CONSTITUTION_AMENDMENT.
+	if _, err := eng.ResolveDecision(ctx, ResolveDecisionRequest{
+		DecisionID: card.DecisionID, Status: "approved", ExpectedDiffTreeHash: "deadbeef",
+	}); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature, got %v", err)
+	}
+	signedResolve, _ := SignResolveDecisionRequest(opKP.Private, ResolveDecisionRequest{
+		DecisionID: card.DecisionID, Status: "approved", ExpectedDiffTreeHash: "deadbeef",
+		Nonce: "dec-nonce-1", ExpiresAt: now.Add(time.Minute), Note: "lgtm",
+	})
+	resolved, err := eng.ResolveDecision(ctx, signedResolve)
+	if err != nil {
+		t.Fatalf("ResolveDecision failed: %v", err)
+	}
+	if resolved.Status != "approved" || resolved.ResolvedAt == nil {
+		t.Fatalf("unexpected resolved card: %+v", resolved)
+	}
+}

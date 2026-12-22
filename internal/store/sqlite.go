@@ -9,7 +9,9 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -18,7 +20,10 @@ import (
 	"github.com/Jin-Doh/coord-broker/internal/model"
 )
 
-const timeLayout = "2006-01-02T15:04:05.000000000Z"
+const (
+	timeLayout    = "2006-01-02T15:04:05.000000000Z"
+	schemaVersion = 2
+)
 
 // Sentinel errors returned by Store operations.
 var (
@@ -89,6 +94,36 @@ func Open(dbPath string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
+// OpenReadOnly opens an existing SQLite database in read-only mode (no DDL, no write lock).
+func OpenReadOnly(dbPath string) (*Store, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		dbPath = DefaultDBPath()
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, fmt.Errorf("open readonly %q: %w", dbPath, err)
+	}
+	q := url.Values{}
+	q.Add("mode", "ro")
+	q.Add("_pragma", "query_only(ON)")
+	q.Add("_pragma", "busy_timeout(200)")
+	dsn := "file:" + dbPath + "?" + q.Encode()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite readonly %q: %w", dbPath, err)
+	}
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(2)
+	return &Store{db: db}, nil
+}
+
+// DB exposes the underlying *sql.DB handle for specialized kernel packages within the same daemon.
+func (s *Store) DB() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	return s.db
+}
+
 // Close closes the underlying SQLite database handle.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
@@ -128,6 +163,14 @@ func initSchema(db *sql.DB) error {
 	if _, err := db.Exec("PRAGMA busy_timeout=5000;"); err != nil {
 		return fmt.Errorf("exec %q: %w", "PRAGMA busy_timeout=5000;", err)
 	}
+	// Fast-path (V6 fix): skip DDL storm on every hook invocation once schemaVersion matches.
+	var curVer int
+	if err := db.QueryRow("PRAGMA user_version;").Scan(&curVer); err == nil && curVer >= schemaVersion {
+		if _, err := db.Exec("PRAGMA foreign_keys=ON;"); err != nil {
+			return fmt.Errorf("exec %q: %w", "PRAGMA foreign_keys=ON;", err)
+		}
+		return nil
+	}
 	if err := execWithBusyRetry(db, "PRAGMA journal_mode=WAL;", 20); err != nil {
 		return fmt.Errorf("exec %q: %w", "PRAGMA journal_mode=WAL;", err)
 	}
@@ -147,9 +190,12 @@ func initSchema(db *sql.DB) error {
 			status TEXT NOT NULL DEFAULT 'analyzing',
 			summary TEXT NOT NULL DEFAULT '',
 			claimed_paths_json TEXT NOT NULL DEFAULT '[]',
+			touched_paths_json TEXT NOT NULL DEFAULT '[]',
 			claimed_resources_json TEXT NOT NULL DEFAULT '[]',
 			delegated_issues_json TEXT NOT NULL DEFAULT '[]',
 			pending_external_json TEXT NOT NULL DEFAULT '',
+			run_state TEXT NOT NULL DEFAULT '',
+			last_active_at TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL,
 			heartbeat_at TEXT NOT NULL
 		);`,
@@ -209,6 +255,359 @@ func initSchema(db *sql.DB) error {
 			acked_at TEXT NOT NULL DEFAULT ''
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_overseer_notes_session ON overseer_notes(session_id, acked_at);`,
+		// --- Phase 1-3 Unified Kernel Tables ---
+		`CREATE TABLE IF NOT EXISTS exec_tickets (
+			ticket_id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			tool_name TEXT NOT NULL,
+			args_hash TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			consumed_at TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE TABLE IF NOT EXISTS invariants (
+			id TEXT PRIMARY KEY,
+			fingerprint TEXT NOT NULL,
+			repo_root TEXT NOT NULL,
+			owner_session TEXT NOT NULL,
+			origin_node_id TEXT NOT NULL DEFAULT '',
+			authority_class TEXT NOT NULL DEFAULT 'session_ephemeral',
+			source TEXT NOT NULL DEFAULT 'session_declared',
+			state TEXT NOT NULL DEFAULT 'shadow',
+			tier TEXT NOT NULL DEFAULT 'T0',
+			severity TEXT NOT NULL DEFAULT 'warn',
+			kind TEXT NOT NULL,
+			target_globs_json TEXT NOT NULL DEFAULT '["**"]',
+			exclude_globs_json TEXT NOT NULL DEFAULT '["**/*_test.go"]',
+			prefilter_tokens_json TEXT NOT NULL DEFAULT '[]',
+			spec_json TEXT NOT NULL DEFAULT '{}',
+			predicate_hash TEXT NOT NULL DEFAULT '',
+			witness_json TEXT NOT NULL DEFAULT '{}',
+			incident_ref TEXT NOT NULL DEFAULT '',
+			graduated_ref TEXT NOT NULL DEFAULT '',
+			true_hits INTEGER NOT NULL DEFAULT 0,
+			override_hits INTEGER NOT NULL DEFAULT 0,
+			expires_at TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(repo_root, fingerprint)
+		);`,
+		`CREATE TABLE IF NOT EXISTS invariant_subjects (
+			invariant_id TEXT NOT NULL REFERENCES invariants(id) ON DELETE CASCADE,
+			repo_root TEXT NOT NULL,
+			subject_key TEXT NOT NULL,
+			polarity TEXT NOT NULL,
+			value_key TEXT NOT NULL,
+			PRIMARY KEY (invariant_id, subject_key, polarity, value_key)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_inv_subj_lookup ON invariant_subjects(repo_root, subject_key);`,
+		`CREATE TABLE IF NOT EXISTS invariant_overrides (
+			invariant_id TEXT NOT NULL,
+			verified_session_id TEXT NOT NULL,
+			file_path TEXT NOT NULL DEFAULT '',
+			tree_oid TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS invariant_alerts (
+			id TEXT PRIMARY KEY,
+			repo_root TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			invariant_id TEXT NOT NULL,
+			shadow_id TEXT NOT NULL DEFAULT '',
+			severity TEXT NOT NULL,
+			file_path TEXT NOT NULL DEFAULT '',
+			detail_json TEXT NOT NULL DEFAULT '{}',
+			delivered_at TEXT NOT NULL DEFAULT '',
+			resolved_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_inv_alerts_unread ON invariant_alerts(session_id, resolved_at, delivered_at);`,
+		`CREATE TABLE IF NOT EXISTS repo_immunity_meta (
+			repo_root TEXT PRIMARY KEY,
+			immunity_epoch INTEGER NOT NULL DEFAULT 0,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS signed_proofs (
+			proof_id TEXT PRIMARY KEY,
+			repo_root TEXT NOT NULL,
+			tree_oid TEXT NOT NULL,
+			invariant_id TEXT NOT NULL,
+			predicate_hash TEXT NOT NULL,
+			exit_code INTEGER NOT NULL,
+			payload_json TEXT NOT NULL,
+			ed25519_sig TEXT NOT NULL,
+			expires_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_signed_proofs_lookup ON signed_proofs(repo_root, tree_oid, invariant_id);`,
+		`CREATE TABLE IF NOT EXISTS sleep_tickets (
+			ticket_id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			repo_root TEXT NOT NULL DEFAULT '',
+			state TEXT NOT NULL,
+			predicate_mode TEXT NOT NULL DEFAULT 'ANY',
+			predicate_json TEXT NOT NULL DEFAULT '{}',
+			resume_prompt TEXT NOT NULL DEFAULT '',
+			allow_baton_respawn INTEGER NOT NULL DEFAULT 1,
+			idempotency_key TEXT NOT NULL UNIQUE,
+			fence_epoch INTEGER NOT NULL DEFAULT 1,
+			wait_attached INTEGER NOT NULL DEFAULT 0,
+			wait_pid INTEGER NOT NULL DEFAULT 0,
+			trigger_payload_json TEXT NOT NULL DEFAULT '',
+			wake_mode TEXT NOT NULL DEFAULT '',
+			successor_session_id TEXT NOT NULL DEFAULT '',
+			attempt_count INTEGER NOT NULL DEFAULT 0,
+			max_attempts INTEGER NOT NULL DEFAULT 3,
+			expires_at TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			dispatched_at TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE TABLE IF NOT EXISTS session_telemetry (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id TEXT NOT NULL,
+			seq INTEGER NOT NULL,
+			ts_ms INTEGER NOT NULL,
+			tool_name TEXT NOT NULL,
+			payload_json TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS scheduler_budget (
+			scope TEXT PRIMARY KEY,
+			window_start TEXT NOT NULL,
+			count_15m INTEGER NOT NULL DEFAULT 0,
+			count_24h INTEGER NOT NULL DEFAULT 0,
+			tokens_24h INTEGER NOT NULL DEFAULT 0,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS session_injections (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			source TEXT NOT NULL,
+			priority TEXT NOT NULL DEFAULT 'normal',
+			body TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			delivered_at TEXT NOT NULL DEFAULT '',
+			acked_at TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_session_injections_open ON session_injections(session_id, acked_at, priority);`,
+		`CREATE TABLE IF NOT EXISTS checkpoints (
+			ckpt_id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			repo_root TEXT NOT NULL,
+			worktree_path TEXT NOT NULL,
+			parent_ckpt_id TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL,
+			trigger_tool TEXT NOT NULL DEFAULT '',
+			trigger_cmd_hash TEXT NOT NULL DEFAULT '',
+			git_head_sha TEXT NOT NULL DEFAULT '',
+			git_branch TEXT NOT NULL DEFAULT '',
+			shadow_tree_sha TEXT NOT NULL DEFAULT '',
+			staged_tree_sha TEXT NOT NULL DEFAULT '',
+			cow_dir TEXT NOT NULL DEFAULT '',
+			db_backups_json TEXT NOT NULL DEFAULT '[]',
+			health_state TEXT NOT NULL DEFAULT 'unknown',
+			health_probe_cmd TEXT NOT NULL DEFAULT '',
+			rollback_scope TEXT NOT NULL DEFAULT 'local_worktree_and_local_sqlite_only',
+			pinned INTEGER NOT NULL DEFAULT 0,
+			bytes_estimated INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS tool_executions (
+			exec_id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			ckpt_id TEXT NOT NULL DEFAULT '',
+			tool_name TEXT NOT NULL,
+			risk_tier INTEGER NOT NULL DEFAULT 0,
+			cmd_hash TEXT NOT NULL DEFAULT '',
+			cmd_summary TEXT NOT NULL DEFAULT '',
+			exit_code INTEGER NOT NULL DEFAULT 0,
+			error_sig TEXT NOT NULL DEFAULT '',
+			regression_score REAL NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS action_approvals (
+			approval_id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			cmd_hash TEXT NOT NULL,
+			cwd TEXT NOT NULL,
+			ast_summary TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'pending',
+			verdict_json TEXT NOT NULL DEFAULT '',
+			granted_by TEXT NOT NULL DEFAULT '',
+			expires_at TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS consumed_nonces (
+			nonce TEXT PRIMARY KEY,
+			purpose TEXT NOT NULL DEFAULT '',
+			consumed_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS symbol_leases (
+			repo_root TEXT NOT NULL,
+			rel_path TEXT NOT NULL,
+			symbol_id TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			intent TEXT NOT NULL,
+			sig_hash TEXT NOT NULL,
+			state TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			PRIMARY KEY (repo_root, rel_path, symbol_id, session_id)
+		);`,
+		`CREATE TABLE IF NOT EXISTS sequence_allocators (
+			repo_root TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			high_water_mark INTEGER NOT NULL DEFAULT 0,
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (repo_root, namespace)
+		);`,
+		`CREATE TABLE IF NOT EXISTS sequence_leases (
+			repo_root TEXT NOT NULL,
+			namespace TEXT NOT NULL,
+			seq_num INTEGER NOT NULL,
+			session_id TEXT NOT NULL,
+			slug TEXT NOT NULL,
+			rel_path TEXT NOT NULL,
+			state TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			PRIMARY KEY (repo_root, namespace, seq_num)
+		);`,
+		`CREATE TABLE IF NOT EXISTS ship_items (
+			item_id TEXT PRIMARY KEY,
+			repo_root TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			branch TEXT NOT NULL,
+			pinned_sha TEXT NOT NULL,
+			base_sha TEXT NOT NULL DEFAULT '',
+			mr_iid INTEGER NOT NULL DEFAULT 0,
+			state TEXT NOT NULL,
+			priority TEXT NOT NULL DEFAULT 'normal',
+			migration_json TEXT NOT NULL DEFAULT '',
+			regen_hooks_json TEXT NOT NULL DEFAULT '[]',
+			deploy_targets_json TEXT NOT NULL DEFAULT '[]',
+			live_proof_json TEXT NOT NULL DEFAULT '{}',
+			touched_files_json TEXT NOT NULL DEFAULT '[]',
+			train_id TEXT NOT NULL DEFAULT '',
+			ejection_count INTEGER NOT NULL DEFAULT 0,
+			fault_ticket_json TEXT NOT NULL DEFAULT '',
+			enqueued_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS ship_deps (
+			item_id TEXT NOT NULL,
+			depends_on_item_id TEXT NOT NULL,
+			dep_kind TEXT NOT NULL,
+			PRIMARY KEY (item_id, depends_on_item_id)
+		);`,
+		`CREATE TABLE IF NOT EXISTS ship_trains (
+			train_id TEXT PRIMARY KEY,
+			repo_root TEXT NOT NULL,
+			epoch INTEGER NOT NULL,
+			base_main_sha TEXT NOT NULL,
+			train_branch TEXT NOT NULL,
+			train_head_sha TEXT NOT NULL DEFAULT '',
+			final_tree_oid TEXT NOT NULL DEFAULT '',
+			train_mr_iid INTEGER NOT NULL DEFAULT 0,
+			pipeline_id INTEGER NOT NULL DEFAULT 0,
+			image_digest TEXT NOT NULL DEFAULT '',
+			state TEXT NOT NULL,
+			member_order_json TEXT NOT NULL DEFAULT '[]',
+			bisect_state_json TEXT NOT NULL DEFAULT '',
+			lease_owner TEXT NOT NULL DEFAULT '',
+			lease_expires_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS ship_events (
+			seq INTEGER PRIMARY KEY AUTOINCREMENT,
+			repo_root TEXT NOT NULL,
+			train_id TEXT NOT NULL DEFAULT '',
+			item_id TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			event_type TEXT NOT NULL,
+			payload_json TEXT NOT NULL DEFAULT '{}',
+			created_at TEXT NOT NULL,
+			dispatched_at TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE TABLE IF NOT EXISTS flaky_signatures (
+			repo_root TEXT NOT NULL,
+			fail_sig TEXT NOT NULL,
+			first_seen_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			PRIMARY KEY (repo_root, fail_sig)
+		);`,
+		`CREATE TABLE IF NOT EXISTS mesh_leases (
+			lease_key TEXT PRIMARY KEY,
+			owner_node TEXT NOT NULL,
+			owner_session TEXT NOT NULL,
+			fence_token INTEGER NOT NULL,
+			policy_epoch INTEGER NOT NULL DEFAULT 0,
+			ttl_ms INTEGER NOT NULL,
+			issued_at_utc TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS sync_events (
+			seq INTEGER PRIMARY KEY AUTOINCREMENT,
+			origin_node TEXT NOT NULL,
+			entity TEXT NOT NULL,
+			pk TEXT NOT NULL,
+			hlc_ts INTEGER NOT NULL,
+			op TEXT NOT NULL,
+			payload_json TEXT NOT NULL DEFAULT '{}',
+			sig TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE TABLE IF NOT EXISTS healing_jobs (
+			job_id TEXT PRIMARY KEY,
+			incident_id TEXT NOT NULL,
+			fingerprint TEXT NOT NULL,
+			repo_uid TEXT NOT NULL,
+			service TEXT NOT NULL DEFAULT '',
+			tier TEXT NOT NULL DEFAULT 'L0',
+			state TEXT NOT NULL,
+			owner_node TEXT NOT NULL DEFAULT '',
+			fence_token INTEGER NOT NULL DEFAULT 0,
+			worker_session_id TEXT NOT NULL DEFAULT '',
+			qa_session_id TEXT NOT NULL DEFAULT '',
+			head_sha TEXT NOT NULL DEFAULT '',
+			diff_tree_hash TEXT NOT NULL DEFAULT '',
+			qa_verdict_json TEXT NOT NULL DEFAULT '',
+			retry_count INTEGER NOT NULL DEFAULT 0,
+			spawn_depth INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS decision_queue (
+			decision_id TEXT PRIMARY KEY,
+			kind TEXT NOT NULL,
+			tier TEXT NOT NULL,
+			repo_uid TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			job_id TEXT NOT NULL DEFAULT '',
+			head_sha TEXT NOT NULL DEFAULT '',
+			diff_tree_hash TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL,
+			evidence_json TEXT NOT NULL DEFAULT '{}',
+			status TEXT NOT NULL DEFAULT 'pending',
+			note TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			resolved_at TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE TABLE IF NOT EXISTS autonomy_budgets (
+			scope TEXT PRIMARY KEY,
+			auto_prs_hour INTEGER NOT NULL DEFAULT 0,
+			max_auto_prs_hour INTEGER NOT NULL DEFAULT 3,
+			auto_deploys_l1_day INTEGER NOT NULL DEFAULT 0,
+			auto_deploys_l2_day INTEGER NOT NULL DEFAULT 0,
+			tokens_used_day INTEGER NOT NULL DEFAULT 0,
+			max_tokens_day INTEGER NOT NULL DEFAULT 1500000,
+			active_healers INTEGER NOT NULL DEFAULT 0,
+			max_active_healers INTEGER NOT NULL DEFAULT 2,
+			window_reset_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS daemon_flags (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
 	}
 
 	for _, stmt := range stmts {
@@ -216,10 +615,32 @@ func initSchema(db *sql.DB) error {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
-	if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''`); err != nil {
-		if !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
-			return fmt.Errorf("migrate sessions.title: %w", err)
+	migrations := []struct {
+		name string
+		stmt string
+	}{
+		{"sessions.title", `ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''`},
+		{"sessions.touched_paths_json", `ALTER TABLE sessions ADD COLUMN touched_paths_json TEXT NOT NULL DEFAULT '[]'`},
+		{"sessions.run_state", `ALTER TABLE sessions ADD COLUMN run_state TEXT NOT NULL DEFAULT ''`},
+		{"sessions.last_active_at", `ALTER TABLE sessions ADD COLUMN last_active_at TEXT NOT NULL DEFAULT ''`},
+		{"sessions.host_id", `ALTER TABLE sessions ADD COLUMN host_id TEXT NOT NULL DEFAULT ''`},
+		{"sessions.project_id", `ALTER TABLE sessions ADD COLUMN project_id TEXT NOT NULL DEFAULT ''`},
+		{"sessions.environment_id", `ALTER TABLE sessions ADD COLUMN environment_id TEXT NOT NULL DEFAULT ''`},
+		{"sessions.lineage_id", `ALTER TABLE sessions ADD COLUMN lineage_id TEXT NOT NULL DEFAULT ''`},
+		{"sessions.generation", `ALTER TABLE sessions ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`},
+		{"sessions.t0_dirty_unverified", `ALTER TABLE sessions ADD COLUMN t0_dirty_unverified INTEGER NOT NULL DEFAULT 0`},
+		{"resource_locks.scope", `ALTER TABLE resource_locks ADD COLUMN scope TEXT NOT NULL DEFAULT 'local'`},
+		{"resource_locks.fencing_epoch", `ALTER TABLE resource_locks ADD COLUMN fencing_epoch INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, m := range migrations {
+		if _, err := db.Exec(m.stmt); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+				return fmt.Errorf("migrate %s: %w", m.name, err)
+			}
 		}
+	}
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
+		return fmt.Errorf("set schema user_version: %w", err)
 	}
 	return nil
 }
@@ -327,9 +748,12 @@ func scanSession(row interface{ Scan(...any) error }) (model.SessionRecord, erro
 	var (
 		rec             model.SessionRecord
 		claimedPathsStr string
+		touchedPathsStr string
 		claimedResStr   string
 		issuesStr       string
 		pendingStr      string
+		runStateStr     string
+		lastActiveStr   string
 		updatedStr      string
 		heartbeatStr    string
 	)
@@ -344,9 +768,12 @@ func scanSession(row interface{ Scan(...any) error }) (model.SessionRecord, erro
 		&rec.Status,
 		&rec.Summary,
 		&claimedPathsStr,
+		&touchedPathsStr,
 		&claimedResStr,
 		&issuesStr,
 		&pendingStr,
+		&runStateStr,
+		&lastActiveStr,
 		&updatedStr,
 		&heartbeatStr,
 	); err != nil {
@@ -358,6 +785,12 @@ func scanSession(row interface{ Scan(...any) error }) (model.SessionRecord, erro
 	}
 	if rec.ClaimedPaths == nil {
 		rec.ClaimedPaths = []string{}
+	}
+
+	if strings.TrimSpace(touchedPathsStr) != "" {
+		if err := json.Unmarshal([]byte(touchedPathsStr), &rec.TouchedPaths); err != nil {
+			return model.SessionRecord{}, fmt.Errorf("decode touched_paths for %s: %w", rec.SessionID, err)
+		}
 	}
 
 	if err := json.Unmarshal([]byte(claimedResStr), &rec.ClaimedResources); err != nil {
@@ -382,6 +815,15 @@ func scanSession(row interface{ Scan(...any) error }) (model.SessionRecord, erro
 		rec.PendingExternal = &p
 	}
 
+	rec.RunState = runStateStr
+	if strings.TrimSpace(lastActiveStr) != "" {
+		t, err := parseTime(lastActiveStr)
+		if err != nil {
+			return model.SessionRecord{}, err
+		}
+		rec.LastActiveAt = &t
+	}
+
 	var err error
 	if rec.UpdatedAt, err = parseTime(updatedStr); err != nil {
 		return model.SessionRecord{}, err
@@ -392,7 +834,7 @@ func scanSession(row interface{ Scan(...any) error }) (model.SessionRecord, erro
 	return rec, nil
 }
 
-const sessionSelectCols = `session_id, repo_root, worktree_path, branch, title, base_commit_sha, behind_main, status, summary, claimed_paths_json, claimed_resources_json, delegated_issues_json, pending_external_json, updated_at, heartbeat_at`
+const sessionSelectCols = `session_id, repo_root, worktree_path, branch, title, base_commit_sha, behind_main, status, summary, claimed_paths_json, touched_paths_json, claimed_resources_json, delegated_issues_json, pending_external_json, run_state, last_active_at, updated_at, heartbeat_at`
 
 func getSessionLocked(ctx context.Context, conn *sql.Conn, sessionID string) (model.SessionRecord, error) {
 	row := conn.QueryRowContext(ctx, `SELECT `+sessionSelectCols+` FROM sessions WHERE session_id = ?`, sessionID)
@@ -510,58 +952,66 @@ func (s *Store) GetSession(sessionID string) (model.SessionRecord, error) {
 	return rec, err
 }
 
-// ListActiveSessions auto-expires stale open coordination threads and returns matching sessions.
+// ListActiveSessions returns matching sessions using a pure read query (V6 fix: no write lock on reads).
 func (s *Store) ListActiveSessions(repoRoot string, includeDone bool) ([]model.SessionRecord, error) {
 	ctx := context.Background()
-	var out []model.SessionRecord
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if err := expireStaleThreadsLocked(ctx, conn, time.Now().UTC()); err != nil {
-			return err
-		}
+	var (
+		clauses []string
+		args    []any
+	)
+	if repoRoot != "" {
+		clauses = append(clauses, "repo_root = ?")
+		args = append(args, repoRoot)
+	}
+	if !includeDone {
+		clauses = append(clauses, "status != ?")
+		args = append(args, model.StatusDone)
+	}
 
-		var (
-			clauses []string
-			args    []any
-		)
-		if repoRoot != "" {
-			clauses = append(clauses, "repo_root = ?")
-			args = append(args, repoRoot)
-		}
-		if !includeDone {
-			clauses = append(clauses, "status != ?")
-			args = append(args, model.StatusDone)
-		}
+	query := `SELECT ` + sessionSelectCols + ` FROM sessions`
+	if len(clauses) > 0 {
+		query += ` WHERE ` + strings.Join(clauses, " AND ")
+	}
+	query += ` ORDER BY heartbeat_at DESC, session_id ASC`
 
-		query := `SELECT ` + sessionSelectCols + ` FROM sessions`
-		if len(clauses) > 0 {
-			query += ` WHERE ` + strings.Join(clauses, " AND ")
-		}
-		query += ` ORDER BY heartbeat_at DESC, session_id ASC`
-
-		rows, err := conn.QueryContext(ctx, query, args...)
-		if err != nil {
-			return fmt.Errorf("list sessions: %w", err)
-		}
-		defer func() {
-			_ = rows.Close()
-		}()
-
-		for rows.Next() {
-			rec, err := scanSession(rows)
-			if err != nil {
-				return err
-			}
-			out = append(out, rec)
-		}
-		return rows.Err()
-	})
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	out := make([]model.SessionRecord, 0)
+	for rows.Next() {
+		rec, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if out == nil {
-		out = []model.SessionRecord{}
-	}
 	return out, nil
+}
+
+// SweepExpired cleans up expired coordination threads, resource locks, nonces, and exec tickets.
+// Intended to be called by the daemon background loop or explicit write paths, never on hot reads.
+func (s *Store) SweepExpired(now time.Time) error {
+	ctx := context.Background()
+	nowStr := formatTime(now)
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := expireStaleThreadsLocked(ctx, conn, now); err != nil {
+			return err
+		}
+		if err := purgeExpiredLocksLocked(ctx, conn, now); err != nil {
+			return err
+		}
+		_, _ = conn.ExecContext(ctx, `DELETE FROM exec_tickets WHERE expires_at <= ?`, nowStr)
+		_, _ = conn.ExecContext(ctx, `DELETE FROM consumed_nonces WHERE expires_at <= ?`, nowStr)
+		return nil
+	})
 }
 
 // SetPendingExternal updates pending_external_json (nil clears it), creating a minimal session row if absent.
@@ -688,6 +1138,163 @@ func (s *Store) SetSessionTitle(sessionID, title string) error {
 	return nil
 }
 
+const maxTouchedPaths = 200
+
+func normalizeTouchedPath(p string) string {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	p = strings.TrimPrefix(p, "./")
+	p = strings.Trim(p, "/")
+	if p == "" {
+		return ""
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "." || cleaned == "" || strings.HasPrefix(cleaned, "..") {
+		return ""
+	}
+	return cleaned
+}
+
+// RecordTouchedPath records an auto-observed file edit path for sessionID,
+// refreshes heartbeat_at and git metadata, and promotes analyzing/done sessions to implementing.
+func (s *Store) RecordTouchedPath(sessionID, repoRoot, worktreePath, branch, headSHA string, behindMain int, relPath string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return errors.New("session_id is required")
+	}
+	normPath := normalizeTouchedPath(relPath)
+	if normPath == "" {
+		return nil
+	}
+
+	now := time.Now().UTC()
+	nowStr := formatTime(now)
+	ctx := context.Background()
+
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		existing, err := getSessionLocked(ctx, conn, sessionID)
+		if errors.Is(err, ErrNotFound) {
+			touchedJSON, mErr := marshalJSONString([]string{normPath}, "[]")
+			if mErr != nil {
+				return fmt.Errorf("marshal touched_paths: %w", mErr)
+			}
+			_, err = conn.ExecContext(ctx, `
+				INSERT INTO sessions (
+					session_id, repo_root, worktree_path, branch, base_commit_sha,
+					behind_main, status, summary, claimed_paths_json, touched_paths_json,
+					claimed_resources_json, delegated_issues_json, pending_external_json,
+					updated_at, heartbeat_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, '', '[]', ?, '[]', '[]', '', ?, ?)`,
+				sessionID, repoRoot, worktreePath, branch, headSHA,
+				behindMain, model.StatusImplementing, touchedJSON, nowStr, nowStr,
+			)
+			if err != nil {
+				return fmt.Errorf("insert touched session %s: %w", sessionID, err)
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		set := make(map[string]struct{}, len(existing.TouchedPaths)+1)
+		merged := make([]string, 0, len(existing.TouchedPaths)+1)
+		for _, p := range existing.TouchedPaths {
+			np := normalizeTouchedPath(p)
+			if np == "" {
+				continue
+			}
+			if _, ok := set[np]; !ok {
+				set[np] = struct{}{}
+				merged = append(merged, np)
+			}
+		}
+		if _, ok := set[normPath]; !ok {
+			if len(merged) >= maxTouchedPaths {
+				merged = append(merged[len(merged)-maxTouchedPaths+1:], normPath)
+			} else {
+				merged = append(merged, normPath)
+			}
+		}
+		sort.Strings(merged)
+		touchedJSON, err := marshalJSONString(merged, "[]")
+		if err != nil {
+			return fmt.Errorf("marshal touched_paths for %s: %w", sessionID, err)
+		}
+
+		newRepo := existing.RepoRoot
+		if repoRoot != "" {
+			newRepo = repoRoot
+		}
+		newWT := existing.WorktreePath
+		if worktreePath != "" {
+			newWT = worktreePath
+		}
+		newBranch := existing.Branch
+		if branch != "" {
+			newBranch = branch
+		}
+		newSHA := existing.BaseCommitSHA
+		if headSHA != "" {
+			newSHA = headSHA
+		}
+		newBehind := existing.BehindMain
+		if repoRoot != "" || headSHA != "" {
+			newBehind = behindMain
+		}
+		newStatus := existing.Status
+		if newStatus == "" || newStatus == model.StatusAnalyzing || newStatus == model.StatusDone {
+			newStatus = model.StatusImplementing
+		}
+
+		_, err = conn.ExecContext(ctx, `
+			UPDATE sessions
+			SET repo_root = ?, worktree_path = ?, branch = ?, base_commit_sha = ?, behind_main = ?,
+			    status = ?, touched_paths_json = ?, updated_at = ?, heartbeat_at = ?
+			WHERE session_id = ?`,
+			newRepo, newWT, newBranch, newSHA, newBehind,
+			newStatus, touchedJSON, nowStr, nowStr, sessionID,
+		)
+		if err != nil {
+			return fmt.Errorf("record touched path %s: %w", sessionID, err)
+		}
+		return nil
+	})
+}
+
+// UpdateSessionRuntimeState updates optional title, Antigravity run_state, and last_active_at
+// without altering heartbeat_at or updated_at.
+func (s *Store) UpdateSessionRuntimeState(sessionID, title, runState string, lastActiveAt time.Time) error {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return errors.New("session_id is required")
+	}
+	var (
+		sets []string
+		args []any
+	)
+	if t := strings.TrimSpace(title); t != "" {
+		sets = append(sets, "title = ?")
+		args = append(args, t)
+	}
+	if rs := strings.TrimSpace(runState); rs != "" {
+		sets = append(sets, "run_state = ?")
+		args = append(args, rs)
+	}
+	if !lastActiveAt.IsZero() {
+		sets = append(sets, "last_active_at = ?")
+		args = append(args, formatTime(lastActiveAt))
+	}
+	if len(sets) == 0 {
+		return nil
+	}
+	args = append(args, sid)
+	query := `UPDATE sessions SET ` + strings.Join(sets, ", ") + ` WHERE session_id = ?`
+	if _, err := s.db.Exec(query, args...); err != nil {
+		return fmt.Errorf("update runtime state %s: %w", sid, err)
+	}
+	return nil
+}
+
 // PruneStaleSessions marks idle, unclaimed analyzing sessions older than staleAfter as done.
 // Sessions holding active resource locks or participating in open coordination threads are skipped.
 func (s *Store) PruneStaleSessions(staleAfter time.Duration) (int, error) {
@@ -798,15 +1405,20 @@ func (s *Store) AcquireResourceLock(repoRoot, resource, ownerSession, reason str
 			}
 		}
 
+		var nextEpoch int64
+		_ = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(fencing_epoch), 0) FROM resource_locks`).Scan(&nextEpoch)
+		nextEpoch++
+
 		_, err = conn.ExecContext(ctx, `
-			INSERT INTO resource_locks (repo_root, resource, owner_session, reason, acquired_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?)
+			INSERT INTO resource_locks (repo_root, resource, owner_session, reason, scope, fencing_epoch, acquired_at, expires_at)
+			VALUES (?, ?, ?, ?, 'local', ?, ?, ?)
 			ON CONFLICT(repo_root, resource) DO UPDATE SET
 				owner_session = excluded.owner_session,
 				reason = excluded.reason,
+				fencing_epoch = excluded.fencing_epoch,
 				acquired_at = excluded.acquired_at,
 				expires_at = excluded.expires_at`,
-			repoRoot, resource, ownerSession, reason, formatTime(now), formatTime(exp),
+			repoRoot, resource, ownerSession, reason, nextEpoch, formatTime(now), formatTime(exp),
 		)
 		if err != nil {
 			return fmt.Errorf("upsert lock %q: %w", resource, err)
@@ -816,6 +1428,8 @@ func (s *Store) AcquireResourceLock(repoRoot, resource, ownerSession, reason str
 			Resource:     resource,
 			OwnerSession: ownerSession,
 			Reason:       reason,
+			Scope:        "local",
+			FencingEpoch: nextEpoch,
 			AcquiredAt:   now,
 			ExpiresAt:    exp,
 		}
@@ -917,72 +1531,54 @@ func (s *Store) ForceReleaseResourceLock(repoRoot, resource string) error {
 	})
 }
 
-// GetResourceLock purges expired locks and returns the lock for (repoRoot, resource), or (nil, nil) if free.
+// GetResourceLock returns an unexpired lock for (repoRoot, resource), or (nil, nil) if free (pure read).
 func (s *Store) GetResourceLock(repoRoot, resource string) (*model.ResourceLock, error) {
 	ctx := context.Background()
-	var out *model.ResourceLock
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if err := purgeExpiredLocksLocked(ctx, conn, time.Now().UTC()); err != nil {
-			return err
-		}
-		row := conn.QueryRowContext(ctx,
-			`SELECT repo_root, resource, owner_session, reason, acquired_at, expires_at
-			 FROM resource_locks WHERE repo_root = ? AND resource = ?`,
-			repoRoot, resource,
-		)
-		lock, err := scanResourceLock(row)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("get lock %q: %w", resource, err)
-		}
-		out = &lock
-		return nil
-	})
-	if err != nil {
-		return nil, err
+	nowStr := formatTime(time.Now().UTC())
+	row := s.db.QueryRowContext(ctx,
+		`SELECT repo_root, resource, owner_session, reason, acquired_at, expires_at
+		 FROM resource_locks WHERE repo_root = ? AND resource = ? AND expires_at > ?`,
+		repoRoot, resource, nowStr,
+	)
+	lock, err := scanResourceLock(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	return out, nil
+	if err != nil {
+		return nil, fmt.Errorf("get lock %q: %w", resource, err)
+	}
+	return &lock, nil
 }
 
-// ListResourceLocks purges expired locks and returns all active locks (filtered by repoRoot if non-empty).
+// ListResourceLocks returns all unexpired locks (pure read; filtered by repoRoot if non-empty).
 func (s *Store) ListResourceLocks(repoRoot string) ([]model.ResourceLock, error) {
 	ctx := context.Background()
-	var out []model.ResourceLock
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if err := purgeExpiredLocksLocked(ctx, conn, time.Now().UTC()); err != nil {
-			return err
-		}
-		query := `SELECT repo_root, resource, owner_session, reason, acquired_at, expires_at FROM resource_locks`
-		var args []any
-		if repoRoot != "" {
-			query += ` WHERE repo_root = ?`
-			args = append(args, repoRoot)
-		}
-		query += ` ORDER BY repo_root ASC, resource ASC`
-
-		rows, err := conn.QueryContext(ctx, query, args...)
-		if err != nil {
-			return fmt.Errorf("list locks: %w", err)
-		}
-		defer func() {
-			_ = rows.Close()
-		}()
-		for rows.Next() {
-			lock, err := scanResourceLock(rows)
-			if err != nil {
-				return err
-			}
-			out = append(out, lock)
-		}
-		return rows.Err()
-	})
-	if err != nil {
-		return nil, err
+	nowStr := formatTime(time.Now().UTC())
+	query := `SELECT repo_root, resource, owner_session, reason, acquired_at, expires_at FROM resource_locks WHERE expires_at > ?`
+	args := []any{nowStr}
+	if repoRoot != "" {
+		query += ` AND repo_root = ?`
+		args = append(args, repoRoot)
 	}
-	if out == nil {
-		out = []model.ResourceLock{}
+	query += ` ORDER BY repo_root ASC, resource ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list locks: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+	out := make([]model.ResourceLock, 0)
+	for rows.Next() {
+		lock, err := scanResourceLock(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, lock)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

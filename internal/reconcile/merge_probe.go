@@ -3,6 +3,9 @@ package reconcile
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,12 +13,24 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Jin-Doh/coord-broker/internal/model"
 )
 
-const mergeProbeTimeout = 2 * time.Second
+const (
+	mergeProbeTimeout     = 2 * time.Second
+	MaxSingleFileBytes    = 5 * 1024 * 1024  // 5 MiB
+	MaxSnapshotDeltaBytes = 32 * 1024 * 1024 // 32 MiB
+	MaxUntrackedFileCount = 2000
+)
+
+// ErrSnapshotUnstable is returned when .git/index fails stability or DIRC checksum verification.
+var ErrSnapshotUnstable = errors.New("SNAPSHOT_UNSTABLE: git index changed during copy or failed checksum")
+
+// ErrSnapshotBudgetExceeded is returned when staged/untracked files exceed snapshot safety caps.
+var ErrSnapshotBudgetExceeded = errors.New("SNAPSHOT_BUDGET_EXCEEDED")
 
 func runGitEnv(ctx context.Context, dir string, extraEnv []string, args ...string) (stdout, stderr []byte, exitCode int, err error) {
 	cmdArgs := make([]string, 0, len(args)+2)
@@ -72,6 +87,106 @@ func resolveObjectsDir(ctx context.Context, canonRoot string) (string, error) {
 	return objDir, nil
 }
 
+// VerifyGitIndexChecksum verifies the trailing SHA-1 (v2/v3) or SHA-256 (v4/sha256) checksum of a Git DIRC index file.
+func VerifyGitIndexChecksum(data []byte) bool {
+	if len(data) < 32 || string(data[:4]) != "DIRC" {
+		return false
+	}
+	if len(data) >= 20+12 {
+		body := data[:len(data)-20]
+		want := data[len(data)-20:]
+		sum := sha1.Sum(body)
+		if bytes.Equal(sum[:], want) {
+			return true
+		}
+	}
+	if len(data) >= 32+12 {
+		body := data[:len(data)-32]
+		want := data[len(data)-32:]
+		sum := sha256.Sum256(body)
+		if bytes.Equal(sum[:], want) {
+			return true
+		}
+	}
+	return false
+}
+
+// CopyStableGitIndex copies src index to dst with inode/size/mtime stability check and DIRC checksum verification (V7 fix).
+func CopyStableGitIndex(src, dst string) error {
+	for attempt := 0; attempt < 3; attempt++ {
+		if _, err := os.Stat(src + ".lock"); err == nil {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		pre, err := os.Lstat(src)
+		if err != nil {
+			return err
+		}
+		f, err := os.Open(src)
+		if err != nil {
+			return err
+		}
+		data, rErr := io.ReadAll(io.LimitReader(f, MaxSnapshotDeltaBytes+1))
+		post, sErr := f.Stat()
+		_ = f.Close()
+		if rErr != nil || sErr != nil {
+			return ErrSnapshotUnstable
+		}
+		if int64(len(data)) > MaxSnapshotDeltaBytes {
+			return ErrSnapshotBudgetExceeded
+		}
+		preSt, ok1 := pre.Sys().(*syscall.Stat_t)
+		postSt, ok2 := post.Sys().(*syscall.Stat_t)
+		if ok1 && ok2 && (preSt.Ino != postSt.Ino || pre.Size() != post.Size() || !pre.ModTime().Equal(post.ModTime())) {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		if !VerifyGitIndexChecksum(data) {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		return os.WriteFile(dst, data, 0o600)
+	}
+	return ErrSnapshotUnstable
+}
+
+func checkPathBudget(wtPath, rel string, totalBytes *int64, fileCount *int) error {
+	abs := filepath.Join(wtPath, filepath.FromSlash(rel))
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		return nil
+	}
+	if !fi.IsDir() {
+		if fi.Size() > MaxSingleFileBytes {
+			return fmt.Errorf("%w: %s (%d bytes > %d)", ErrSnapshotBudgetExceeded, rel, fi.Size(), MaxSingleFileBytes)
+		}
+		*totalBytes += fi.Size()
+		*fileCount++
+		if *totalBytes > MaxSnapshotDeltaBytes || *fileCount > MaxUntrackedFileCount {
+			return ErrSnapshotBudgetExceeded
+		}
+		return nil
+	}
+	return filepath.WalkDir(abs, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() {
+			return nil
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return nil
+		}
+		if info.Size() > MaxSingleFileBytes {
+			return fmt.Errorf("%w: %s (%d bytes)", ErrSnapshotBudgetExceeded, p, info.Size())
+		}
+		*totalBytes += info.Size()
+		*fileCount++
+		if *totalBytes > MaxSnapshotDeltaBytes || *fileCount > MaxUntrackedFileCount {
+			return ErrSnapshotBudgetExceeded
+		}
+		return nil
+	})
+}
+
 func snapshotWorktreeCommit(ctx context.Context, wtPath string, tmpDir string, label string, baseEnv []string, overlapPaths []string) (string, error) {
 	headBytes, err := runGit(ctx, wtPath, "rev-parse", "HEAD")
 	if err != nil {
@@ -90,7 +205,7 @@ func snapshotWorktreeCommit(ctx context.Context, wtPath string, tmpDir string, l
 
 	tmpIdx := filepath.Join(tmpDir, "idx-"+label)
 	if fi, statErr := os.Stat(idxPath); statErr == nil && !fi.IsDir() {
-		if err := copyFile(idxPath, tmpIdx); err != nil {
+		if err := CopyStableGitIndex(idxPath, tmpIdx); err != nil {
 			return "", err
 		}
 	}
@@ -103,15 +218,22 @@ func snapshotWorktreeCommit(ctx context.Context, wtPath string, tmpDir string, l
 		"GIT_COMMITTER_EMAIL=coord-probe@local",
 	)
 
-	// Stage only existing/tracked overlapping paths into the temporary index.
-	var addTargets []string
+	// Stage only existing/tracked overlapping paths into the temporary index, enforcing byte/file caps (V7 fix).
+	var (
+		addTargets []string
+		totalBytes int64
+		fileCount  int
+	)
 	for _, rel := range overlapPaths {
 		rel = normalizeRelPath(rel)
 		if rel == "" {
 			continue
 		}
 		abs := filepath.Join(wtPath, filepath.FromSlash(rel))
-		if _, statErr := os.Stat(abs); statErr == nil {
+		if _, statErr := os.Lstat(abs); statErr == nil {
+			if bErr := checkPathBudget(wtPath, rel, &totalBytes, &fileCount); bErr != nil {
+				return "", bErr
+			}
 			addTargets = append(addTargets, rel)
 			continue
 		}

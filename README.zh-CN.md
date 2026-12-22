@@ -33,9 +33,10 @@
 - **零污染 3-way 工作树冲突检测** — 使用临时 `GIT_INDEX_FILE` + `GIT_OBJECT_DIRECTORY` + `GIT_ALTERNATE_OBJECT_DIRECTORIES` 运行 `git merge-tree --write-tree`，在不向真实 `.git/objects` 写入任何对象的前提下精确区分 `merge_conflict`（真实冲突）与 `clean_merge`（可自动合并）。
 - **最多 3 轮水平协调协议** — 字典序防死锁、第 4 轮自动升级人工决策、共识原子提交。
 - **零 Token 阻塞式监听器** — 监听 GitLab 流水线/任务/MR、HTTP 健康检查、兄弟会话与资源锁释放。
-- **Antigravity 生命周期钩子** — `SessionStart`、`PreInvocation`（冲突提醒 + Overseer 一行指令注入）、`PreToolUse[schedule]`（拦截 >60s 盲目轮询）与 `Stop` 守卫；自动跳过临时子代理并清理已结束/归档会话。
-- **可选 `pre-commit` 守卫 CLI** — 不篡改仓库的 `core.hooksPath`，按需拦截与其他活跃会话重叠的暂存文件。
-- **多语言交互式 MCP App 控制室** — 内置 **English / 한국어 / 简体中文 / 日本語** 实时切换、明暗自适应、单行折叠视图、Overseer 一行指令，并支持直接用本地编辑器打开（**RSCode / VS Code / Cursor / Windsurf / Zed**）。
+- **Antigravity 生命周期钩子** — `SessionStart`、`PreInvocation`（冲突・卡住会话提醒 + Overseer 指令注入）、`PreToolUse`（Option A 编辑/`git commit`/`push` 冲突守卫、可选 `COORD_PROTECTED_PATHS`、拦截 >60s 盲目轮询、Kill Switch、可选 AST Hypervisor）、`PostToolUse`（自动记录 `touched_paths`）与多语言 `Stop` 守卫。
+- **可选 AST Hypervisor 与 OS 沙箱（`v0.2.0`）** — 启用 `COORD_HYPERVISOR_ENFORCE=1` 后，只读 SSH 巡检正常放行，高危/不透明 Tier 3 命令需经控制室一次性审批卡或 Ed25519 签名 `coord-broker exec` 执行；支持 macOS Seatbelt fail-closed 端口白名单与 Linux `bubblewrap`。
+- **CoW 快照与工作树分叉（`v0.2.0`）** — APFS/reflink 检查点、WAL-safe SQLite 备份、稀疏文件炸弹防护、回滚与隔离分叉（`coord-broker snapshot`）。
+- **多语言交互式 MCP App 控制室** — 新增**全局 Kill Switch 栏**、**Decision Queue 审批队列**、`stalled` 徽章，内置 **English / 한국어 / 简体中文 / 日本語** 实时切换、Overseer 一行指令，并支持直接用本地编辑器打开（**RSCode / VS Code / Cursor / Windsurf / Zed**）。
 
 ## 一键安装（Antigravity 插件）
 

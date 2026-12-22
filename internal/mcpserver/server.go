@@ -205,6 +205,79 @@ type setPendingExternalOutput struct {
 	PendingExternal *model.PendingExternal `json:"pending_external,omitempty"`
 }
 
+type yieldUntilArgs struct {
+	SessionID          string          `json:"session_id"`
+	RepoRoot           string          `json:"repo_root"`
+	Mode               string          `json:"mode"`
+	Predicate          json.RawMessage `json:"predicate"`
+	ResumePrompt       string          `json:"resume_prompt"`
+	IdempotencyKey     string          `json:"idempotency_key"`
+	AllowBatonRespawn  *bool           `json:"allow_baton_respawn"`
+	ExpectedFenceEpoch int64           `json:"expected_fence_epoch"`
+	TTLSeconds         int             `json:"ttl_seconds"`
+}
+
+type enqueueShipArgs struct {
+	ItemID        string   `json:"item_id"`
+	RepoRoot      string   `json:"repo_root"`
+	SessionID     string   `json:"session_id"`
+	Branch        string   `json:"branch"`
+	BaseSHA       string   `json:"base_sha"`
+	MRIID         int64    `json:"mr_iid"`
+	Priority      string   `json:"priority"`
+	DependsOn     []string `json:"depends_on"`
+	DeployTargets []string `json:"deploy_targets"`
+	TouchedFiles  []string `json:"touched_files"`
+}
+
+type trainStatusArgs struct {
+	RepoRoot string `json:"repo_root"`
+	Limit    int    `json:"limit"`
+}
+
+type trainStatusOutput struct {
+	RepoRoot string           `json:"repo_root,omitempty"`
+	Items    []model.ShipItem `json:"items"`
+}
+
+type registerInvariantArgs struct {
+	ID              string          `json:"id"`
+	RepoRoot        string          `json:"repo_root"`
+	OwnerSession    string          `json:"owner_session"`
+	AuthorityClass  string          `json:"authority_class"`
+	Source          string          `json:"source"`
+	Tier            string          `json:"tier"`
+	Severity        string          `json:"severity"`
+	Kind            string          `json:"kind"`
+	TargetGlobs     []string        `json:"target_globs"`
+	ExcludeGlobs    []string        `json:"exclude_globs"`
+	PrefilterTokens []string        `json:"prefilter_tokens"`
+	Spec            json.RawMessage `json:"spec"`
+	Witness         json.RawMessage `json:"witness"`
+}
+
+type promoteImmunityArgs struct {
+	InvariantID string `json:"invariant_id"`
+}
+
+type overrideInvariantArgs struct {
+	InvariantID       string `json:"invariant_id"`
+	VerifiedSessionID string `json:"verified_session_id"`
+	FilePath          string `json:"file_path"`
+	TreeOID           string `json:"tree_oid"`
+	Reason            string `json:"reason"`
+}
+
+type allocSequenceArgs struct {
+	RepoRoot        string `json:"repo_root"`
+	Namespace       string `json:"namespace"`
+	SessionID       string `json:"session_id"`
+	Slug            string `json:"slug"`
+	RelPathTemplate string `json:"rel_path_template"`
+	HighWaterMark   int    `json:"high_water_mark"`
+	TTLSeconds      int    `json:"ttl_seconds"`
+}
+
 type server struct {
 	store  *store.Store
 	logger *log.Logger
@@ -460,6 +533,34 @@ func (s *server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		return s.toolAppPruneStale(ctx, args), nil
 
+	case "coord_app_resolve_decision":
+		var args appResolveDecisionArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppResolveDecision(ctx, args), nil
+
+	case "coord_app_set_kill_switch":
+		var args appSetKillSwitchArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppSetKillSwitch(ctx, args), nil
+
+	case "coord_app_budget_status":
+		var args appBudgetStatusArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppBudgetStatus(ctx, args), nil
+
+	case "coord_app_diff_timeline":
+		var args appDiffTimelineArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppDiffTimeline(ctx, args), nil
+
 	default:
 		return callToolResult{}, &rpcError{
 			Code:    rpcErrMethodNotFound,
@@ -519,6 +620,10 @@ func (s *server) toolRegisterSession(ctx context.Context, args registerSessionAr
 }
 
 func (s *server) toolListActiveSessions(ctx context.Context, args listActiveSessionsArgs) callToolResult {
+	rctx, rcancel := context.WithTimeout(ctx, time.Second)
+	reconcile.ReconcileAntigravitySessions(rctx, s.store, os.Getenv("ANTIGRAVITY_LS_ADDRESS"), os.Getenv("ANTIGRAVITY_CSRF_TOKEN"), 20*time.Minute)
+	rcancel()
+
 	repoRoot := strings.TrimSpace(args.RepoRoot)
 	target := repoRoot
 	if target == "" {
@@ -548,9 +653,17 @@ func (s *server) toolListActiveSessions(ctx context.Context, args listActiveSess
 		if err != nil {
 			return errResult(fmt.Errorf("list active sessions failed: %w", err))
 		}
+		now := time.Now().UTC()
+		stalledAfter := reconcile.StalledThreshold()
 		out.Sessions = make([]model.ReconciledSession, 0, len(sessions))
 		for _, sess := range sessions {
-			out.Sessions = append(out.Sessions, model.ReconciledSession{Session: sess})
+			stalled, reason, idleSec := reconcile.EvaluateSessionStalled(sess, now, stalledAfter)
+			out.Sessions = append(out.Sessions, model.ReconciledSession{
+				Session:       sess,
+				Stalled:       stalled,
+				StalledReason: reason,
+				IdleSeconds:   idleSec,
+			})
 		}
 	}
 

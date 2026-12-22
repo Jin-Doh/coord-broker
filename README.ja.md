@@ -25,9 +25,10 @@
 - **ゼロ汚染 3-way ワークツリー競合検出** — 一時 `GIT_INDEX_FILE` + `GIT_OBJECT_DIRECTORY` + `GIT_ALTERNATE_OBJECT_DIRECTORIES` で `git merge-tree --write-tree` を実行。`.git/objects` を一切汚さずに `merge_conflict`（実マージ競合）と `clean_merge`（自動マージ可）を高精度に分類。
 - **最大 3 ラウンドの水平調整プロトコル** — 辞書順デッドロック防止、4 ラウンド目の自動エスカレーション、合意時の所有権アトミック更新。
 - **ゼロトークン待機ウォッチャー** — GitLab パイプライン / ジョブ / MR、HTTP ヘルスチェック、兄弟セッション、ロック解放をトークン消費なしで待機。
-- **Antigravity ライフサイクルフック** — `SessionStart` / `PreInvocation`（競合通知・Overseer 1行指示注入）/ `PreToolUse[schedule]`（60秒超の盲目タイマー拒否）/ `Stop` ガード。終了済み子サブエージェントとアーカイブ済み会話を自動整理。
-- **オプトイン `pre-commit` ガード CLI** — リポジトリの `core.hooksPath` を変更せず、兄弟セッションが占有するファイルへのコミットを安全にブロック。
-- **多言語 MCP App 管制室** — **English / 한국어 / 简体中文 / 日本語** の即時切替、ライト・ダーク対応、1行コンパクト表示、Overseer 1行メモ、ローカルエディタ（**RSCode / VS Code / Cursor / Windsurf / Zed**）直接起動。
+- **Antigravity ライフサイクルフック** — `SessionStart` / `PreInvocation`（競合・停止セッション通知・Overseer 1行指示注入）/ `PreToolUse`（Option A 編集・`git commit`/`push` 競合ガード、任意 `COORD_PROTECTED_PATHS`、60秒超の盲目タイマー拒否、Kill Switch、オプトイン AST Hypervisor）/ `PostToolUse`（`touched_paths` 自動追跡）/ 多言語 `Stop` ガード。
+- **オプトイン AST Hypervisor・OS サンドボックス（`v0.2.0`）** — `COORD_HYPERVISOR_ENFORCE=1` 時、読み取り専用 SSH 点検は許可しつつ変更・不透明 Tier 3 コマンドを Control Room の単発承認カードまたは Ed25519 署名 `coord-broker exec` で制御。macOS Seatbelt fail-closed 許可リスト・Linux `bubblewrap` 隔離対応。
+- **CoW スナップショット・フォーク（`v0.2.0`）** — APFS/reflink チェックポイント、WAL-safe SQLite バックアップ、スパース爆弾防御、ロールバック、隔離フォーク（`coord-broker snapshot`）。
+- **多言語 MCP App 管制室** — **グローバル Kill Switch バー**、**Decision Queue 承認パネル**、`stalled` バッジ、**English / 한국어 / 简体中文 / 日本語** の即時切替、Overseer 1行メモ、ローカルエディタ（**RSCode / VS Code / Cursor / Windsurf / Zed**）直接起動。
 
 ## ワンコマンド導入（Antigravity プラグイン）
 

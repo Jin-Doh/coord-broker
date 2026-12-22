@@ -126,6 +126,67 @@ func TestSessionUpsertGetListAndPendingExternal(t *testing.T) {
 	}
 }
 
+func TestRecordTouchedPathRuntimeStateAndAgreedCoordination(t *testing.T) {
+	st := openTestStore(t)
+
+	if err := st.RecordTouchedPath("s-touch", "/repo/t", "/repo/t/wt", "feat/t", "sha1", 0, "./core/a.go"); err != nil {
+		t.Fatalf("RecordTouchedPath(1): %v", err)
+	}
+	if err := st.RecordTouchedPath("s-touch", "/repo/t", "/repo/t/wt", "feat/t", "sha2", 1, "core/b.go"); err != nil {
+		t.Fatalf("RecordTouchedPath(2): %v", err)
+	}
+	if err := st.RecordTouchedPath("s-touch", "/repo/t", "/repo/t/wt", "feat/t", "sha2", 1, "core/a.go"); err != nil {
+		t.Fatalf("RecordTouchedPath(dup): %v", err)
+	}
+	rec, err := st.GetSession("s-touch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Status != model.StatusImplementing || len(rec.TouchedPaths) != 2 || rec.TouchedPaths[0] != "core/a.go" || rec.TouchedPaths[1] != "core/b.go" {
+		t.Fatalf("unexpected touched session: %+v", rec)
+	}
+
+	ts := time.Date(2026, 12, 22, 7, 30, 0, 0, time.UTC)
+	if err := st.UpdateSessionRuntimeState("s-touch", "Live Title", "RUN_STATE_IDLE", ts); err != nil {
+		t.Fatal(err)
+	}
+	rec, err = st.GetSession("s-touch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Title != "Live Title" || rec.RunState != "RUN_STATE_IDLE" || rec.LastActiveAt == nil || !rec.LastActiveAt.Equal(ts) {
+		t.Fatalf("unexpected runtime state: %+v", rec)
+	}
+
+	agreed, err := st.HasAgreedCoordination("s-touch", "s-peer", "/repo/t")
+	if err != nil || agreed {
+		t.Fatalf("expected no agreement yet, got %v err=%v", agreed, err)
+	}
+	th, err := st.OpenOrAdvanceCoordination(CoordRequest{
+		RepoRoot:         "/repo/t",
+		InitiatorSession: "s-touch",
+		TargetSession:    "s-peer",
+		Intent:           "sync",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ReplyCoordination(th.Thread.ThreadID, "s-peer", "ack", 0, json.RawMessage(`{}`), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CommitCoordination(CommitRequest{
+		ThreadID:     th.Thread.ThreadID,
+		ActorSession: "s-peer",
+		Agreed:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agreed, err = st.HasAgreedCoordination("s-peer", "s-touch", "/repo/t")
+	if err != nil || !agreed {
+		t.Fatalf("expected agreed coordination=true, got %v err=%v", agreed, err)
+	}
+}
+
 func TestTouchHeartbeatPreservesClaims(t *testing.T) {
 	st := openTestStore(t)
 
@@ -383,6 +444,9 @@ func TestCoordCommitAgreedAndRejected(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 
+	if _, err := st.ReplyCoordination(openRes.Thread.ThreadID, "sess-b", "accept", 0, json.RawMessage(`{}`), 0); err != nil {
+		t.Fatalf("reply sess-b: %v", err)
+	}
 	committed, err := st.CommitCoordination(CommitRequest{
 		ThreadID:     openRes.Thread.ThreadID,
 		ActorSession: "sess-a",
@@ -586,6 +650,13 @@ func TestCoordDeadlockStressABvsBA(t *testing.T) {
 			t.Fatalf("iter %d: ok=%d busy=%d bad=%d", i, okCount.Load(), busyCnt.Load(), badErrs.Load())
 		}
 		tid, _ := winID.Load().(string)
+		th, err := st.GetThread(tid)
+		if err != nil {
+			t.Fatalf("iter %d get(%s): %v", i, tid, err)
+		}
+		if _, err := st.ReplyCoordination(tid, th.TargetSession, "accept", 0, json.RawMessage(`{}`), 0); err != nil {
+			t.Fatalf("iter %d reply(%s): %v", i, tid, err)
+		}
 		if _, err := st.CommitCoordination(CommitRequest{ThreadID: tid, Agreed: true}); err != nil {
 			t.Fatalf("iter %d commit(%s): %v", i, tid, err)
 		}

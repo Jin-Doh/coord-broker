@@ -1,6 +1,7 @@
 package watch
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -125,12 +127,13 @@ type glBridge struct {
 }
 
 type glJob struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Stage        string `json:"stage"`
-	Status       string `json:"status"`
-	WebURL       string `json:"web_url"`
-	AllowFailure bool   `json:"allow_failure"`
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	Stage         string `json:"stage"`
+	Status        string `json:"status"`
+	WebURL        string `json:"web_url"`
+	AllowFailure  bool   `json:"allow_failure"`
+	FailureReason string `json:"failure_reason,omitempty"`
 }
 
 type glMergeRequest struct {
@@ -146,6 +149,7 @@ type glMergeRequest struct {
 type httpStatusError struct {
 	statusCode int
 	body       string
+	retryAfter time.Duration
 }
 
 func (e *httpStatusError) Error() string {
@@ -153,6 +157,38 @@ func (e *httpStatusError) Error() string {
 		return fmt.Sprintf("gitlab api returned HTTP %d: %s", e.statusCode, e.body)
 	}
 	return fmt.Sprintf("gitlab api returned HTTP %d", e.statusCode)
+}
+
+func parseRetryAfterHeader(val string) time.Duration {
+	s := strings.TrimSpace(val)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
+		d := time.Duration(secs) * time.Second
+		if d > 60*time.Second {
+			return 60 * time.Second
+		}
+		return d
+	}
+	if t, err := http.ParseTime(s); err == nil {
+		d := time.Until(t)
+		if d > 0 {
+			if d > 60*time.Second {
+				return 60 * time.Second
+			}
+			return d
+		}
+	}
+	return 0
+}
+
+func retryDelayForError(err error, fallback time.Duration) time.Duration {
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) && statusErr.retryAfter > fallback {
+		return statusErr.retryAfter
+	}
+	return fallback
 }
 
 func closeQuietly(c io.Closer) {
@@ -168,7 +204,7 @@ func isTransientError(err error) bool {
 	var statusErr *httpStatusError
 	if errors.As(err, &statusErr) {
 		switch statusErr.statusCode {
-		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 			return true
 		default:
 			return false
@@ -253,22 +289,33 @@ func (c *GitLabClient) apiBase() string {
 	return base
 }
 
-func (c *GitLabClient) doGet(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
+func (c *GitLabClient) doRequest(ctx context.Context, method, path string, payload any, maxBytes int64) ([]byte, error) {
 	tokens := c.tokenLoader()
 	token, err := tokens.GetGitLabToken(ctx)
 	if err != nil {
 		return nil, err
 	}
+	var bodyReader io.Reader
+	if payload != nil {
+		raw, mErr := json.Marshal(payload)
+		if mErr != nil {
+			return nil, fmt.Errorf("marshal gitlab request %s: %w", path, mErr)
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
 	reqURL := c.apiBase() + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("build gitlab request %s: %w", path, err)
 	}
 	req.Header.Set("PRIVATE-TOKEN", token)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("gitlab GET %s: %s", path, tokens.Redact(err.Error()))
+		return nil, fmt.Errorf("gitlab %s %s: %s", method, path, tokens.Redact(err.Error()))
 	}
 	defer closeQuietly(resp.Body)
 
@@ -284,9 +331,97 @@ func (c *GitLabClient) doGet(ctx context.Context, path string, maxBytes int64) (
 		return nil, &httpStatusError{
 			statusCode: resp.StatusCode,
 			body:       snippet,
+			retryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After")),
 		}
 	}
 	return data, nil
+}
+
+func (c *GitLabClient) doGet(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
+	return c.doRequest(ctx, http.MethodGet, path, nil, maxBytes)
+}
+
+// FetchJobFailureReason reads /projects/:id/jobs/:job_id and returns its failure_reason string.
+func (c *GitLabClient) FetchJobFailureReason(ctx context.Context, project string, jobID int64) (string, error) {
+	project = normalizeProject(project)
+	if project == "" {
+		return "", errors.New("gitlab project is required")
+	}
+	projectEsc := url.PathEscape(project)
+	var job glJob
+	if err := c.getJSON(ctx, fmt.Sprintf("/projects/%s/jobs/%d", projectEsc, jobID), &job); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(job.FailureReason), nil
+}
+
+// PlayManualJob triggers a manual GitLab job.
+func (c *GitLabClient) PlayManualJob(ctx context.Context, project string, jobID int64) error {
+	project = normalizeProject(project)
+	if project == "" {
+		return errors.New("gitlab project is required")
+	}
+	_, err := c.doRequest(ctx, http.MethodPost, fmt.Sprintf("/projects/%s/jobs/%d/play", url.PathEscape(project), jobID), nil, maxAPIResponseBytes)
+	return err
+}
+
+// RetryJob retries a GitLab job and returns the new job ID when present.
+func (c *GitLabClient) RetryJob(ctx context.Context, project string, jobID int64) (int64, error) {
+	project = normalizeProject(project)
+	if project == "" {
+		return 0, errors.New("gitlab project is required")
+	}
+	body, err := c.doRequest(ctx, http.MethodPost, fmt.Sprintf("/projects/%s/jobs/%d/retry", url.PathEscape(project), jobID), nil, maxAPIResponseBytes)
+	if err != nil {
+		return 0, err
+	}
+	var job glJob
+	if len(bytes.TrimSpace(body)) > 0 {
+		_ = json.Unmarshal(body, &job)
+	}
+	return job.ID, nil
+}
+
+// CancelPipeline cancels a GitLab pipeline.
+func (c *GitLabClient) CancelPipeline(ctx context.Context, project string, pipelineID int64) error {
+	project = normalizeProject(project)
+	if project == "" {
+		return errors.New("gitlab project is required")
+	}
+	_, err := c.doRequest(ctx, http.MethodPost, fmt.Sprintf("/projects/%s/pipelines/%d/cancel", url.PathEscape(project), pipelineID), nil, maxAPIResponseBytes)
+	return err
+}
+
+// MergeMRWithSHA merges a GitLab merge request strictly pinned to expectedSHA.
+func (c *GitLabClient) MergeMRWithSHA(ctx context.Context, project string, mrIID int64, expectedSHA string) error {
+	project = normalizeProject(project)
+	if project == "" {
+		return errors.New("gitlab project is required")
+	}
+	if strings.TrimSpace(expectedSHA) == "" {
+		return errors.New("expectedSHA is required")
+	}
+	payload := map[string]any{
+		"sha": strings.TrimSpace(expectedSHA),
+	}
+	_, err := c.doRequest(ctx, http.MethodPut, fmt.Sprintf("/projects/%s/merge_requests/%d/merge", url.PathEscape(project), mrIID), payload, maxAPIResponseBytes)
+	return err
+}
+
+// CloseMRWithComment optionally posts a comment and closes a GitLab merge request.
+func (c *GitLabClient) CloseMRWithComment(ctx context.Context, project string, mrIID int64, comment string) error {
+	project = normalizeProject(project)
+	if project == "" {
+		return errors.New("gitlab project is required")
+	}
+	projectEsc := url.PathEscape(project)
+	if body := strings.TrimSpace(comment); body != "" {
+		if _, err := c.doRequest(ctx, http.MethodPost, fmt.Sprintf("/projects/%s/merge_requests/%d/notes", projectEsc, mrIID), map[string]string{"body": body}, maxAPIResponseBytes); err != nil {
+			return err
+		}
+	}
+	_, err := c.doRequest(ctx, http.MethodPut, fmt.Sprintf("/projects/%s/merge_requests/%d", projectEsc, mrIID), map[string]string{"state_event": "close"}, maxAPIResponseBytes)
+	return err
 }
 
 func (c *GitLabClient) getJSON(ctx context.Context, path string, out any) error {
@@ -477,7 +612,7 @@ func (c *GitLabClient) WatchPipeline(ctx context.Context, project string, pipeli
 			}
 			if isTransientError(err) {
 				lastTransient = c.tokenLoader().Redact(err.Error())
-				if timedOut, canceled := waitPollInterval(ctx, deadlineCtx, interval); canceled {
+				if timedOut, canceled := waitPollInterval(ctx, deadlineCtx, retryDelayForError(err, interval)); canceled {
 					return WatchResult{}, ctx.Err()
 				} else if timedOut {
 					return pipelineTimeoutResult(pipelineID, start, lastStatus, lastSummary, lastTransient), nil
@@ -678,7 +813,7 @@ func (c *GitLabClient) WatchJob(ctx context.Context, project string, jobID int64
 			}
 			if isTransientError(err) {
 				lastTransient = c.tokenLoader().Redact(err.Error())
-				if timedOut, canceled := waitPollInterval(ctx, deadlineCtx, interval); canceled {
+				if timedOut, canceled := waitPollInterval(ctx, deadlineCtx, retryDelayForError(err, interval)); canceled {
 					return WatchResult{}, ctx.Err()
 				} else if timedOut {
 					return jobTimeoutResult(jobID, start, lastJob, lastTransient), nil
@@ -799,7 +934,7 @@ func (c *GitLabClient) WatchMR(ctx context.Context, project string, mrIID int64,
 			}
 			if isTransientError(err) {
 				lastTransient = c.tokenLoader().Redact(err.Error())
-				if timedOut, canceled := waitPollInterval(ctx, deadlineCtx, interval); canceled {
+				if timedOut, canceled := waitPollInterval(ctx, deadlineCtx, retryDelayForError(err, interval)); canceled {
 					return WatchResult{}, ctx.Err()
 				} else if timedOut {
 					return mrTimeoutResult(mrIID, mode, start, lastMR, lastTransient), nil

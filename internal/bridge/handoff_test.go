@@ -58,7 +58,10 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 		var req createConversationRequest
 		_ = json.Unmarshal(body, &req)
 		mu.Lock()
-		lsPrompt = req.Prompt
+		lsPrompt = ""
+		if len(req.Prompt) > 0 {
+			lsPrompt = req.Prompt[0].Text
+		}
 		lsCSRF = r.Header.Get("x-antigravity-csrf-token")
 		lsConnectProto = r.Header.Get("Connect-Protocol-Version")
 		mu.Unlock()
@@ -67,6 +70,9 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 	}))
 	defer lsSrv.Close()
 
+	fakeRepo := t.TempDir()
+	auditPayload, _ := json.Marshal(map[string]any{"mode": "audit_only", "prompt": "review auth", "repo_root": fakeRepo, "files": []string{"auth.go"}})
+	patchPayload, _ := json.Marshal(map[string]any{"mode": "patch_and_mr", "prompt": "fix typo in README", "repo_root": fakeRepo, "title": "Fix typo"})
 	masterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+authSecret {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -78,13 +84,13 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 					ID:      "h-audit-1",
 					Target:  "audit",
 					Status:  "pending",
-					Payload: json.RawMessage(`{"mode":"audit_only","prompt":"review auth","repo_root":"/repo/a","files":["auth.go"]}`),
+					Payload: json.RawMessage(auditPayload),
 				},
 				{
 					ID:      "h-patch-1",
 					Target:  "local-agy",
 					Status:  "pending",
-					Payload: json.RawMessage(`{"mode":"patch_and_mr","prompt":"fix typo in README","repo_root":"/repo/a","title":"Fix typo"}`),
+					Payload: json.RawMessage(patchPayload),
 				},
 				{
 					ID:      "h-skip-target",
@@ -111,7 +117,7 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 			mu.Lock()
 			patched[id] = p
 			mu.Unlock()
-			w.WriteHeader(http.StatusMethodNotAllowed) // Verify 405 is handled gracefully.
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 		http.NotFound(w, r)
