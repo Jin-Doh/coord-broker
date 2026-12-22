@@ -176,6 +176,17 @@ func expandPaths(paths []string) []string {
 	return out
 }
 
+func expandDeniedPaths(paths []string) []string {
+	raw := make([]string, 0, len(paths)*2)
+	for _, p := range paths {
+		raw = append(raw, p)
+		if strings.HasSuffix(p, ".db") {
+			raw = append(raw, p+"-wal", p+"-shm")
+		}
+	}
+	return expandPaths(raw)
+}
+
 func (r *Runner) effectiveBlockedPorts() []int {
 	seen := make(map[int]struct{})
 	out := make([]int, 0, len(DefaultBlockedLoopbackPorts)+len(r.cfg.BlockedLoopbackPorts))

@@ -215,19 +215,25 @@ func TestNetworkPolicies(t *testing.T) {
 		BlockedLoopbackPorts: []int{blockedPort},
 		RequireEnforced:      true,
 	})
-	resOK, err := loopRunner.Run(context.Background(), "/usr/bin/python3", "-c", probe)
-	if err != nil || resOK.ExitCode != 0 || !strings.Contains(string(resOK.Stdout), "hello-loopback") {
-		t.Fatalf("NetworkLoopbackOnly blocked allowed port %d: code=%d err=%v stdout=%q stderr=%s",
-			allowedPort, resOK.ExitCode, err, resOK.Stdout, resOK.Stderr)
-	}
-
 	blockedProbe := fmt.Sprintf("import urllib.request; print(urllib.request.urlopen(%q, timeout=2).read().decode())", blockedSrv.URL)
-	resBlk, err := loopRunner.Run(context.Background(), "/usr/bin/python3", "-c", blockedProbe)
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
-	if resBlk.ExitCode == 0 {
-		t.Fatalf("NetworkLoopbackOnly allowed blocked port %d: %s", blockedPort, resBlk.Stdout)
+	if runtime.GOOS == "linux" {
+		if _, err := loopRunner.Run(context.Background(), "/usr/bin/python3", "-c", blockedProbe); !errors.Is(err, ErrSandboxUnavailable) {
+			t.Fatalf("expected ErrSandboxUnavailable for non-empty NetworkLoopbackOnly allowlist on Linux, got %v", err)
+		}
+	} else {
+		resOK, err := loopRunner.Run(context.Background(), "/usr/bin/python3", "-c", probe)
+		if err != nil || resOK.ExitCode != 0 || !strings.Contains(string(resOK.Stdout), "hello-loopback") {
+			t.Fatalf("NetworkLoopbackOnly blocked allowed port %d: code=%d err=%v stdout=%q stderr=%s",
+				allowedPort, resOK.ExitCode, err, resOK.Stdout, resOK.Stderr)
+		}
+
+		resBlk, err := loopRunner.Run(context.Background(), "/usr/bin/python3", "-c", blockedProbe)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if resBlk.ExitCode == 0 {
+			t.Fatalf("NetworkLoopbackOnly allowed blocked port %d: %s", blockedPort, resBlk.Stdout)
+		}
 	}
 
 	// Even if blockedPort (or default blocked ports 8200/8300) are accidentally listed in

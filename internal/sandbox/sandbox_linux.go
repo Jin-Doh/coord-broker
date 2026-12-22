@@ -45,6 +45,11 @@ func (r *Runner) Run(ctx context.Context, name string, args ...string) (RunResul
 	if bErr != nil && r.cfg.RequireEnforced {
 		return res, bErr
 	}
+	if r.cfg.NetworkPolicy == NetworkLoopbackOnly && len(r.effectiveAllowedLoopbackPorts()) > 0 {
+		if r.cfg.RequireEnforced {
+			return res, fmt.Errorf("%w: linux bubblewrap cannot enforce per-port NetworkLoopbackOnly allowlist", ErrSandboxUnavailable)
+		}
+	}
 
 	workDir, tmpDir, goCacheDir, cleanup, err := r.prepareDirs()
 	if err != nil {
@@ -62,6 +67,7 @@ func (r *Runner) Run(ctx context.Context, name string, args ...string) (RunResul
 			"--unshare-pid",
 			"--unshare-ipc",
 			"--unshare-uts",
+			"--unshare-net",
 			"--clearenv",
 			"--ro-bind", "/", "/",
 			"--dev", "/dev",
@@ -69,15 +75,13 @@ func (r *Runner) Run(ctx context.Context, name string, args ...string) (RunResul
 			"--bind", tmpDir, tmpDir,
 			"--bind", goCacheDir, goCacheDir,
 		}
-		if r.cfg.NetworkPolicy == NetworkDeny {
-			bArgs = append(bArgs, "--unshare-net")
-		}
 		if r.cfg.Mode == ModeRegenRW {
 			bArgs = append(bArgs, "--bind", workDir, workDir)
 		} else {
 			bArgs = append(bArgs, "--ro-bind", workDir, workDir)
 		}
-		for _, p := range expandPaths(append(append([]string(nil), r.cfg.DeniedPaths...), r.cfg.DeniedUnixSockets...)) {
+		denied := append(expandDeniedPaths(r.cfg.DeniedPaths), expandPaths(r.cfg.DeniedUnixSockets)...)
+		for _, p := range expandPaths(denied) {
 			if fi, sErr := os.Stat(p); sErr == nil {
 				if fi.IsDir() {
 					bArgs = append(bArgs, "--tmpfs", p)

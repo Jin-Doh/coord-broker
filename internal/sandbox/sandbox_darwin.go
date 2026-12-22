@@ -59,13 +59,7 @@ func (r *Runner) buildSeatbeltProfile(workDir, tmpDir, goCacheDir string) string
 	}
 
 	// Explicit path denies (placed LAST so they override all prior allows).
-	denied := append([]string(nil), r.cfg.DeniedPaths...)
-	for _, p := range r.cfg.DeniedPaths {
-		if strings.HasSuffix(p, ".db") {
-			denied = append(denied, p+"-wal", p+"-shm")
-		}
-	}
-	for _, p := range expandPaths(denied) {
+	for _, p := range expandDeniedPaths(r.cfg.DeniedPaths) {
 		q := quoteSBPL(p)
 		fmt.Fprintf(&b, "(deny file-read* file-write* (subpath %s) (literal %s))\n", q, q)
 	}
