@@ -14,9 +14,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Jin-Doh/coord-broker/internal/invariant"
 	"github.com/Jin-Doh/coord-broker/internal/model"
+	"github.com/Jin-Doh/coord-broker/internal/mvcc"
 	"github.com/Jin-Doh/coord-broker/internal/reconcile"
+	"github.com/Jin-Doh/coord-broker/internal/scheduler"
 	"github.com/Jin-Doh/coord-broker/internal/store"
+	"github.com/Jin-Doh/coord-broker/internal/train"
+	"github.com/Jin-Doh/coord-broker/internal/wakeup"
 )
 
 const (
@@ -168,6 +173,7 @@ type coordinateSessionArgs struct {
 	Round            int             `json:"round"`
 	Payload          json.RawMessage `json:"payload"`
 	LeaseTTLSeconds  int             `json:"lease_ttl_seconds"`
+	AutoWake         *bool           `json:"auto_wake,omitempty"`
 }
 
 type replyCoordinationArgs struct {
@@ -177,6 +183,12 @@ type replyCoordinationArgs struct {
 	Round           int             `json:"round"`
 	Payload         json.RawMessage `json:"payload"`
 	LeaseTTLSeconds int             `json:"lease_ttl_seconds"`
+	AutoWake        *bool           `json:"auto_wake,omitempty"`
+}
+
+type coordToolOutput struct {
+	store.CoordResult
+	Wakeup *wakeup.Summary `json:"wakeup,omitempty"`
 }
 
 type commitCoordinationArgs struct {
@@ -278,11 +290,24 @@ type allocSequenceArgs struct {
 	TTLSeconds      int    `json:"ttl_seconds"`
 }
 
+type cachedInspect struct {
+	at         time.Time
+	reconciled []model.ReconciledSession
+	worktrees  []model.WorktreeSnapshot
+}
+
+const maxConcurrentRPC = 8
+
 type server struct {
-	store  *store.Store
-	logger *log.Logger
-	mu     sync.Mutex
-	out    io.Writer
+	store           *store.Store
+	logger          *log.Logger
+	mu              sync.Mutex
+	out             io.Writer
+	cacheMu         sync.Mutex
+	lastReconcileAt time.Time
+	inspectCache    map[string]cachedInspect
+	verifyMu        sync.Mutex
+	activeVerifies  map[string]bool
 }
 
 // Serve runs the stdio JSON-RPC 2.0 MCP server until EOF or ctx cancellation.
@@ -291,10 +316,15 @@ func Serve(ctx context.Context, st *store.Store, in io.Reader, out io.Writer) er
 		return errors.New("mcpserver: store is required")
 	}
 	s := &server{
-		store:  st,
-		logger: log.New(os.Stderr, "[coord-broker mcp] ", log.LstdFlags),
-		out:    out,
+		store:          st,
+		logger:         log.New(os.Stderr, "[coord-broker mcp] ", log.LstdFlags),
+		out:            out,
+		activeVerifies: make(map[string]bool),
 	}
+
+	sem := make(chan struct{}, maxConcurrentRPC)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 
 	reader := bufio.NewReaderSize(in, 64*1024)
 	for {
@@ -302,8 +332,20 @@ func Serve(ctx context.Context, st *store.Store, in io.Reader, out io.Writer) er
 			return nil
 		}
 		line, err := reader.ReadBytes('\n')
-		if len(bytes.TrimSpace(line)) > 0 {
-			s.handleLine(ctx, bytes.TrimSpace(line))
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			lineCopy := append([]byte(nil), trimmed...)
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return nil
+			}
+			wg.Add(1)
+			go func(raw []byte) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				s.handleLine(ctx, raw)
+			}(lineCopy)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -454,14 +496,14 @@ func (s *server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if err := decodeStrictArgs(rawArgs, &args); err != nil {
 			return errResult(err), nil
 		}
-		return s.toolCoordinateSession(args), nil
+		return s.toolCoordinateSession(ctx, args), nil
 
 	case "coord_reply_coordination":
 		var args replyCoordinationArgs
 		if err := decodeStrictArgs(rawArgs, &args); err != nil {
 			return errResult(err), nil
 		}
-		return s.toolReplyCoordination(args), nil
+		return s.toolReplyCoordination(ctx, args), nil
 
 	case "coord_commit_coordination":
 		var args commitCoordinationArgs
@@ -561,6 +603,153 @@ func (s *server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		return s.toolAppDiffTimeline(ctx, args), nil
 
+	case "coord_yield_until":
+		var args yieldUntilArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolYieldUntil(ctx, args), nil
+
+	case "coord_enqueue_ship":
+		var args enqueueShipArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolEnqueueShip(ctx, args), nil
+
+	case "coord_train_status":
+		var args trainStatusArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolTrainStatus(ctx, args), nil
+
+	case "coord_register_invariant":
+		var args registerInvariantArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolRegisterInvariant(ctx, args), nil
+
+	case "coord_promote_immunity":
+		var args promoteImmunityArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolPromoteImmunity(ctx, args), nil
+
+	case "coord_override_invariant":
+		var args overrideInvariantArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolOverrideInvariant(ctx, args), nil
+
+	case "coord_alloc_sequence":
+		var args allocSequenceArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAllocSequence(ctx, args), nil
+
+	case "coord_goal_lock":
+		var args goalLockArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolGoalLock(ctx, args), nil
+
+	case "coord_goal_add_obligation":
+		var args goalAddObligationArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolGoalAddObligation(ctx, args), nil
+
+	case "coord_goal_verify":
+		var args goalVerifyArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolGoalVerify(ctx, args), nil
+
+	case "coord_goal_status":
+		var args goalStatusArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolGoalStatus(ctx, args), nil
+
+	case "coord_goal_record_evidence":
+		var args goalRecordEvidenceArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolGoalRecordEvidence(ctx, args), nil
+
+	case "coord_goal_record_defect":
+		var args goalRecordDefectArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolGoalRecordDefect(ctx, args), nil
+
+	case "coord_app_unlock_goal":
+		var args appUnlockGoalArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppUnlockGoal(ctx, args), nil
+
+	case "coord_app_accept_risk":
+		var args appAcceptRiskArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppAcceptRisk(ctx, args), nil
+
+	case "coord_app_session_detail":
+		var args appSessionDetailArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppSessionDetail(ctx, args), nil
+
+	case "coord_app_approve_obligation":
+		var args appApproveObligationArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppApproveObligation(ctx, args), nil
+
+	case "coord_app_start_verify":
+		var args appStartVerifyArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppStartVerify(ctx, args), nil
+
+	case "coord_app_waive_conflict":
+		var args appWaiveConflictArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppWaiveConflict(ctx, args), nil
+
+	case "coord_app_revoke_waiver":
+		var args appRevokeWaiverArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppRevokeWaiver(ctx, args), nil
+
+	case "coord_app_resolve_thread":
+		var args appResolveThreadArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppResolveThread(ctx, args), nil
+
 	default:
 		return callToolResult{}, &rpcError{
 			Code:    rpcErrMethodNotFound,
@@ -616,6 +805,7 @@ func (s *server) toolRegisterSession(ctx context.Context, args registerSessionAr
 	if err != nil {
 		return errResult(fmt.Errorf("register session failed: %w", err))
 	}
+	s.invalidateInspectCache()
 	return jsonResult(rec)
 }
 
@@ -724,7 +914,41 @@ func normalizeJSONPayload(raw json.RawMessage) json.RawMessage {
 	return raw
 }
 
-func (s *server) toolCoordinateSession(args coordinateSessionArgs) callToolResult {
+func (s *server) enqueueAndMaybeDrainWakeup(ctx context.Context, req wakeup.EnqueueRequest) *wakeup.Summary {
+	cfg := wakeup.DefaultConfig()
+	ev, err := wakeup.EnqueueForCoordResult(ctx, s.store, cfg, req)
+	if err != nil {
+		return &wakeup.Summary{Status: wakeup.StatusFailed, Error: err.Error()}
+	}
+	if ev.Status == wakeup.StatusPending && wakeup.EnvReady() {
+		drainCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		_, _ = wakeup.DrainPending(drainCtx, s.store, cfg, nil)
+		cancel()
+		if updated, gErr := wakeup.GetEvent(ctx, s.store, ev.EventID); gErr == nil {
+			ev = updated
+		}
+	}
+	status := ev.Status
+	if status == wakeup.StatusPending {
+		status = "queued"
+	}
+	return &wakeup.Summary{
+		EventID:    ev.EventID,
+		Status:     status,
+		SkipReason: ev.SkipReason,
+		Error:      ev.ErrorText,
+	}
+}
+
+func resolveCoordRecipient(th model.CoordThread, sender string) string {
+	sender = strings.TrimSpace(sender)
+	if sender == strings.TrimSpace(th.InitiatorSession) {
+		return strings.TrimSpace(th.TargetSession)
+	}
+	return strings.TrimSpace(th.InitiatorSession)
+}
+
+func (s *server) toolCoordinateSession(ctx context.Context, args coordinateSessionArgs) callToolResult {
 	if strings.TrimSpace(args.RepoRoot) == "" || strings.TrimSpace(args.InitiatorSession) == "" || strings.TrimSpace(args.TargetSession) == "" || strings.TrimSpace(args.Intent) == "" {
 		return errResult(errors.New("repo_root, initiator_session, target_session, and intent are required"))
 	}
@@ -740,14 +964,39 @@ func (s *server) toolCoordinateSession(args coordinateSessionArgs) callToolResul
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrSessionBusy) {
-			return errResult(fmt.Errorf("cannot open coordination: %w — check active threads with coord_list_active_sessions or wait with `coord-broker watch session`", err))
+			return errResult(fmt.Errorf("cannot open coordination: %w — reuse that thread_id with coord_reply_coordination / coord_coordinate_session, or wait with `coord-broker watch session`", err))
 		}
 		return errResult(fmt.Errorf("coordinate session failed: %w", err))
 	}
-	return jsonResult(res)
+	s.invalidateInspectCache()
+	if res.Escalated || res.Thread.Status != model.ThreadOpen {
+		return jsonResult(coordToolOutput{
+			CoordResult: res,
+			Wakeup:      &wakeup.Summary{Status: wakeup.StatusSkipped, SkipReason: "thread_not_open"},
+		})
+	}
+	roundNum := res.PostedRound
+	if roundNum < 1 {
+		roundNum = res.Thread.CurrentRound
+	}
+	if roundNum < 1 {
+		roundNum = 1
+	}
+	wk := s.enqueueAndMaybeDrainWakeup(ctx, wakeup.EnqueueRequest{
+		ThreadID:         res.Thread.ThreadID,
+		Round:            roundNum,
+		RepoRoot:         res.Thread.RepoRoot,
+		SenderSession:    strings.TrimSpace(args.InitiatorSession),
+		RecipientSession: resolveCoordRecipient(res.Thread, args.InitiatorSession),
+		Intent:           args.Intent,
+		ThreadStatus:     res.Thread.Status,
+		Escalated:        res.Escalated,
+		AutoWake:         args.AutoWake,
+	})
+	return jsonResult(coordToolOutput{CoordResult: res, Wakeup: wk})
 }
 
-func (s *server) toolReplyCoordination(args replyCoordinationArgs) callToolResult {
+func (s *server) toolReplyCoordination(ctx context.Context, args replyCoordinationArgs) callToolResult {
 	if strings.TrimSpace(args.ThreadID) == "" || strings.TrimSpace(args.SenderSession) == "" || strings.TrimSpace(args.Intent) == "" {
 		return errResult(errors.New("thread_id, sender_session, and intent are required"))
 	}
@@ -762,7 +1011,32 @@ func (s *server) toolReplyCoordination(args replyCoordinationArgs) callToolResul
 	if err != nil {
 		return errResult(fmt.Errorf("reply coordination failed: %w", err))
 	}
-	return jsonResult(res)
+	s.invalidateInspectCache()
+	if res.Escalated || res.Thread.Status != model.ThreadOpen {
+		return jsonResult(coordToolOutput{
+			CoordResult: res,
+			Wakeup:      &wakeup.Summary{Status: wakeup.StatusSkipped, SkipReason: "thread_not_open"},
+		})
+	}
+	roundNum := res.PostedRound
+	if roundNum < 1 {
+		roundNum = res.Thread.CurrentRound
+	}
+	if roundNum < 1 {
+		roundNum = 1
+	}
+	wk := s.enqueueAndMaybeDrainWakeup(ctx, wakeup.EnqueueRequest{
+		ThreadID:         res.Thread.ThreadID,
+		Round:            roundNum,
+		RepoRoot:         res.Thread.RepoRoot,
+		SenderSession:    strings.TrimSpace(args.SenderSession),
+		RecipientSession: resolveCoordRecipient(res.Thread, args.SenderSession),
+		Intent:           args.Intent,
+		ThreadStatus:     res.Thread.Status,
+		Escalated:        res.Escalated,
+		AutoWake:         args.AutoWake,
+	})
+	return jsonResult(coordToolOutput{CoordResult: res, Wakeup: wk})
 }
 
 func (s *server) toolCommitCoordination(args commitCoordinationArgs) callToolResult {
@@ -816,6 +1090,156 @@ func (s *server) toolSetPendingExternal(args setPendingExternalArgs) callToolRes
 	})
 }
 
+func (s *server) toolYieldUntil(ctx context.Context, args yieldUntilArgs) callToolResult {
+	if strings.TrimSpace(args.SessionID) == "" {
+		return errResult(errors.New("session_id is required"))
+	}
+	var pred scheduler.Predicate
+	if len(bytes.TrimSpace(args.Predicate)) > 0 {
+		if err := json.Unmarshal(normalizeJSONPayload(args.Predicate), &pred); err != nil {
+			return errResult(fmt.Errorf("invalid predicate: %w", err))
+		}
+	}
+	if strings.TrimSpace(args.Mode) != "" {
+		pred.Mode = strings.ToUpper(strings.TrimSpace(args.Mode))
+	}
+	allowRespawn := true
+	if args.AllowBatonRespawn != nil {
+		allowRespawn = *args.AllowBatonRespawn
+	}
+	sched := scheduler.New(s.store, nil, nil, nil)
+	ticket, err := sched.YieldUntil(ctx, scheduler.YieldRequest{
+		SessionID:          strings.TrimSpace(args.SessionID),
+		RepoRoot:           strings.TrimSpace(args.RepoRoot),
+		Predicate:          pred,
+		ResumePrompt:       args.ResumePrompt,
+		IdempotencyKey:     strings.TrimSpace(args.IdempotencyKey),
+		AllowBatonRespawn:  allowRespawn,
+		ExpectedFenceEpoch: args.ExpectedFenceEpoch,
+		TTL:                time.Duration(args.TTLSeconds) * time.Second,
+	})
+	if err != nil {
+		return errResult(fmt.Errorf("yield until failed: %w", err))
+	}
+	return jsonResult(ticket)
+}
+
+func (s *server) toolEnqueueShip(ctx context.Context, args enqueueShipArgs) callToolResult {
+	if strings.TrimSpace(args.RepoRoot) == "" || strings.TrimSpace(args.SessionID) == "" || strings.TrimSpace(args.Branch) == "" {
+		return errResult(errors.New("repo_root, session_id, and branch are required"))
+	}
+	eng, err := train.New(s.store, train.Config{})
+	if err != nil {
+		return errResult(fmt.Errorf("init ship train: %w", err))
+	}
+	item, err := eng.EnqueueShip(ctx, train.EnqueueRequest{
+		ItemID:        strings.TrimSpace(args.ItemID),
+		RepoRoot:      strings.TrimSpace(args.RepoRoot),
+		SessionID:     strings.TrimSpace(args.SessionID),
+		Branch:        strings.TrimSpace(args.Branch),
+		BaseSHA:       strings.TrimSpace(args.BaseSHA),
+		MRIID:         args.MRIID,
+		Priority:      strings.TrimSpace(args.Priority),
+		DependsOn:     args.DependsOn,
+		DeployTargets: args.DeployTargets,
+		TouchedFiles:  args.TouchedFiles,
+	})
+	if err != nil {
+		return errResult(fmt.Errorf("enqueue ship failed: %w", err))
+	}
+	return jsonResult(item)
+}
+
+func (s *server) toolTrainStatus(ctx context.Context, args trainStatusArgs) callToolResult {
+	items, err := s.listShipItems(ctx, strings.TrimSpace(args.RepoRoot), args.Limit)
+	if err != nil {
+		return errResult(fmt.Errorf("train status failed: %w", err))
+	}
+	if items == nil {
+		items = []model.ShipItem{}
+	}
+	return jsonResult(trainStatusOutput{
+		RepoRoot: strings.TrimSpace(args.RepoRoot),
+		Items:    items,
+	})
+}
+
+func (s *server) toolRegisterInvariant(ctx context.Context, args registerInvariantArgs) callToolResult {
+	if strings.TrimSpace(args.RepoRoot) == "" || strings.TrimSpace(args.OwnerSession) == "" || strings.TrimSpace(args.Kind) == "" {
+		return errResult(errors.New("repo_root, owner_session, and kind are required"))
+	}
+	ledger, err := invariant.NewLedger(s.store)
+	if err != nil {
+		return errResult(fmt.Errorf("init invariant ledger: %w", err))
+	}
+	rec, err := ledger.Register(ctx, model.InvariantRecord{
+		ID:              strings.TrimSpace(args.ID),
+		RepoRoot:        strings.TrimSpace(args.RepoRoot),
+		OwnerSession:    strings.TrimSpace(args.OwnerSession),
+		AuthorityClass:  strings.TrimSpace(args.AuthorityClass),
+		Source:          strings.TrimSpace(args.Source),
+		Tier:            strings.TrimSpace(args.Tier),
+		Severity:        strings.TrimSpace(args.Severity),
+		Kind:            strings.TrimSpace(args.Kind),
+		TargetGlobs:     args.TargetGlobs,
+		ExcludeGlobs:    args.ExcludeGlobs,
+		PrefilterTokens: args.PrefilterTokens,
+		Spec:            normalizeJSONPayload(args.Spec),
+		Witness:         normalizeJSONPayload(args.Witness),
+	})
+	if err != nil {
+		return errResult(fmt.Errorf("register invariant failed: %w", err))
+	}
+	return jsonResult(rec)
+}
+
+func (s *server) toolPromoteImmunity(ctx context.Context, args promoteImmunityArgs) callToolResult {
+	if strings.TrimSpace(args.InvariantID) == "" {
+		return errResult(errors.New("invariant_id is required"))
+	}
+	ledger, err := invariant.NewLedger(s.store)
+	if err != nil {
+		return errResult(fmt.Errorf("init invariant ledger: %w", err))
+	}
+	rec, err := ledger.Activate(ctx, strings.TrimSpace(args.InvariantID))
+	if err != nil {
+		return errResult(fmt.Errorf("promote immunity failed: %w", err))
+	}
+	return jsonResult(rec)
+}
+
+func (s *server) toolOverrideInvariant(ctx context.Context, args overrideInvariantArgs) callToolResult {
+	if strings.TrimSpace(args.InvariantID) == "" || strings.TrimSpace(args.VerifiedSessionID) == "" {
+		return errResult(errors.New("invariant_id and verified_session_id are required"))
+	}
+	ledger, err := invariant.NewLedger(s.store)
+	if err != nil {
+		return errResult(fmt.Errorf("init invariant ledger: %w", err))
+	}
+	res, err := ledger.OverrideInvariant(ctx, strings.TrimSpace(args.InvariantID), strings.TrimSpace(args.VerifiedSessionID), strings.TrimSpace(args.FilePath), strings.TrimSpace(args.TreeOID), strings.TrimSpace(args.Reason))
+	if err != nil {
+		return errResult(fmt.Errorf("override invariant failed: %w", err))
+	}
+	return jsonResult(res)
+}
+
+func (s *server) toolAllocSequence(ctx context.Context, args allocSequenceArgs) callToolResult {
+	if strings.TrimSpace(args.RepoRoot) == "" || strings.TrimSpace(args.Namespace) == "" || strings.TrimSpace(args.SessionID) == "" {
+		return errResult(errors.New("repo_root, namespace, and session_id are required"))
+	}
+	sa := mvcc.NewSequenceAllocator(s.store)
+	if args.HighWaterMark > 0 {
+		if err := sa.SeedHighWaterMark(ctx, strings.TrimSpace(args.RepoRoot), strings.TrimSpace(args.Namespace), args.HighWaterMark); err != nil {
+			return errResult(fmt.Errorf("seed sequence high water mark: %w", err))
+		}
+	}
+	lease, err := sa.ReserveNext(ctx, strings.TrimSpace(args.RepoRoot), strings.TrimSpace(args.Namespace), strings.TrimSpace(args.SessionID), strings.TrimSpace(args.Slug), strings.TrimSpace(args.RelPathTemplate), time.Duration(args.TTLSeconds)*time.Second)
+	if err != nil {
+		return errResult(fmt.Errorf("allocate sequence failed: %w", err))
+	}
+	return jsonResult(lease)
+}
+
 func decodeStrictArgs(raw json.RawMessage, dst any) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -836,6 +1260,17 @@ func jsonResult(v any) callToolResult {
 	}
 	return callToolResult{
 		Content: []contentBlock{{Type: "text", Text: string(data)}},
+	}
+}
+
+func appJSONResult(v any) callToolResult {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return errResult(fmt.Errorf("marshal result failed: %w", err))
+	}
+	return callToolResult{
+		Content:           []contentBlock{{Type: "text", Text: string(data)}},
+		StructuredContent: v,
 	}
 }
 
@@ -931,6 +1366,7 @@ func toolDefinitions() []toolDef {
 					"round":             {Type: "integer", Description: "Optional explicit round number (0 auto-advances)."},
 					"payload":           {Type: "object", Description: "Structured JSON object for this round (not a JSON-encoded string)."},
 					"lease_ttl_seconds": {Type: "integer", Description: "Optional lease TTL in seconds (default 120)."},
+					"auto_wake":         {Type: "boolean", Description: "Optional auto-wake target sibling via official agentapi send-message (default true; set false to opt out)."},
 				},
 				Required:             []string{"repo_root", "initiator_session", "target_session", "intent"},
 				AdditionalProperties: false,
@@ -948,6 +1384,7 @@ func toolDefinitions() []toolDef {
 					"round":             {Type: "integer", Description: "Optional explicit round number (0 auto-advances)."},
 					"payload":           {Type: "object", Description: "Structured JSON object for this reply (not a JSON-encoded string)."},
 					"lease_ttl_seconds": {Type: "integer", Description: "Optional lease TTL in seconds (default 120)."},
+					"auto_wake":         {Type: "boolean", Description: "Optional auto-wake peer via official agentapi send-message (default true; set false to opt out)."},
 				},
 				Required:             []string{"thread_id", "sender_session", "intent"},
 				AdditionalProperties: false,
@@ -997,7 +1434,131 @@ func toolDefinitions() []toolDef {
 				AdditionalProperties: false,
 			},
 		},
+		{
+			Name:        "coord_yield_until",
+			Description: "Arm a zero-token sleep_ticket with CAS fence_epoch and idempotency_key for reactive wakeup.",
+			InputSchema: inputSchema{
+				Type: "object",
+				Properties: map[string]schemaProperty{
+					"session_id":           {Type: "string", Description: "Session ID yielding control."},
+					"repo_root":            {Type: "string", Description: "Optional repository root."},
+					"mode":                 {Type: "string", Description: "Predicate mode: ANY|ALL (default ANY)."},
+					"predicate":            {Type: "object", Description: "Watch predicate JSON object: {mode: ANY|ALL, keys: [{kind, target, condition?}]}."},
+					"resume_prompt":        {Type: "string", Description: "Prompt injected on wakeup."},
+					"idempotency_key":      {Type: "string", Description: "Idempotency key preventing duplicate sleep tickets."},
+					"allow_baton_respawn":  {Type: "boolean", Description: "Allow Mode B baton respawn if waiter detaches."},
+					"expected_fence_epoch": {Type: "integer", Description: "Optional CAS fence epoch."},
+					"ttl_seconds":          {Type: "integer", Description: "Ticket TTL in seconds."},
+				},
+				Required:             []string{"session_id"},
+				AdditionalProperties: false,
+			},
+		},
+		{
+			Name:        "coord_enqueue_ship",
+			Description: "Enqueue a branch commit into the Autonomous Ship Train without mutating the user branch.",
+			InputSchema: inputSchema{
+				Type: "object",
+				Properties: map[string]schemaProperty{
+					"item_id":        {Type: "string", Description: "Optional stable ship item ID."},
+					"repo_root":      {Type: "string", Description: "Git repository root."},
+					"session_id":     {Type: "string", Description: "Submitting session ID."},
+					"branch":         {Type: "string", Description: "Branch name to pin."},
+					"base_sha":       {Type: "string", Description: "Expected base SHA."},
+					"mr_iid":         {Type: "integer", Description: "Optional GitLab MR IID."},
+					"priority":       {Type: "string", Description: "normal|hotfix|migration_barrier|aged_high"},
+					"depends_on":     {Type: "array", Description: "Dependency ship item IDs.", Items: &schemaProperty{Type: "string"}},
+					"deploy_targets": {Type: "array", Description: "Optional deploy targets.", Items: &schemaProperty{Type: "string"}},
+					"touched_files":  {Type: "array", Description: "Optional touched repo-relative files.", Items: &schemaProperty{Type: "string"}},
+				},
+				Required:             []string{"repo_root", "session_id", "branch"},
+				AdditionalProperties: false,
+			},
+		},
+		{
+			Name:        "coord_train_status",
+			Description: "List Ship Train items and states for a repository.",
+			InputSchema: inputSchema{
+				Type: "object",
+				Properties: map[string]schemaProperty{
+					"repo_root": {Type: "string", Description: "Optional repository root filter."},
+					"limit":     {Type: "integer", Description: "Max items to return (default 40)."},
+				},
+				AdditionalProperties: false,
+			},
+		},
+		{
+			Name:        "coord_register_invariant",
+			Description: "Register a machine-checkable invariant rule in the Invariant Firewall ledger.",
+			InputSchema: inputSchema{
+				Type: "object",
+				Properties: map[string]schemaProperty{
+					"id":               {Type: "string", Description: "Optional invariant ID."},
+					"repo_root":        {Type: "string", Description: "Repository root."},
+					"owner_session":    {Type: "string", Description: "Owner session ID."},
+					"authority_class":  {Type: "string", Description: "constitutional|prod_immunity|session_ephemeral"},
+					"source":           {Type: "string", Description: "session_declared|qa_failure|prod_incident|repo_contract"},
+					"tier":             {Type: "string", Description: "T0|T1|T2"},
+					"severity":         {Type: "string", Description: "advisory|warn|block"},
+					"kind":             {Type: "string", Description: "ast_call_contract|sql_rls_contract|route_acl_contract|pattern_guard|exec_probe"},
+					"target_globs":     {Type: "array", Description: "Target file globs.", Items: &schemaProperty{Type: "string"}},
+					"exclude_globs":    {Type: "array", Description: "Excluded file globs.", Items: &schemaProperty{Type: "string"}},
+					"prefilter_tokens": {Type: "array", Description: "Fast byte prefilter tokens.", Items: &schemaProperty{Type: "string"}},
+					"spec":             {Type: "object", Description: "Typed predicate spec JSON object."},
+					"witness":          {Type: "object", Description: "Witness spec containing must_fail and must_pass cases."},
+				},
+				Required:             []string{"repo_root", "owner_session", "kind"},
+				AdditionalProperties: false,
+			},
+		},
+		{
+			Name:        "coord_promote_immunity",
+			Description: "Activate a validated shadow invariant rule into active enforcement.",
+			InputSchema: inputSchema{
+				Type: "object",
+				Properties: map[string]schemaProperty{
+					"invariant_id": {Type: "string", Description: "Invariant ID to activate."},
+				},
+				Required:             []string{"invariant_id"},
+				AdditionalProperties: false,
+			},
+		},
+		{
+			Name:        "coord_override_invariant",
+			Description: "Record a single-session invariant override (constitutional rules are always immutable).",
+			InputSchema: inputSchema{
+				Type: "object",
+				Properties: map[string]schemaProperty{
+					"invariant_id":        {Type: "string", Description: "Invariant ID to override."},
+					"verified_session_id": {Type: "string", Description: "Verified session ID performing the override."},
+					"file_path":           {Type: "string", Description: "Affected file path."},
+					"tree_oid":            {Type: "string", Description: "Affected tree OID."},
+					"reason":              {Type: "string", Description: "Override justification."},
+				},
+				Required:             []string{"invariant_id", "verified_session_id"},
+				AdditionalProperties: false,
+			},
+		},
+		{
+			Name:        "coord_alloc_sequence",
+			Description: "Atomically reserve the next monotonic sequence number (e.g. SQL migration sequence) for a repository namespace.",
+			InputSchema: inputSchema{
+				Type: "object",
+				Properties: map[string]schemaProperty{
+					"repo_root":         {Type: "string", Description: "Repository root."},
+					"namespace":         {Type: "string", Description: "Sequence namespace (e.g. sql_migrations)."},
+					"session_id":        {Type: "string", Description: "Session ID reserving the sequence."},
+					"slug":              {Type: "string", Description: "Short migration slug."},
+					"rel_path_template": {Type: "string", Description: "Optional path template with %05d/%s placeholders."},
+					"high_water_mark":   {Type: "integer", Description: "Optional seed high-water mark."},
+					"ttl_seconds":       {Type: "integer", Description: "Optional lease TTL in seconds."},
+				},
+				Required:             []string{"repo_root", "namespace", "session_id"},
+				AdditionalProperties: false,
+			},
+		},
 	}
+	defs = append(defs, goalToolDefinitions()...)
 	defs = append(defs, boardToolDefinitions()...)
 	return defs
 }

@@ -15,7 +15,10 @@ export interface Messages {
   brandTitle: string;
   live: string;
   paused: string;
+  langAria: string;
   includeDone: string;
+  includeBlocked: string;
+  includeBlockedTitle: string;
   autoOn: string;
   autoOff: string;
   motionPause: string;
@@ -69,6 +72,7 @@ export interface Messages {
   ksReasonHardStop: string;
   ksReasonResume: string;
   ksSafeHaltHint: string;
+  ksResumeCliHint: string;
   ksUpdatedToast: (levelLabel: string) => string;
   budgetPr: string;
   budgetTokens: string;
@@ -102,8 +106,105 @@ export interface Messages {
   decEvidenceRaw: string;
   decNoEvidence: string;
   decResolvedToast: (verdict: string) => string;
+  decOperatorSigHint: (decisionId: string) => string;
+  decAstLabel: string;
+  decTreeLabel: string;
+  decApproveObligation: string;
+  decAcceptRisk: string;
+  decInspectSession: string;
+  decForceAgree: string;
+  decExpireThread: string;
+  decJumpToQueue: string;
+  decLinkedBadge: (decisionId: string) => string;
+  decSourceLabels: Record<string, string>;
   decKindLabels: Record<string, string>;
   decStatusLabels: Record<string, string>;
+  // Warnings & Telemetry chips
+  warningsTitle: string;
+  chipTrain: string;
+  chipGoals: string;
+  chipInv: string;
+  chipHeal: string;
+  // Traceknot Goals & Session Detail Drawer
+  secGoals: string;
+  goalObl: string;
+  goalDef: string;
+  goalUnlock: string;
+  goalUnmet: string;
+  goalAwaitingApproval: string;
+  drawerGateAwaitingApproval: (count: number, ids: string) => string;
+  goalUnlockPlaceholder: string;
+  goalConfirmUnlock: string;
+  cancelBtn: string;
+  inspectBtn: string;
+  copyLinkBtn: string;
+  pendingDecBadge: (n: number) => string;
+  drawerBack: string;
+  drawerClose: string;
+  drawerTitle: (id: string) => string;
+  drawerLoading: string;
+  drawerRefresh: string;
+  drawerMeta: string;
+  drawerGoals: string;
+  drawerDecisions: string;
+  drawerThreads: string;
+  drawerWaivers: string;
+  drawerEmptyGoals: string;
+  drawerEmptyDecisions: string;
+  drawerBasis: string;
+  drawerObligations: string;
+  drawerEvidence: string;
+  drawerDefects: string;
+  drawerRiskAcceptances: string;
+  drawerDeliveryGate: string;
+  drawerGateAllowed: string;
+  drawerGateBlocked: string;
+  drawerSnapshotMatched: string;
+  drawerSnapshotStale: string;
+  drawerContractMatched: string;
+  drawerWorktreeClean: string;
+  drawerWorktreeDirty: string;
+  drawerReverify: string;
+  drawerVerifyRunning: string;
+  drawerVerifyStartedToast: (goalId: string) => string;
+  drawerVerifyAlreadyRunningToast: (goalId: string) => string;
+  drawerUnlockGoal: string;
+  drawerUnlockedBy: (by: string, reason: string) => string;
+  drawerApproveObligation: string;
+  drawerOblSummaryPlaceholder: string;
+  drawerConfirmApprove: string;
+  drawerOblApprovedToast: (oblId: string) => string;
+  drawerOutputExcerpt: string;
+  drawerExpectedResult: string;
+  drawerMinIndependence: string;
+  drawerRejectionReasons: string;
+  drawerAcceptRisk: string;
+  drawerRiskReasonPlaceholder: string;
+  drawerRiskMitigationPlaceholder: string;
+  drawerRiskTtlLabel: string;
+  drawerConfirmAcceptRisk: string;
+  drawerRiskAcceptedToast: (targetId: string) => string;
+  // Conflict Waivers & Thread Intervention
+  conflictMergeWarning: string;
+  conflictWaivedBadge: string;
+  conflictWaiveBtn: string;
+  conflictWaivePrefixPlaceholder: string;
+  conflictWaiveReasonPlaceholder: string;
+  conflictWaiveTtlLabel: string;
+  conflictConfirmWaive: string;
+  conflictWaivedToast: (prefix: string) => string;
+  conflictMarkPeerDone: (peerId: string) => string;
+  conflictInspectA: string;
+  conflictInspectB: string;
+  secWaivers: string;
+  waiverRevokeBtn: string;
+  waiverRevokedToast: string;
+  waiverGrantedBy: (by: string) => string;
+  threadForceAgree: string;
+  threadExpire: string;
+  threadNotePlaceholder: string;
+  threadResolvedToast: (resolution: string) => string;
+  roundTitle: (cur: number, max: number) => string;
   // Collapsible Telemetry Drawer
   telemetryTitle: string;
   telemetryExpand: string;
@@ -184,8 +285,11 @@ const EN: Messages = {
   brandTitle: "Coord Broker",
   live: "LIVE",
   paused: "PAUSED",
+  langAria: "Language",
   includeDone: "Done",
-  autoOn: "Auto 3s",
+  includeBlocked: "+Blocked",
+  includeBlockedTitle: "Include stalled blocked sessions when pruning",
+  autoOn: "Auto 12s",
   autoOff: "Auto OFF",
   motionPause: "FX",
   motionPlay: "FX Off",
@@ -243,6 +347,7 @@ const EN: Messages = {
   ksReasonHardStop: "Manual L3 hard stop from Control Room",
   ksReasonResume: "Manual resume from Control Room",
   ksSafeHaltHint: "SAFE_HALT latched — requires signed CLI unkill",
+  ksResumeCliHint: "Resume requires signed CLI: coord-broker unkill",
   ksUpdatedToast: (lvl) => `Kill switch set to ${lvl}`,
   budgetPr: "PR/h",
   budgetTokens: "Tokens",
@@ -274,19 +379,126 @@ const EN: Messages = {
   decEvidenceRaw: "Raw evidence JSON",
   decNoEvidence: "No evidence attached.",
   decResolvedToast: (v) => `Decision marked ${v}`,
+  decOperatorSigHint: (id) =>
+    `Ed25519 operator signature required — unsigned UI approval blocked for ${id} (use signed coord-broker exec --verdict-file <path> / ResolveDecision API)`,
+  decAstLabel: "ast",
+  decTreeLabel: "tree",
+  decApproveObligation: "Approve Obligation",
+  decAcceptRisk: "Accept Risk",
+  decInspectSession: "Inspect Session",
+  decForceAgree: "Force Agree",
+  decExpireThread: "Expire",
+  decJumpToQueue: "Jump to Decision Queue",
+  decLinkedBadge: (id) => `Decision ${id}`,
+  decSourceLabels: {
+    policy: "Policy",
+    traceknot_obligation: "Traceknot Obligation",
+    traceknot_defect: "Traceknot Defect",
+    coord_thread: "Coord Thread",
+  },
   decKindLabels: {
     L3_MUTATION_APPROVAL: "L3 Mutation",
     CONSTITUTION_AMENDMENT: "Constitution",
     ESCALATED_CONFLICT_OR_BISECT: "Escalated Conflict",
     BUDGET_OR_LOOP_BREACH: "Budget / Loop Breach",
+    TRACEKNOT_OBLIGATION_APPROVAL: "Obligation Approval",
+    TRACEKNOT_OBLIGATION: "Obligation Approval",
+    TRACEKNOT_DEFECT_RISK: "Defect Risk",
+    TRACEKNOT_DEFECT: "Defect Risk",
+    COORD_THREAD_ESCALATED: "Escalated Thread",
   },
   decStatusLabels: {
     pending: "Pending",
     approved: "Approved",
     rejected: "Rejected",
     downgraded: "Downgraded",
+    consumed: "Consumed",
     expired: "Expired",
   },
+  warningsTitle: "Snapshot Warnings",
+  chipTrain: "Train",
+  chipGoals: "Goals",
+  chipInv: "Inv",
+  chipHeal: "Heal",
+  secGoals: "Goal Contracts",
+  goalObl: "OBL",
+  goalDef: "DEF",
+  goalUnlock: "Unlock",
+  goalUnmet: "unmet",
+  goalAwaitingApproval: "Awaiting Approval",
+  drawerGateAwaitingApproval: (count, ids) =>
+    `All automated checks passed — awaiting ${count} operator approval(s) (${ids})`,
+  goalUnlockPlaceholder: "Required operator unlock reason…",
+  goalConfirmUnlock: "Confirm Unlock",
+  cancelBtn: "Cancel",
+  inspectBtn: "Inspect",
+  copyLinkBtn: "Copy Link",
+  pendingDecBadge: (n) => `${n} Pending`,
+  drawerBack: "← Back",
+  drawerClose: "Close",
+  drawerTitle: (id) => `Session ${id}`,
+  drawerLoading: "Loading session detail…",
+  drawerRefresh: "Refresh Detail",
+  drawerMeta: "Session Metadata",
+  drawerGoals: "Traceknot Goal Achievement",
+  drawerDecisions: "Session Approvals & Decisions",
+  drawerThreads: "Coordination Threads",
+  drawerWaivers: "Active Waivers",
+  drawerEmptyGoals: "No Traceknot goals attached to this session.",
+  drawerEmptyDecisions: "No pending or recent decisions for this session.",
+  drawerBasis: "Test Basis",
+  drawerObligations: "Obligation Checklist",
+  drawerEvidence: "External Evidence",
+  drawerDefects: "Defects",
+  drawerRiskAcceptances: "Active Risk Acceptances",
+  drawerDeliveryGate: "Delivery Gate",
+  drawerGateAllowed: "ALLOWED",
+  drawerGateBlocked: "BLOCKED",
+  drawerSnapshotMatched: "snapshot matched",
+  drawerSnapshotStale: "snapshot stale",
+  drawerContractMatched: "contract matched",
+  drawerWorktreeClean: "clean worktree",
+  drawerWorktreeDirty: "dirty worktree",
+  drawerReverify: "Re-verify",
+  drawerVerifyRunning: "Verifying…",
+  drawerVerifyStartedToast: (id) => `Async verification started for ${id}`,
+  drawerVerifyAlreadyRunningToast: (id) => `Verification already running for ${id}`,
+  drawerUnlockGoal: "Unlock Goal",
+  drawerUnlockedBy: (by, reason) => `Unlocked by ${by}: ${reason}`,
+  drawerApproveObligation: "Approve Obligation",
+  drawerOblSummaryPlaceholder: "Operator verification summary…",
+  drawerConfirmApprove: "Confirm Approval",
+  drawerOblApprovedToast: (id) => `Obligation ${id} approved`,
+  drawerOutputExcerpt: "Output excerpt",
+  drawerExpectedResult: "Expected",
+  drawerMinIndependence: "Independence",
+  drawerRejectionReasons: "Rejected",
+  drawerAcceptRisk: "Accept Risk",
+  drawerRiskReasonPlaceholder: "Risk acceptance reason…",
+  drawerRiskMitigationPlaceholder: "Mitigation plan…",
+  drawerRiskTtlLabel: "TTL (h)",
+  drawerConfirmAcceptRisk: "Confirm Risk Acceptance",
+  drawerRiskAcceptedToast: (id) => `Risk accepted for ${id}`,
+  conflictMergeWarning: "Real git merge conflict detected — waiving paths does NOT resolve conflicting lines.",
+  conflictWaivedBadge: "Waived",
+  conflictWaiveBtn: "Waive Path",
+  conflictWaivePrefixPlaceholder: "Path prefix (e.g. src/app.ts)…",
+  conflictWaiveReasonPlaceholder: "Waiver reason…",
+  conflictWaiveTtlLabel: "TTL (m)",
+  conflictConfirmWaive: "Confirm Waiver",
+  conflictWaivedToast: (p) => `Path waived: ${p}`,
+  conflictMarkPeerDone: (peerId) => `Mark ${peerId} Done`,
+  conflictInspectA: "Inspect A",
+  conflictInspectB: "Inspect B",
+  secWaivers: "Active Conflict Waivers",
+  waiverRevokeBtn: "Revoke",
+  waiverRevokedToast: "Waiver revoked",
+  waiverGrantedBy: (by) => `by ${by}`,
+  threadForceAgree: "Force Agree",
+  threadExpire: "Expire",
+  threadNotePlaceholder: "Optional operator resolution note…",
+  threadResolvedToast: (r) => `Thread resolved: ${r}`,
+  roundTitle: (cur, max) => `Round ${cur}/${max}`,
   telemetryTitle: "Mesh Telemetry",
   telemetryExpand: "Expand",
   telemetryCollapse: "Collapse",
@@ -376,8 +588,11 @@ const KO: Messages = {
   brandTitle: "코디쨩 관제실",
   live: "LIVE",
   paused: "PAUSED",
+  langAria: "언어",
   includeDone: "완료 포함",
-  autoOn: "자동 3s",
+  includeBlocked: "+차단 포함",
+  includeBlockedTitle: "정리 시 비활성 blocked 세션도 포함",
+  autoOn: "자동 12s",
   autoOff: "자동 OFF",
   motionPause: "모션 정지",
   motionPlay: "모션 재생",
@@ -435,6 +650,7 @@ const KO: Messages = {
   ksReasonHardStop: "관제실 수동 L3 강제 정지",
   ksReasonResume: "관제실 수동 정상 재개",
   ksSafeHaltHint: "SAFE_HALT 래치됨 — 서명된 CLI unkill 필요",
+  ksResumeCliHint: "재개하려면 서명된 CLI 실행 필요: coord-broker unkill",
   ksUpdatedToast: (lvl) => `킬 스위치 상태 변경: ${lvl}`,
   budgetPr: "PR/h",
   budgetTokens: "토큰",
@@ -466,19 +682,126 @@ const KO: Messages = {
   decEvidenceRaw: "증거 원본 JSON",
   decNoEvidence: "첨부된 증거가 없습니다.",
   decResolvedToast: (v) => `결정 처리됨: ${v}`,
+  decOperatorSigHint: (id) =>
+    `Ed25519 운영자 서명 필요 — ${id} 미서명 UI 승인 차단됨 (서명된 coord-broker exec --verdict-file <path> / ResolveDecision API 사용)`,
+  decAstLabel: "ast",
+  decTreeLabel: "tree",
+  decApproveObligation: "의무 승인",
+  decAcceptRisk: "위험 수용",
+  decInspectSession: "세션 상세",
+  decForceAgree: "강제 합의",
+  decExpireThread: "만료 처리",
+  decJumpToQueue: "결정 큐로 이동",
+  decLinkedBadge: (id) => `결정 ${id}`,
+  decSourceLabels: {
+    policy: "정책",
+    traceknot_obligation: "Traceknot 의무",
+    traceknot_defect: "Traceknot 결함",
+    coord_thread: "조율 스레드",
+  },
   decKindLabels: {
     L3_MUTATION_APPROVAL: "L3 변경 승인",
     CONSTITUTION_AMENDMENT: "헌법 개정",
     ESCALATED_CONFLICT_OR_BISECT: "에스컬레이션 충돌",
     BUDGET_OR_LOOP_BREACH: "예산/루프 위반",
+    TRACEKNOT_OBLIGATION_APPROVAL: "의무 승인",
+    TRACEKNOT_OBLIGATION: "의무 승인",
+    TRACEKNOT_DEFECT_RISK: "결함 위험 수용",
+    TRACEKNOT_DEFECT: "결함 위험 수용",
+    COORD_THREAD_ESCALATED: "에스컬레이션 스레드",
   },
   decStatusLabels: {
     pending: "대기",
     approved: "승인됨",
     rejected: "반려됨",
     downgraded: "강등됨",
+    consumed: "소비됨",
     expired: "만료됨",
   },
+  warningsTitle: "스냅샷 경고",
+  chipTrain: "트레인",
+  chipGoals: "목표",
+  chipInv: "불변",
+  chipHeal: "치유",
+  secGoals: "목표 계약 (Goal Contracts)",
+  goalObl: "의무",
+  goalDef: "결함",
+  goalUnlock: "잠금 해제",
+  goalUnmet: "미충족",
+  goalAwaitingApproval: "승인 대기",
+  drawerGateAwaitingApproval: (count, ids) =>
+    `자동 검증 모두 통과 — 오퍼레이터 승인 ${count}건 대기 중 (${ids})`,
+  goalUnlockPlaceholder: "운영자 잠금 해제 사유 필수 입력…",
+  goalConfirmUnlock: "잠금 해제 확인",
+  cancelBtn: "취소",
+  inspectBtn: "상세",
+  copyLinkBtn: "링크 복사",
+  pendingDecBadge: (n) => `대기 ${n}`,
+  drawerBack: "← 뒤로",
+  drawerClose: "닫기",
+  drawerTitle: (id) => `세션 ${id}`,
+  drawerLoading: "세션 상세 정보를 불러오는 중…",
+  drawerRefresh: "상세 새로고침",
+  drawerMeta: "세션 메타데이터",
+  drawerGoals: "Traceknot 목표 달성 현황",
+  drawerDecisions: "세션 승인 · 결정 항목",
+  drawerThreads: "조율 스레드",
+  drawerWaivers: "활성 경로 예외",
+  drawerEmptyGoals: "이 세션에 연결된 Traceknot 목표가 없습니다.",
+  drawerEmptyDecisions: "이 세션에 연결된 결정 항목이 없습니다.",
+  drawerBasis: "테스트 기준 (Basis)",
+  drawerObligations: "의무 체크리스트",
+  drawerEvidence: "외부 검증 증거",
+  drawerDefects: "결함 목록",
+  drawerRiskAcceptances: "활성 위험 수용",
+  drawerDeliveryGate: "전달 게이트",
+  drawerGateAllowed: "허용",
+  drawerGateBlocked: "차단됨",
+  drawerSnapshotMatched: "스냅샷 일치",
+  drawerSnapshotStale: "스냅샷 오래됨",
+  drawerContractMatched: "계약 일치",
+  drawerWorktreeClean: "클린 워크트리",
+  drawerWorktreeDirty: "변경 파일 있음",
+  drawerReverify: "재검증",
+  drawerVerifyRunning: "검증 중…",
+  drawerVerifyStartedToast: (id) => `비동기 검증 시작됨: ${id}`,
+  drawerVerifyAlreadyRunningToast: (id) => `이미 검증 실행 중: ${id}`,
+  drawerUnlockGoal: "목표 잠금 해제",
+  drawerUnlockedBy: (by, reason) => `${by} 잠금 해제: ${reason}`,
+  drawerApproveObligation: "의무 승인",
+  drawerOblSummaryPlaceholder: "운영자 확인 요약…",
+  drawerConfirmApprove: "승인 확인",
+  drawerOblApprovedToast: (id) => `의무 승인 완료: ${id}`,
+  drawerOutputExcerpt: "출력 발췌",
+  drawerExpectedResult: "기대 결과",
+  drawerMinIndependence: "독립성",
+  drawerRejectionReasons: "거절 사유",
+  drawerAcceptRisk: "위험 수용",
+  drawerRiskReasonPlaceholder: "위험 수용 사유…",
+  drawerRiskMitigationPlaceholder: "완화 방안…",
+  drawerRiskTtlLabel: "TTL(시간)",
+  drawerConfirmAcceptRisk: "위험 수용 확인",
+  drawerRiskAcceptedToast: (id) => `위험 수용 완료: ${id}`,
+  conflictMergeWarning: "실제 git 머지 충돌이 감지되었습니다 — 경로 예외(Waive)로 충돌 라인이 해결되지 않습니다.",
+  conflictWaivedBadge: "예외 허용됨",
+  conflictWaiveBtn: "경로 예외",
+  conflictWaivePrefixPlaceholder: "경로 접두사 (예: src/app.ts)…",
+  conflictWaiveReasonPlaceholder: "예외 허용 사유…",
+  conflictWaiveTtlLabel: "TTL(분)",
+  conflictConfirmWaive: "예외 확정",
+  conflictWaivedToast: (p) => `경로 예외 등록됨: ${p}`,
+  conflictMarkPeerDone: (peerId) => `${peerId} 완료 처리`,
+  conflictInspectA: "A 상세",
+  conflictInspectB: "B 상세",
+  secWaivers: "활성 충돌 예외 (Waivers)",
+  waiverRevokeBtn: "철회",
+  waiverRevokedToast: "경로 예외가 철회되었습니다",
+  waiverGrantedBy: (by) => `승인: ${by}`,
+  threadForceAgree: "강제 합의",
+  threadExpire: "만료 처리",
+  threadNotePlaceholder: "선택 운영자 처리 메모…",
+  threadResolvedToast: (r) => `스레드 처리 완료: ${r}`,
+  roundTitle: (cur, max) => `라운드 ${cur}/${max}`,
   telemetryTitle: "메쉬 텔레메트리",
   telemetryExpand: "펼치기",
   telemetryCollapse: "접기",
@@ -568,8 +891,11 @@ const ZH: Messages = {
   brandTitle: "小协调控制室",
   live: "LIVE",
   paused: "PAUSED",
+  langAria: "语言",
   includeDone: "含已完成",
-  autoOn: "自动 3s",
+  includeBlocked: "+含阻塞",
+  includeBlockedTitle: "清理时包含闲置的 blocked 会话",
+  autoOn: "自动 12s",
   autoOff: "自动关",
   motionPause: "暂停动效",
   motionPlay: "播放动效",
@@ -627,6 +953,7 @@ const ZH: Messages = {
   ksReasonHardStop: "控制室手动 L3 急停",
   ksReasonResume: "控制室手动恢复运行",
   ksSafeHaltHint: "SAFE_HALT 已锁定 — 需通过签名 CLI unkill 解除",
+  ksResumeCliHint: "恢复需运行签名 CLI: coord-broker unkill",
   ksUpdatedToast: (lvl) => `熔断开关已设为 ${lvl}`,
   budgetPr: "PR/h",
   budgetTokens: "Tokens",
@@ -658,19 +985,126 @@ const ZH: Messages = {
   decEvidenceRaw: "原始证据 JSON",
   decNoEvidence: "暂无附加证据。",
   decResolvedToast: (v) => `决策已标记为 ${v}`,
+  decOperatorSigHint: (id) =>
+    `需要 Ed25519 操作员签名 — 已阻止 ${id} 的未签名 UI 批准（请使用已签名的 coord-broker exec --verdict-file <path> / ResolveDecision API）`,
+  decAstLabel: "ast",
+  decTreeLabel: "tree",
+  decApproveObligation: "批准义务",
+  decAcceptRisk: "接受风险",
+  decInspectSession: "查看会话",
+  decForceAgree: "强制达成",
+  decExpireThread: "设为过期",
+  decJumpToQueue: "跳转到决策队列",
+  decLinkedBadge: (id) => `决策 ${id}`,
+  decSourceLabels: {
+    policy: "策略",
+    traceknot_obligation: "Traceknot 义务",
+    traceknot_defect: "Traceknot 缺陷",
+    coord_thread: "协调线程",
+  },
   decKindLabels: {
     L3_MUTATION_APPROVAL: "L3 变更审批",
     CONSTITUTION_AMENDMENT: "宪章修订",
     ESCALATED_CONFLICT_OR_BISECT: "升级冲突/二分",
     BUDGET_OR_LOOP_BREACH: "预算/循环越界",
+    TRACEKNOT_OBLIGATION_APPROVAL: "义务审批",
+    TRACEKNOT_OBLIGATION: "义务审批",
+    TRACEKNOT_DEFECT_RISK: "缺陷风险",
+    TRACEKNOT_DEFECT: "缺陷风险",
+    COORD_THREAD_ESCALATED: "升级线程",
   },
   decStatusLabels: {
     pending: "待处理",
     approved: "已批准",
     rejected: "已拒绝",
     downgraded: "已降级",
+    consumed: "已消费",
     expired: "已过期",
   },
+  warningsTitle: "快照警告",
+  chipTrain: "列车",
+  chipGoals: "目标",
+  chipInv: "不变量",
+  chipHeal: "自愈",
+  secGoals: "目标契约 (Goal Contracts)",
+  goalObl: "义务",
+  goalDef: "缺陷",
+  goalUnlock: "解锁",
+  goalUnmet: "未满足",
+  goalAwaitingApproval: "等待审批",
+  drawerGateAwaitingApproval: (count, ids) =>
+    `所有自动验证已通过 — 等待 ${count} 项操作员审批 (${ids})`,
+  goalUnlockPlaceholder: "请输入必填的操作员解锁原因…",
+  goalConfirmUnlock: "确认解锁",
+  cancelBtn: "取消",
+  inspectBtn: "详情",
+  copyLinkBtn: "复制链接",
+  pendingDecBadge: (n) => `${n} 待批`,
+  drawerBack: "← 返回",
+  drawerClose: "关闭",
+  drawerTitle: (id) => `会话 ${id}`,
+  drawerLoading: "正在加载会话详情…",
+  drawerRefresh: "刷新详情",
+  drawerMeta: "会话元数据",
+  drawerGoals: "Traceknot 目标达成",
+  drawerDecisions: "会话审批与决策",
+  drawerThreads: "协调线程",
+  drawerWaivers: "生效豁免",
+  drawerEmptyGoals: "该会话未关联 Traceknot 目标。",
+  drawerEmptyDecisions: "该会话暂无相关决策项。",
+  drawerBasis: "测试依据 (Basis)",
+  drawerObligations: "义务清单",
+  drawerEvidence: "外部证据",
+  drawerDefects: "缺陷列表",
+  drawerRiskAcceptances: "生效风险接受",
+  drawerDeliveryGate: "交付门禁",
+  drawerGateAllowed: "允许",
+  drawerGateBlocked: "阻塞",
+  drawerSnapshotMatched: "快照匹配",
+  drawerSnapshotStale: "快照过期",
+  drawerContractMatched: "契约匹配",
+  drawerWorktreeClean: "工作树干净",
+  drawerWorktreeDirty: "存在未提交修改",
+  drawerReverify: "重新验证",
+  drawerVerifyRunning: "验证中…",
+  drawerVerifyStartedToast: (id) => `已启动异步验证: ${id}`,
+  drawerVerifyAlreadyRunningToast: (id) => `验证已在运行: ${id}`,
+  drawerUnlockGoal: "解锁目标",
+  drawerUnlockedBy: (by, reason) => `由 ${by} 解锁: ${reason}`,
+  drawerApproveObligation: "批准义务",
+  drawerOblSummaryPlaceholder: "操作员核验摘要…",
+  drawerConfirmApprove: "确认批准",
+  drawerOblApprovedToast: (id) => `义务已批准: ${id}`,
+  drawerOutputExcerpt: "输出摘录",
+  drawerExpectedResult: "预期结果",
+  drawerMinIndependence: "独立性",
+  drawerRejectionReasons: "拒绝原因",
+  drawerAcceptRisk: "接受风险",
+  drawerRiskReasonPlaceholder: "风险接受原因…",
+  drawerRiskMitigationPlaceholder: "缓解措施…",
+  drawerRiskTtlLabel: "TTL(小时)",
+  drawerConfirmAcceptRisk: "确认接受风险",
+  drawerRiskAcceptedToast: (id) => `已接受风险: ${id}`,
+  conflictMergeWarning: "检测到真实 Git 合并冲突 — 路径豁免不会解决冲突代码行。",
+  conflictWaivedBadge: "已豁免",
+  conflictWaiveBtn: "豁免路径",
+  conflictWaivePrefixPlaceholder: "路径前缀 (如 src/app.ts)…",
+  conflictWaiveReasonPlaceholder: "豁免原因…",
+  conflictWaiveTtlLabel: "TTL(分钟)",
+  conflictConfirmWaive: "确认豁免",
+  conflictWaivedToast: (p) => `已豁免路径: ${p}`,
+  conflictMarkPeerDone: (peerId) => `标记 ${peerId} 完成`,
+  conflictInspectA: "查看 A",
+  conflictInspectB: "查看 B",
+  secWaivers: "生效冲突豁免",
+  waiverRevokeBtn: "撤销",
+  waiverRevokedToast: "已撤销路径豁免",
+  waiverGrantedBy: (by) => `授予: ${by}`,
+  threadForceAgree: "强制达成",
+  threadExpire: "设为过期",
+  threadNotePlaceholder: "可选操作员处理备注…",
+  threadResolvedToast: (r) => `线程已处理: ${r}`,
+  roundTitle: (cur, max) => `第 ${cur}/${max} 轮`,
   telemetryTitle: "网格遥测",
   telemetryExpand: "展开",
   telemetryCollapse: "收起",
@@ -760,8 +1194,11 @@ const JA: Messages = {
   brandTitle: "コーディちゃん管制室",
   live: "LIVE",
   paused: "PAUSED",
+  langAria: "言語",
   includeDone: "完了含む",
-  autoOn: "自動 3s",
+  includeBlocked: "+停止含む",
+  includeBlockedTitle: "整理時に停止中の blocked セッションも含める",
+  autoOn: "自動 12s",
   autoOff: "自動 OFF",
   motionPause: "演出停止",
   motionPlay: "演出再生",
@@ -819,6 +1256,7 @@ const JA: Messages = {
   ksReasonHardStop: "管制室から手動 L3 強制停止",
   ksReasonResume: "管制室から手動再開",
   ksSafeHaltHint: "SAFE_HALT ラッチ中 — 署名付き CLI unkill が必要",
+  ksResumeCliHint: "再開するには署名付き CLI を実行: coord-broker unkill",
   ksUpdatedToast: (lvl) => `キルスイッチを ${lvl} に設定しました`,
   budgetPr: "PR/h",
   budgetTokens: "Tokens",
@@ -850,19 +1288,126 @@ const JA: Messages = {
   decEvidenceRaw: "証拠 JSON 原文",
   decNoEvidence: "証拠データはありません。",
   decResolvedToast: (v) => `決定を ${v} に更新しました`,
+  decOperatorSigHint: (id) =>
+    `Ed25519 オペレーター署名が必要 — ${id} の未署名 UI 承認はブロックされています（署名付き coord-broker exec --verdict-file <path> / ResolveDecision API を使用）`,
+  decAstLabel: "ast",
+  decTreeLabel: "tree",
+  decApproveObligation: "義務を承認",
+  decAcceptRisk: "リスク受容",
+  decInspectSession: "セッション詳細",
+  decForceAgree: "強制合意",
+  decExpireThread: "期限切れにする",
+  decJumpToQueue: "決定キューへ移動",
+  decLinkedBadge: (id) => `決定 ${id}`,
+  decSourceLabels: {
+    policy: "ポリシー",
+    traceknot_obligation: "Traceknot 義務",
+    traceknot_defect: "Traceknot 欠陥",
+    coord_thread: "調整スレッド",
+  },
   decKindLabels: {
     L3_MUTATION_APPROVAL: "L3 変更承認",
     CONSTITUTION_AMENDMENT: "憲法改正",
     ESCALATED_CONFLICT_OR_BISECT: "競合エスカレーション",
     BUDGET_OR_LOOP_BREACH: "予算/ループ違反",
+    TRACEKNOT_OBLIGATION_APPROVAL: "義務承認",
+    TRACEKNOT_OBLIGATION: "義務承認",
+    TRACEKNOT_DEFECT_RISK: "欠陥リスク受容",
+    TRACEKNOT_DEFECT: "欠陥リスク受容",
+    COORD_THREAD_ESCALATED: "エスカレーション済スレッド",
   },
   decStatusLabels: {
     pending: "待機中",
     approved: "承認済",
     rejected: "却下",
     downgraded: "降格",
+    consumed: "消費済",
     expired: "期限切れ",
   },
+  warningsTitle: "スナップショット警告",
+  chipTrain: "トレイン",
+  chipGoals: "目標",
+  chipInv: "不変",
+  chipHeal: "修復",
+  secGoals: "目標契約 (Goal Contracts)",
+  goalObl: "義務",
+  goalDef: "欠陥",
+  goalUnlock: "ロック解除",
+  goalUnmet: "未達",
+  goalAwaitingApproval: "承認待ち",
+  drawerGateAwaitingApproval: (count, ids) =>
+    `自動検証はすべて通過 — オペレーター承認 ${count}件 待機中 (${ids})`,
+  goalUnlockPlaceholder: "オペレーターによるロック解除理由を入力…",
+  goalConfirmUnlock: "解除を確定",
+  cancelBtn: "キャンセル",
+  inspectBtn: "詳細",
+  copyLinkBtn: "リンクコピー",
+  pendingDecBadge: (n) => `待機 ${n}`,
+  drawerBack: "← 戻る",
+  drawerClose: "閉じる",
+  drawerTitle: (id) => `セッション ${id}`,
+  drawerLoading: "セッション詳細を読み込み中…",
+  drawerRefresh: "詳細を更新",
+  drawerMeta: "セッション情報",
+  drawerGoals: "Traceknot 目標達成状況",
+  drawerDecisions: "セッション承認・決定項目",
+  drawerThreads: "調整スレッド",
+  drawerWaivers: "有効な例外 (Waivers)",
+  drawerEmptyGoals: "このセッションに紐づく Traceknot 目標はありません。",
+  drawerEmptyDecisions: "このセッションに紐づく決定項目はありません。",
+  drawerBasis: "テスト基準 (Basis)",
+  drawerObligations: "義務チェックリスト",
+  drawerEvidence: "外部検証証拠",
+  drawerDefects: "欠陥一覧",
+  drawerRiskAcceptances: "有効なリスク受容",
+  drawerDeliveryGate: "デリバリーゲート",
+  drawerGateAllowed: "許可",
+  drawerGateBlocked: "ブロック中",
+  drawerSnapshotMatched: "スナップショット一致",
+  drawerSnapshotStale: "スナップショット古い",
+  drawerContractMatched: "契約一致",
+  drawerWorktreeClean: "クリーン作業ツリー",
+  drawerWorktreeDirty: "未コミット変更あり",
+  drawerReverify: "再検証",
+  drawerVerifyRunning: "検証中…",
+  drawerVerifyStartedToast: (id) => `非同期検証を開始しました: ${id}`,
+  drawerVerifyAlreadyRunningToast: (id) => `すでに検証実行中です: ${id}`,
+  drawerUnlockGoal: "目標をロック解除",
+  drawerUnlockedBy: (by, reason) => `${by} が解除: ${reason}`,
+  drawerApproveObligation: "義務を承認",
+  drawerOblSummaryPlaceholder: "オペレーター確認サマリー…",
+  drawerConfirmApprove: "承認を確定",
+  drawerOblApprovedToast: (id) => `義務を承認しました: ${id}`,
+  drawerOutputExcerpt: "出力抜粋",
+  drawerExpectedResult: "期待結果",
+  drawerMinIndependence: "独立性",
+  drawerRejectionReasons: "却下理由",
+  drawerAcceptRisk: "リスク受容",
+  drawerRiskReasonPlaceholder: "リスク受容理由…",
+  drawerRiskMitigationPlaceholder: "緩和策…",
+  drawerRiskTtlLabel: "TTL(時間)",
+  drawerConfirmAcceptRisk: "リスク受容を確定",
+  drawerRiskAcceptedToast: (id) => `リスク受容を登録しました: ${id}`,
+  conflictMergeWarning: "実マージ競合が検出されました — パス例外では競合行は解消されません。",
+  conflictWaivedBadge: "例外許可済",
+  conflictWaiveBtn: "パス例外",
+  conflictWaivePrefixPlaceholder: "パス接頭辞 (例: src/app.ts)…",
+  conflictWaiveReasonPlaceholder: "例外理由…",
+  conflictWaiveTtlLabel: "TTL(分)",
+  conflictConfirmWaive: "例外を確定",
+  conflictWaivedToast: (p) => `パス例外を登録しました: ${p}`,
+  conflictMarkPeerDone: (peerId) => `${peerId} を完了`,
+  conflictInspectA: "A 詳細",
+  conflictInspectB: "B 詳細",
+  secWaivers: "有効な競合例外 (Waivers)",
+  waiverRevokeBtn: "取り消し",
+  waiverRevokedToast: "パス例外を取り消しました",
+  waiverGrantedBy: (by) => `許可: ${by}`,
+  threadForceAgree: "強制合意",
+  threadExpire: "期限切れにする",
+  threadNotePlaceholder: "任意のオペレーター処理メモ…",
+  threadResolvedToast: (r) => `スレッドを処理しました: ${r}`,
+  roundTitle: (cur, max) => `ラウンド ${cur}/${max}`,
   telemetryTitle: "メッシュテレメトリ",
   telemetryExpand: "展開",
   telemetryCollapse: "折りたたむ",

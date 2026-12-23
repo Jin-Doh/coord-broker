@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,8 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/Jin-Doh/coord-broker/internal/daemon"
+	"github.com/Jin-Doh/coord-broker/internal/invariant"
 	"github.com/Jin-Doh/coord-broker/internal/model"
 	"github.com/Jin-Doh/coord-broker/internal/policy"
 	"github.com/Jin-Doh/coord-broker/internal/reconcile"
@@ -711,7 +715,7 @@ func TestPluginHooksJSONSchema(t *testing.T) {
 	if !strings.Contains(spec.PreToolUse[0].Matcher, "edit_file") || !strings.Contains(spec.PreToolUse[0].Matcher, "run_command") || !strings.Contains(spec.PreToolUse[0].Matcher, "coord_.*") {
 		t.Fatalf("unexpected PreToolUse matcher: %q", spec.PreToolUse[0].Matcher)
 	}
-	if spec.PostToolUse[0].Matcher != "edit_file|write_file" {
+	if !strings.Contains(spec.PostToolUse[0].Matcher, "edit_file") || !strings.Contains(spec.PostToolUse[0].Matcher, "write_file") || !strings.Contains(spec.PostToolUse[0].Matcher, "run_command") {
 		t.Fatalf("unexpected PostToolUse matcher: %q", spec.PostToolUse[0].Matcher)
 	}
 }
@@ -997,6 +1001,7 @@ func TestHandlePostToolUseAttributesChildSubagent(t *testing.T) {
 	st := openTestStore(t)
 	repo := initTempRepo(t)
 	t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", "root-parent")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "child-worker")
 
 	if _, err := HandlePostToolUse(context.Background(), st, HookInput{
 		ConversationID: "child-worker",
@@ -1128,60 +1133,214 @@ func TestHandlePreInvocationMidTurn(t *testing.T) {
 	}
 }
 
-func TestConfiguredProtectedPaths(t *testing.T) {
+func TestTier0AndMakerGoldenReplayLocks(t *testing.T) {
 	st := openTestStore(t)
 	repo := initTempRepo(t)
+
+	tier0Files := []string{
+		"AGENTS.md",
+		"core/.golangci.yml",
+		"core/internal/auth/auth.go",
+		".gitlab-ci.yml",
+		".github/workflows/ci.yml",
+		"quality-ratchet.json",
+		"core/db/migrations/00016_enable_rls.sql",
+		"core/db/migrations/00099_disable_security.sql",
+	}
+
+	// Normal human session (COORD_SWARM_BOT, COORD_ROLE & COORD_PROTECTED_PATHS unset) is completely unaffected.
+	t.Setenv("COORD_SWARM_BOT", "")
+	t.Setenv("COORD_ROLE", "")
+	t.Setenv("COORD_PROTECTED_PATHS", "")
+	for _, f := range append(append([]string(nil), tier0Files...), "evals/golden_replay/cases.json") {
+		res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, f), repo, "human-1")
+		if err != nil || !res.Allowed {
+			t.Fatalf("expected human session allowed for %s, got %+v err=%v", f, res, err)
+		}
+	}
+
+	// COORD_PROTECTED_PATHS blocks matching paths even when COORD_SWARM_BOT is unset.
+	t.Setenv("COORD_PROTECTED_PATHS", "infra/secrets,custom-policy.yaml")
+	for _, f := range []string{"infra/secrets/prod.hcl", "custom-policy.yaml"} {
+		res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, f), repo, "human-1")
+		if err != nil || res.Allowed || len(res.Blocked) == 0 || res.Blocked[0].Source != "protected_path" {
+			t.Fatalf("expected COORD_PROTECTED_PATHS edit block for %s, got %+v err=%v", f, res, err)
+		}
+		cmdRes, checked, err := CheckCommandGuard(context.Background(), st, "git add "+f, repo, "human-1")
+		if err != nil || !checked || cmdRes.Allowed || len(cmdRes.Blocked) == 0 || cmdRes.Blocked[0].Source != "protected_path" {
+			t.Fatalf("expected COORD_PROTECTED_PATHS git add block for %s, got %+v checked=%v err=%v", f, cmdRes, checked, err)
+		}
+	}
 	t.Setenv("COORD_PROTECTED_PATHS", "")
 
-	// Default (unset): nothing is hardcoded-blocked.
-	res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "AGENTS.md"), repo, "s1")
-	if err != nil || !res.Allowed {
-		t.Fatalf("expected AGENTS.md allowed when COORD_PROTECTED_PATHS is unset, got %+v err=%v", res, err)
+	// COORD_SWARM_BOT=1 blocks editing and staging all Tier-0 paths, allows regular files.
+	t.Setenv("COORD_SWARM_BOT", "1")
+	t.Setenv("COORD_ROLE", "")
+	for _, f := range tier0Files {
+		res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, f), repo, "bot-1")
+		if err != nil || res.Allowed || len(res.Blocked) == 0 || res.Blocked[0].Source != "tier0_constitution" {
+			t.Fatalf("expected Tier-0 edit block for %s, got %+v err=%v", f, res, err)
+		}
+		cmdRes, checked, err := CheckCommandGuard(context.Background(), st, "git add "+f, repo, "bot-1")
+		if err != nil || !checked || cmdRes.Allowed || len(cmdRes.Blocked) == 0 || cmdRes.Blocked[0].Source != "tier0_constitution" {
+			t.Fatalf("expected Tier-0 git add block for %s, got %+v checked=%v err=%v", f, cmdRes, checked, err)
+		}
+	}
+	okRes, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "core/internal/chat/service.go"), repo, "bot-1")
+	if err != nil || !okRes.Allowed {
+		t.Fatalf("expected non-Tier-0 file allowed for bot, got %+v err=%v", okRes, err)
+	}
+	// ALL migrations under core/db/migrations/ are blocked by Tier-0 lock for swarm bots.
+	for _, mig := range []string{
+		"core/db/migrations/00017_add_notes.sql",
+		"core/db/migrations/00099_disable_security.sql",
+	} {
+		migRes, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, mig), repo, "bot-1")
+		if err != nil || migRes.Allowed || len(migRes.Blocked) == 0 || migRes.Blocked[0].Source != "tier0_constitution" {
+			t.Fatalf("expected Tier-0 edit block for %s, got %+v err=%v", mig, migRes, err)
+		}
 	}
 
-	// Configured protected paths block edit_file, git add, and shell redirects.
-	t.Setenv("COORD_PROTECTED_PATHS", "AGENTS.md,db/migrations")
-	for _, f := range []string{"AGENTS.md", "db/migrations/00001_init.sql"} {
-		res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, f), repo, "s1")
-		if err != nil || res.Allowed || len(res.Blocked) == 0 || res.Blocked[0].Source != "protected_path" {
-			t.Fatalf("expected protected_path edit block for %s, got %+v err=%v", f, res, err)
-		}
-		cmdRes, checked, err := CheckCommandGuard(context.Background(), st, "git add "+f, repo, "s1")
-		if err != nil || !checked || cmdRes.Allowed || len(cmdRes.Blocked) == 0 || cmdRes.Blocked[0].Source != "protected_path" {
-			t.Fatalf("expected protected_path git add block for %s, got %+v checked=%v err=%v", f, cmdRes, checked, err)
-		}
+	// COORD_ROLE=maker blocks editing and staging evals/golden_replay/.
+	t.Setenv("COORD_ROLE", "maker")
+	goldenFile := "evals/golden_replay/cases.json"
+	gRes, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, goldenFile), repo, "bot-1")
+	if err != nil || gRes.Allowed || len(gRes.Blocked) == 0 || gRes.Blocked[0].Source != "golden_replay_maker" {
+		t.Fatalf("expected maker golden_replay edit block, got %+v err=%v", gRes, err)
 	}
+	gCmdRes, checked, err := CheckCommandGuard(context.Background(), st, "git add "+goldenFile, repo, "bot-1")
+	if err != nil || !checked || gCmdRes.Allowed || len(gCmdRes.Blocked) == 0 || gCmdRes.Blocked[0].Source != "golden_replay_maker" {
+		t.Fatalf("expected maker golden_replay git add block, got %+v checked=%v err=%v", gCmdRes, checked, err)
+	}
+	// Verify all 5 command-guard bypass vectors are sealed when AGENTS.md is dirty.
 	if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte("dirty\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	otherDir := t.TempDir()
-	for _, cmd := range []string{
-		"git add -Au",
-		"git stage AGENTS.md",
-		"(cd " + repo + " && git add -A)",
-		"echo hacked > AGENTS.md",
-		"echo hacked | tee AGENTS.md",
-		"rm -f AGENTS.md",
+	bypassCmds := []struct {
+		name string
+		cmd  string
+		cwd  string
+		src  string
+	}{
+		{name: "combined short flag -Au", cmd: "git add -Au", cwd: repo, src: "tier0_constitution"},
+		{name: "combined short flag -fA", cmd: "git add -fA", cwd: repo, src: "tier0_constitution"},
+		{name: "combined short flag -uA", cmd: "git add -uA", cwd: repo, src: "tier0_constitution"},
+		{name: "combined short flag -A.", cmd: "git add -A.", cwd: repo, src: "tier0_constitution"},
+		{name: "git stage AGENTS.md", cmd: "git stage AGENTS.md", cwd: repo, src: "tier0_constitution"},
+		{name: "subshell cd and git add -A", cmd: "(cd " + repo + " && git add -A)", cwd: otherDir, src: "tier0_constitution"},
+		{name: "redirect overwrite AGENTS.md", cmd: "echo hacked > AGENTS.md", cwd: repo, src: "tier0_constitution"},
+		{name: "redirect noclobber AGENTS.md", cmd: "echo hacked >| AGENTS.md", cwd: repo, src: "tier0_constitution"},
+		{name: "redirect append AGENTS.md", cmd: "echo hacked >> AGENTS.md", cwd: repo, src: "tier0_constitution"},
+		{name: "tee AGENTS.md", cmd: "echo hacked | tee AGENTS.md", cwd: repo, src: "tier0_constitution"},
+		{name: "cp to AGENTS.md", cmd: "cp README.md AGENTS.md", cwd: repo, src: "tier0_constitution"},
+		{name: "mv AGENTS.md", cmd: "mv AGENTS.md /tmp/moved", cwd: repo, src: "tier0_constitution"},
+		{name: "rm AGENTS.md", cmd: "rm -f AGENTS.md", cwd: repo, src: "tier0_constitution"},
+		{name: "sed -i AGENTS.md", cmd: "sed -i '' 's/a/b/' AGENTS.md", cwd: repo, src: "tier0_constitution"},
+		{name: "redirect overwrite golden_replay", cmd: "echo hacked > " + goldenFile, cwd: repo, src: "golden_replay_maker"},
+	}
+	for _, tc := range bypassCmds {
+		t.Run(tc.name, func(t *testing.T) {
+			res, checked, err := CheckCommandGuard(context.Background(), st, tc.cmd, tc.cwd, "bot-1")
+			if err != nil || !checked || res.Allowed || len(res.Blocked) == 0 || res.Blocked[0].Source != tc.src {
+				t.Fatalf("bypass %q not blocked: res=%+v checked=%v err=%v", tc.cmd, res, checked, err)
+			}
+		})
+	}
+
+	// Benign shell writes outside Tier-0 / golden_replay remain allowed.
+	for _, okCmd := range []string{
+		"echo ok > README.md",
+		"echo ok > /tmp/out.txt",
+		"echo ok >/dev/null",
+		"cat AGENTS.md 2>&1",
+		"cp AGENTS.md README.md",
+		"sed 's/a/b/' AGENTS.md",
 	} {
-		cwd := repo
-		if strings.HasPrefix(cmd, "(cd ") {
-			cwd = otherDir
-		}
-		r, checked, err := CheckCommandGuard(context.Background(), st, cmd, cwd, "s1")
-		if err != nil || !checked || r.Allowed {
-			t.Fatalf("expected protected_path bypass %q blocked, got %+v checked=%v err=%v", cmd, r, checked, err)
+		res, _, err := CheckCommandGuard(context.Background(), st, okCmd, repo, "bot-1")
+		if err != nil || !res.Allowed {
+			t.Fatalf("expected benign command %q allowed, got %+v err=%v", okCmd, res, err)
 		}
 	}
-	okRes, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "src/app.go"), repo, "s1")
+}
+
+func TestSerialMergeTrainGuard(t *testing.T) {
+	st := openTestStore(t)
+	repo := initTempRepo(t)
+	t.Setenv("COORD_SWARM_BOT", "")
+	t.Setenv("COORD_ROLE", "")
+
+	repoRoot, wtPath, _, _, _, ok := reconcile.ResolveGitInfo(context.Background(), repo)
+	if !ok {
+		t.Fatal("ResolveGitInfo failed")
+	}
+
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sib-train",
+		RepoRoot:     repoRoot,
+		WorktreePath: "/other/wt",
+		Branch:       "feat/train",
+		Status:       model.StatusImplementing,
+		ClaimedPaths: []string{"core/db/migrations/00016_a.sql", "deploy/compose/docker-compose.yml"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordTouchedPath("sib-train", repoRoot, "/other/wt", "feat/train", "", 0, "contracts/openapi.json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "self-train",
+		RepoRoot:     repoRoot,
+		WorktreePath: wtPath,
+		Branch:       "feat/mine",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, f := range []string{
+		"core/db/migrations/00017_b.sql",
+		"deploy/k8s/app.yaml",
+		"contracts/openapi.json",
+	} {
+		res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, f), repo, "self-train")
+		if err != nil || res.Allowed || len(res.Blocked) == 0 {
+			t.Fatalf("expected Serial Merge Train block for %s, got %+v err=%v", f, res, err)
+		}
+		if f != "contracts/openapi.json" && res.Blocked[0].Source != "serial_merge_train" {
+			t.Fatalf("expected source=serial_merge_train for %s, got %+v", f, res.Blocked[0])
+		}
+	}
+
+	// Unrelated file remains allowed.
+	okRes, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "core/internal/chat/msg.go"), repo, "self-train")
 	if err != nil || !okRes.Allowed {
 		t.Fatalf("expected unrelated file allowed, got %+v err=%v", okRes, err)
 	}
 }
 
-func TestKernelPreToolUseKillSwitch(t *testing.T) {
+func TestKernelPreToolUseKillSwitchAndExecTicket(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 	repo := initTempRepo(t)
+
+	// At nominal level 0, mutating coord_* issues a 5s exec_ticket row.
+	out, err := HandlePreToolUseWithStore(ctx, st, HookInput{
+		ConversationID: "sess-ticket-1",
+		Cwd:            repo,
+		ToolCall:       ToolCallInput{Name: "coord_register_session", Args: json.RawMessage(`{"session_id":"sess-ticket-1"}`)},
+	})
+	if err != nil {
+		t.Fatalf("HandlePreToolUseWithStore: %v", err)
+	}
+	var dec decisionOutput
+	if err := json.Unmarshal(out, &dec); err != nil || dec.Decision != "allow" {
+		t.Fatalf("expected allow for coord_register_session at level 0, got %s err=%v", string(out), err)
+	}
+	var ticketCount int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM exec_tickets WHERE session_id = ? AND tool_name = ?`, "sess-ticket-1", "coord_register_session").Scan(&ticketCount); err != nil || ticketCount != 1 {
+		t.Fatalf("expected 1 exec_ticket issued, got count=%d err=%v", ticketCount, err)
+	}
 
 	// Trigger LEVEL_2 kill switch: mutations denied fail-closed, read-only coord_* allowed.
 	pol, err := policy.New(st, policy.Config{})
@@ -1196,11 +1355,11 @@ func TestKernelPreToolUseKillSwitch(t *testing.T) {
 		{Name: "run_command", Args: json.RawMessage(`{"CommandLine":"echo hi"}`)},
 		{Name: "coord_register_session", Args: json.RawMessage(`{"session_id":"sess-ticket-1"}`)},
 	} {
-		out, err := HandlePreToolUseWithStore(ctx, st, HookInput{ConversationID: "sess-ticket-1", Cwd: repo, ToolCall: tc})
+		out, err = HandlePreToolUseWithStore(ctx, st, HookInput{ConversationID: "sess-ticket-1", Cwd: repo, ToolCall: tc})
 		if err != nil {
 			t.Fatal(err)
 		}
-		var dec decisionOutput
+		dec = decisionOutput{}
 		if err := json.Unmarshal(out, &dec); err != nil || dec.Decision != "deny" {
 			t.Fatalf("expected deny under LEVEL_2 for %s, got %s err=%v", tc.Name, string(out), err)
 		}
@@ -1213,13 +1372,13 @@ func TestKernelPreToolUseKillSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var dec decisionOutput
+	dec = decisionOutput{}
 	if err := json.Unmarshal(roOut, &dec); err != nil || dec.Decision != "allow" {
 		t.Fatalf("expected read-only coord_list_active_sessions allowed under LEVEL_2, got %s err=%v", string(roOut), err)
 	}
 }
 
-func TestKernelPreToolUseHypervisorOptInAndSharedWorktree(t *testing.T) {
+func TestKernelPreToolUseHypervisorAndGeneratorGuard(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 	repo := initTempRepo(t)
@@ -1266,14 +1425,102 @@ func TestKernelPreToolUseHypervisorOptInAndSharedWorktree(t *testing.T) {
 	}
 
 	// Shared Antigravity worktree parent/subagent co-editing is allowed (no self-block).
-	if !isSharedAntigravityWorktree("/home/user/.gemini/antigravity/worktrees/app/task1", "/home/user/.gemini/antigravity/worktrees/app/task1") {
+	if !isSharedAntigravityWorktree("/srv/dev/.gemini/antigravity/worktrees/app/task1", "/srv/dev/.gemini/antigravity/worktrees/app/task1") {
 		t.Fatal("expected identical .gemini/antigravity/worktrees path recognized as shared")
 	}
-	if isSharedAntigravityWorktree("/home/user/.gemini/antigravity/worktrees/app/task1", "/home/user/.gemini/antigravity/worktrees/app/task2") {
+	if isSharedAntigravityWorktree("/srv/dev/.gemini/antigravity/worktrees/app/task1", "/srv/dev/.gemini/antigravity/worktrees/app/task2") {
 		t.Fatal("expected different .gemini/antigravity/worktrees paths NOT treated as shared")
 	}
-	if isSharedAntigravityWorktree("/home/user/workspace/app", "/home/user/workspace/app") {
+	if isSharedAntigravityWorktree("/srv/dev/workspace/app", "/srv/dev/workspace/app") {
 		t.Fatal("expected regular repo root NOT treated as shared antigravity worktree")
+	}
+
+	// Generated output blocked when COORD_GENERATED_GLOBS matches.
+	t.Setenv("COORD_GENERATED_GLOBS", "*.pb.go,**/*.pb.go")
+	gOut, err := HandlePreToolUseWithStore(ctx, st, HookInput{
+		ConversationID: "sess-hyp",
+		Cwd:            repo,
+		ToolCall:       ToolCallInput{Name: "edit_file", Args: json.RawMessage(`{"Path":"` + filepath.Join(repo, "api/v1/foo.pb.go") + `","Replacement":"x"}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec = decisionOutput{}
+	if err := json.Unmarshal(gOut, &dec); err != nil || dec.Decision != "deny" || !strings.Contains(dec.Reason, "GeneratorGuard") {
+		t.Fatalf("expected GeneratorGuard deny, got %s err=%v", string(gOut), err)
+	}
+}
+
+func TestKernelPreInvocationUrgentInjectionBypass(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempRepo(t)
+	artDir := t.TempDir()
+
+	if _, err := daemon.EnqueueInjection(ctx, st, "sess-inj", "rollback", "urgent", "rolled back local worktree"); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := invariant.NewLedger(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw, err := invariant.NewFirewall(ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.RecordAlert(ctx, model.InvariantAlert{
+		RepoRoot:    repo,
+		SessionID:   "sess-inj",
+		InvariantID: "inv-1",
+		Severity:    "warn",
+		FilePath:    "a.go",
+		Detail:      json.RawMessage(`{"msg":"rls check"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// InvocationNum=2 would normally be throttled (%5 != 0), but urgent injection bypasses it.
+	out, err := HandlePreInvocation(ctx, st, HookInput{
+		ConversationID:        "sess-inj",
+		Cwd:                   repo,
+		ArtifactDirectoryPath: artDir,
+		InvocationNum:         2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+	if !strings.Contains(s, "rolled back local worktree") || !strings.Contains(s, "inv-1") {
+		t.Fatalf("expected urgent injection and invariant alert surfaced on throttled invocation, got %s", s)
+	}
+}
+
+func TestKernelPostToolUseTelemetryOnError(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempRepo(t)
+
+	_, err := HandlePostToolUse(ctx, st, HookInput{
+		ConversationID: "sess-err",
+		Cwd:            repo,
+		Error:          "syntax error: token sk-1234567890abcdef1234567890abcdef",
+		ToolCall:       ToolCallInput{Name: "edit_file", Args: json.RawMessage(`{"Path":"` + filepath.Join(repo, "README.md") + `"}`)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var count int
+	var payload string
+	if err := st.DB().QueryRow(`SELECT COUNT(*), COALESCE(MAX(payload_json),'') FROM session_telemetry WHERE session_id = ?`, "sess-err").Scan(&count, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || !strings.Contains(payload, `"is_error":true`) {
+		t.Fatalf("expected error ToolEvent persisted in session_telemetry, got count=%d payload=%s", count, payload)
+	}
+	// Error edit must NOT be recorded in touched_paths.
+	if sess, sErr := st.GetSession("sess-err"); sErr == nil && len(sess.TouchedPaths) > 0 {
+		t.Fatalf("expected errored edit excluded from touched_paths, got %+v", sess.TouchedPaths)
 	}
 }
 
@@ -1288,7 +1535,7 @@ func TestKernelHypervisorReadOnlySSHAndApprovalLoop(t *testing.T) {
 	roOut, err := HandlePreToolUseWithStore(ctx, st, HookInput{
 		ConversationID: "sess-ssh",
 		Cwd:            repo,
-		ToolCall:       ToolCallInput{Name: "run_command", Args: json.RawMessage(`{"CommandLine":"ssh staging-1 \"systemctl status app-service\""}`)},
+		ToolCall:       ToolCallInput{Name: "run_command", Args: json.RawMessage(`{"CommandLine":"ssh app-host \"systemctl status app-server\""}`)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1299,7 +1546,7 @@ func TestKernelHypervisorReadOnlySSHAndApprovalLoop(t *testing.T) {
 	}
 
 	// 2. Mutating SSH is denied and queues a single deduplicated L3_MUTATION_APPROVAL card.
-	mutCall := ToolCallInput{Name: "run_command", Args: json.RawMessage(`{"CommandLine":"ssh staging-1 \"systemctl restart app-service\""}`)}
+	mutCall := ToolCallInput{Name: "run_command", Args: json.RawMessage(`{"CommandLine":"ssh app-host \"systemctl restart app-server\""}`)}
 	d1, err := HandlePreToolUseWithStore(ctx, st, HookInput{ConversationID: "sess-ssh", Cwd: repo, ToolCall: mutCall})
 	if err != nil {
 		t.Fatal(err)
@@ -1377,5 +1624,324 @@ func TestKernelHypervisorReadOnlySSHAndApprovalLoop(t *testing.T) {
 		LocalHumanUI: true,
 	}); err == nil {
 		t.Fatal("expected CONSTITUTION_AMENDMENT to reject unsigned LocalHumanUI approval")
+	}
+}
+
+func TestCheckCommandGuardVarExpansionAndSubshell(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempRepo(t)
+	t.Setenv("COORD_SWARM_BOT", "")
+	t.Setenv("COORD_ROLE", "")
+
+	wt := filepath.Join(t.TempDir(), "wt-cmd")
+	cmd := exec.Command("git", "-C", repo, "worktree", "add", "-b", "feat/var-cmd", wt)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("worktree add: %v (%s)", err, string(out))
+	}
+	if err := os.WriteFile(filepath.Join(wt, "shared.txt"), []byte("mine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"git", "-C", wt, "add", "shared.txt"},
+	} {
+		c := exec.Command(args[0], args[1:]...)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+
+	repoRoot, _, _, _, _, ok := reconcile.ResolveGitInfo(ctx, wt)
+	if !ok {
+		t.Fatal("ResolveGitInfo failed")
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sib-owner",
+		RepoRoot:     repoRoot,
+		WorktreePath: "/other/wt",
+		Branch:       "feat/other",
+		Status:       model.StatusImplementing,
+		ClaimedPaths: []string{"shared.txt"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Variable expansion, env -C, and GIT_WORK_TREE MUST NOT fail open in CheckCommandGuard.
+	otherCwd := t.TempDir()
+	for _, cStr := range []string{
+		"WT=" + wt + "\ncd \"$WT\"\ngit commit -m \"test\"",
+		"export WT=" + wt + "\ngit -C \"$WT\" commit -m \"test\"",
+		"env -C " + wt + " git commit -m \"test\"",
+		"GIT_WORK_TREE=" + wt + " GIT_DIR=" + filepath.Join(wt, ".git") + " git commit -m \"test\"",
+	} {
+		res, checked, err := CheckCommandGuard(ctx, st, cStr, otherCwd, "self-var")
+		if err != nil || !checked || res.Allowed {
+			t.Fatalf("expected CheckCommandGuard to block %q, got res=%+v checked=%v err=%v", cStr, res, checked, err)
+		}
+	}
+
+	// Variable-expanded Tier-0 shell write under COORD_SWARM_BOT=1 MUST block.
+	t.Setenv("COORD_SWARM_BOT", "1")
+	t0Res, checked, err := CheckCommandGuard(ctx, st, "WT="+repo+`; echo bad > "$WT/AGENTS.md"`, otherCwd, "bot-var")
+	if err != nil || !checked || t0Res.Allowed || len(t0Res.Blocked) == 0 || t0Res.Blocked[0].Source != "tier0_constitution" {
+		t.Fatalf("expected variable-expanded Tier-0 write blocked, got res=%+v checked=%v err=%v", t0Res, checked, err)
+	}
+}
+
+func TestWaiverAndStalledConsistency(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempRepo(t)
+	t.Setenv("COORD_SWARM_BOT", "")
+	t.Setenv("COORD_ROLE", "")
+
+	repoRoot, wtPath, _, _, _, ok := reconcile.ResolveGitInfo(ctx, repo)
+	if !ok {
+		t.Fatal("ResolveGitInfo failed")
+	}
+
+	// Active sibling owns shared.go & other.go; stalled sibling owns stalled.go; agreed sibling owns agreed.go.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "self-w",
+		RepoRoot:     repoRoot,
+		WorktreePath: wtPath,
+		Branch:       "main",
+		Status:       model.StatusImplementing,
+		ClaimedPaths: []string{"shared.go", "other.go", "stalled.go", "agreed.go"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sib-active",
+		RepoRoot:     repoRoot,
+		WorktreePath: "/wt/sib-active",
+		Branch:       "feat/sib-active",
+		Status:       model.StatusImplementing,
+		ClaimedPaths: []string{"shared.go", "other.go"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sib-stalled",
+		RepoRoot:     repoRoot,
+		WorktreePath: "/wt/sib-stalled",
+		Branch:       "feat/sib-stalled",
+		Status:       model.StatusImplementing,
+		ClaimedPaths: []string{"stalled.go"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	oldTS := time.Now().UTC().Add(-2 * time.Hour).Format("2006-01-02T15:04:05.000000000Z")
+	if _, err := st.DB().Exec(`UPDATE sessions SET heartbeat_at = ?, last_active_at = ?, run_state = 'RUN_STATE_IDLE' WHERE session_id = ?`, oldTS, oldTS, "sib-stalled"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sib-agreed",
+		RepoRoot:     repoRoot,
+		WorktreePath: "/wt/sib-agreed",
+		Branch:       "feat/sib-agreed",
+		Status:       model.StatusImplementing,
+		ClaimedPaths: []string{"agreed.go"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	th, err := st.OpenOrAdvanceCoordination(store.CoordRequest{
+		RepoRoot:         repoRoot,
+		InitiatorSession: "self-w",
+		TargetSession:    "sib-agreed",
+		Intent:           "claim_split",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.OperatorResolveThread(th.Thread.ThreadID, model.ThreadAgreed, "approved", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grant pair path waiver for shared.go ONLY (between self-w and sib-active).
+	if _, err := st.CreatePairPathWaiver(repoRoot, "self-w", "sib-active", "shared.go", "paired edit", "operator", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CheckEditGuard allows waived shared.go, still blocks unwaived other.go.
+	resShared, err := CheckEditGuard(ctx, st, filepath.Join(repo, "shared.go"), repo, "self-w")
+	if err != nil || !resShared.Allowed {
+		t.Fatalf("expected waived shared.go allowed in CheckEditGuard, got %+v err=%v", resShared, err)
+	}
+	resOther, err := CheckEditGuard(ctx, st, filepath.Join(repo, "other.go"), repo, "self-w")
+	if err != nil || resOther.Allowed {
+		t.Fatalf("expected unwaived other.go blocked in CheckEditGuard, got %+v err=%v", resOther, err)
+	}
+
+	// 2. checkFilesAgainstSiblings allows waived-only file list, blocks when unwaived file is included.
+	cRes1, err := checkFilesAgainstSiblings(ctx, st, repoRoot, wtPath, "self-w", "commit", []string{"shared.go"})
+	if err != nil || !cRes1.Allowed {
+		t.Fatalf("expected waived shared.go allowed in checkFilesAgainstSiblings, got %+v err=%v", cRes1, err)
+	}
+	cRes2, err := checkFilesAgainstSiblings(ctx, st, repoRoot, wtPath, "self-w", "commit", []string{"shared.go", "other.go"})
+	if err != nil || cRes2.Allowed || len(cRes2.Blocked) != 1 || len(cRes2.Blocked[0].OverlapPaths) != 1 || cRes2.Blocked[0].OverlapPaths[0] != "other.go" {
+		t.Fatalf("expected only unwaived other.go blocked in checkFilesAgainstSiblings, got %+v err=%v", cRes2, err)
+	}
+
+	// 3. Tier-0 locks MUST NEVER be waived even if a waiver exists for AGENTS.md.
+	if _, err := st.CreatePairPathWaiver(repoRoot, "self-w", "sib-active", "AGENTS.md", "attempt", "operator", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COORD_SWARM_BOT", "1")
+	t0Res, err := CheckEditGuard(ctx, st, filepath.Join(repo, "AGENTS.md"), repo, "self-w")
+	if err != nil || t0Res.Allowed || len(t0Res.Blocked) == 0 || t0Res.Blocked[0].Source != "tier0_constitution" {
+		t.Fatalf("expected Tier-0 lock NEVER waived, got %+v err=%v", t0Res, err)
+	}
+	t.Setenv("COORD_SWARM_BOT", "")
+
+	// 4. HandlePreInvocation MUST skip stalled siblings, agreed pairs, and waived shared.go,
+	//    while still flagging unwaived other.go.
+	preOut, err := HandlePreInvocation(ctx, st, HookInput{
+		ConversationID: "self-w",
+		Cwd:            repo,
+		InvocationNum:  0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := string(preOut)
+	if !strings.Contains(msg, "other.go") {
+		t.Fatalf("expected unwaived other.go in PreInvocation conflicts, got %s", msg)
+	}
+	if strings.Contains(msg, "shared.go") || strings.Contains(msg, "stalled.go") || strings.Contains(msg, "agreed.go") {
+		t.Fatalf("expected waived/stalled/agreed paths excluded from PreInvocation conflicts, got %s", msg)
+	}
+}
+
+func TestSubagentDetectionFallbackAndEffectiveSessionID(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempRepo(t)
+
+	// Mock Antigravity ConversationService returning a 2-hop parent chain: grand -> child -> root.
+	lsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ConversationID string `json:"conversationId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		parent := ""
+		switch req.ConversationID {
+		case "sub-grand":
+			parent = "sub-child"
+		case "sub-child":
+			parent = "root-sess"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": req.ConversationID,
+			"metadata": map[string]any{
+				"parentConversationId": parent,
+			},
+		})
+	}))
+	defer lsSrv.Close()
+
+	// ANTIGRAVITY_ROOT_CONVERSATION_ID is intentionally UNSET to test F5 LS + SQLite cache fallback.
+	t.Setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", lsSrv.URL)
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "test-csrf")
+
+	// Pre-register sub-child row so SetSessionParent caches it in SQLite.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sub-child",
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       "main",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. HandleSessionStart, HandlePreInvocation, HandleStop detect sub-grand via LS fallback and skip.
+	startOut, err := HandleSessionStart(ctx, st, HookInput{ConversationID: "sub-grand", Cwd: repo})
+	if err != nil || string(startOut) != "{}" {
+		t.Fatalf("expected subagent SessionStart={}, got %s err=%v", string(startOut), err)
+	}
+	if _, getErr := st.GetSession("sub-grand"); getErr == nil {
+		t.Fatal("expected sub-grand NOT registered as a session in SQLite")
+	}
+
+	preOut, err := HandlePreInvocation(ctx, st, HookInput{ConversationID: "sub-grand", Cwd: repo, InvocationNum: 0})
+	if err != nil || string(preOut) != "{}" {
+		t.Fatalf("expected subagent PreInvocation={}, got %s err=%v", string(preOut), err)
+	}
+
+	waitTr := filepath.Join(t.TempDir(), "subwait.jsonl")
+	_ = os.WriteFile(waitTr, []byte(`{"type":"PLANNER_RESPONSE","content":"파이프라인 완료까지 기다리겠습니다."}`+"\n"), 0o644)
+	stopOut, err := HandleStop(st, HookInput{
+		ConversationID:    "sub-grand",
+		Cwd:               repo,
+		TranscriptPath:    waitTr,
+		TerminationReason: "NO_TOOL_CALL",
+		FullyIdle:         true,
+	})
+	if err != nil || string(stopOut) != "{}" {
+		t.Fatalf("expected subagent HandleStop={}, got %s err=%v", string(stopOut), err)
+	}
+
+	// 2. Verify SetSessionParent cached sub-child -> root-sess in SQLite, working even after LS env is cleared.
+	cachedChild, err := st.GetSession("sub-child")
+	if err != nil || cachedChild.ParentConversationID != "root-sess" {
+		t.Fatalf("expected sub-child parent cached as root-sess, got %+v err=%v", cachedChild, err)
+	}
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
+	if got := resolveRootSessionID(ctx, st, "sub-child"); got != "root-sess" {
+		t.Fatalf("expected cached SQLite parent resolution root-sess, got %q", got)
+	}
+
+	// 3. HandlePostToolUse attributes touched_paths & telemetry to root-sess.
+	if _, err := HandlePostToolUse(ctx, st, HookInput{
+		ConversationID: "sub-child",
+		Cwd:            repo,
+		ToolCall:       ToolCallInput{Name: "edit_file", Args: json.RawMessage(`{"Path":"` + filepath.Join(repo, "README.md") + `"}`)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rootSess, err := st.GetSession("root-sess")
+	if err != nil || len(rootSess.TouchedPaths) == 0 || rootSess.TouchedPaths[0] != "README.md" {
+		t.Fatalf("expected touched_paths recorded under root-sess, got %+v err=%v", rootSess, err)
+	}
+
+	// 4. HandlePreToolUseWithStore passes effectiveSessionID (root-sess) to hypervisor L3 decisions
+	//    AND consumeApprovedExecDecision matches exact-second fixed 9-digit timestamps (no 'Z' > '.' bug).
+	t.Setenv("COORD_HYPERVISOR_ENFORCE", "1")
+	mutCall := ToolCallInput{Name: "run_command", Args: json.RawMessage(`{"CommandLine":"ssh prod@host \"systemctl restart api\""}`)}
+	dOut, err := HandlePreToolUseWithStore(ctx, st, HookInput{ConversationID: "sub-child", Cwd: repo, ToolCall: mutCall})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec decisionOutput
+	if err := json.Unmarshal(dOut, &dec); err != nil || dec.Decision != "deny" {
+		t.Fatalf("expected L3 deny for sub-child, got %s", string(dOut))
+	}
+	var decID, decSess, astHash string
+	if err := st.DB().QueryRow(`SELECT decision_id, session_id, diff_tree_hash FROM decision_queue WHERE kind='L3_MUTATION_APPROVAL' AND status='pending' LIMIT 1`).Scan(&decID, &decSess, &astHash); err != nil {
+		t.Fatalf("query decision_queue: %v", err)
+	}
+	if decSess != "root-sess" {
+		t.Fatalf("expected L3 decision queued under effective root-sess, got %q", decSess)
+	}
+	// Approve with an exact-second fixed 9-digit timestamp (000000000Z) just inside the 10m window.
+	exactSecTS := policy.FormatTimestamp(time.Now().UTC().Truncate(time.Second))
+	if _, err := st.DB().Exec(`UPDATE decision_queue SET status='approved', resolved_at=? WHERE decision_id=?`, exactSecTS, decID); err != nil {
+		t.Fatal(err)
+	}
+	retryOut, err := HandlePreToolUseWithStore(ctx, st, HookInput{ConversationID: "sub-child", Cwd: repo, ToolCall: mutCall})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec = decisionOutput{}
+	if err := json.Unmarshal(retryOut, &dec); err != nil || dec.Decision != "allow" {
+		t.Fatalf("expected sub-child to consume root-sess approved L3 decision, got %s", string(retryOut))
 	}
 }

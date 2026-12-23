@@ -1,7 +1,7 @@
 <div align="center">
   <img src="plugin/assets/logo.png" width="112" height="112" alt="Coord Broker Logo" />
   <h1>Coord Broker</h1>
-  <p><strong>Multi-session coordination broker, zero-pollution 3-way worktree conflict detector, zero-token CI/event watchers, and interactive MCP App control room for AI coding agents.</strong></p>
+  <p><strong>Multi-session coordination broker, zero-pollution 3-way worktree conflict detector, native Traceknot QA goal contracts, zero-token CI/event watchers, and interactive MCP App control room for AI coding agents.</strong></p>
   <p>
     <a href="README.md">English</a> ·
     <a href="README.ko.md">한국어</a> ·
@@ -33,10 +33,13 @@ When you run multiple AI coding agent sessions (such as Antigravity) against the
 - **Zero-Pollution 3-Way Worktree Conflict Detection** — runs `git merge-tree --write-tree` using a temporary `GIT_INDEX_FILE` + `GIT_OBJECT_DIRECTORY` + `GIT_ALTERNATE_OBJECT_DIRECTORIES`. Detects uncommitted dirty same-line conflicts (`merge_conflict`) vs. auto-mergeable edits (`clean_merge`) with **zero objects written** to your real `.git/objects`.
 - **Bounded 3-Round Horizontal Coordination** — lexicographical deadlock prevention, automatic round-4 escalation, and atomic ownership commits.
 - **Zero-Token Blocking Event Watchers** — `coord-broker watch` monitors GitLab pipelines/jobs/MRs, HTTP health endpoints, sibling sessions, and resource lock releases without wasting LLM turns.
-- **Antigravity Lifecycle Hooks** — `SessionStart`, `PreInvocation` (sibling conflict notice, stalled session alerts, Overseer directive injection), `PreToolUse` (Option A edit/commit/push conflict guard, optional `COORD_PROTECTED_PATHS`, blind `>60s` timer guard, Kill Switch, opt-in AST Hypervisor), `PostToolUse` (auto-tracks `touched_paths`), and multilingual `Stop` guard. Automatically skips child subagents inside shared `.gemini/antigravity/worktrees/` worktrees.
+- **Antigravity Lifecycle Hooks** — `SessionStart`, `PreInvocation` (sibling conflict notice, stalled session alerts, Overseer directive injection), `PreToolUse` (Option A edit/commit/push conflict guard, optional `COORD_PROTECTED_PATHS`, Traceknot delivery gate, blind `>60s` timer guard, Kill Switch, opt-in AST Hypervisor), `PostToolUse` (auto-tracks `touched_paths`), and multilingual `Stop` guard. Automatically skips child subagents inside shared `.gemini/antigravity/worktrees/` worktrees.
+- **Native Go Traceknot Goal Contracts (`v0.3.0`)** — lock per-session test basis and verification obligations (`coord_goal_lock`), run independent command/approval checks (`coord_goal_verify`), bind verdicts to worktree snapshot + contract hashes, record defects and time-bounded risk acceptances, and enforce fail-closed delivery gates on `git push` and PR/MR creation.
+- **Unified Decision Queue, Session Detail Drawer & Conflict Interventions (`v0.3.0`)** — inspect every session's Traceknot achievement, obligations, defects, linked threads, and waivers in a dedicated slide-over/mobile drawer; resolve `L3_MUTATION_APPROVAL`, Traceknot obligation/risk cards, and escalated threads (`AWAITING_APPROVAL` state) from one queue; issue TTL-scoped conflict pair path waivers (with real `merge_conflict` warnings) or Force Agree / Expire escalated threads directly from the Control Room.
+- **Guarded `agentapi` Auto-Wake & Full-Kernel OS Packages (`v0.3.0`)** — opt-in wake sidecar (`plugin/sidecars/wakeup`) for stalled/waiting sessions with anti-loop guards, plus full-kernel packages for daemon IPC/event bus/tickets, invariant firewall, MVCC AST merge & generator guard, scheduler circuit breaker & doomloop detection, serial merge train & coalescer, mesh healer, and SSIT CAS.
 - **Opt-In AST Hypervisor & OS Sandbox (`v0.2.0`)** — `mvdan.cc/sh/v3` shell AST analyzer (`COORD_HYPERVISOR_ENFORCE=1`): allows read-only SSH inspection (`systemctl status`, `journalctl`, `docker ps/logs`, `git -C ... status`) while gating mutating/opaque Tier 3 commands behind single-use Control Room approvals or Ed25519-signed `coord-broker exec` verdicts. Fail-closed macOS Seatbelt allowlist & Linux `bubblewrap` sandbox.
 - **CoW Snapshots & Worktree Forking (`v0.2.0`)** — APFS/reflink `clonefile` checkpoints with WAL-safe SQLite `VACUUM INTO` backups, sparse-bomb protection, rollback, and isolated CoW forks (`coord-broker snapshot`).
-- **Interactive Multilingual MCP App Control Room** — opens in the Antigravity right side pane (`aux_pane`) or left sidebar (`global`) with **Global Kill Switch bar**, **Primary Decision Queue** (1-click Approve/Downgrade/Reject for `L3_MUTATION_APPROVAL`), stalled badges, **English, Korean, Simplified Chinese, and Japanese** UI, Overseer 1-line notes, and direct local editor launch (**RSCode / VS Code / Cursor / Windsurf / Zed**).
+- **Interactive Multilingual MCP App Control Room** — opens in the Antigravity right side pane (`aux_pane`) or left sidebar (`global`) with **Global Kill Switch bar**, **Unified Decision Queue**, **Session Detail Drawer**, stalled & approval badges, **English, Korean, Simplified Chinese, and Japanese** UI, Overseer 1-line notes, and direct local editor launch (**RSCode / VS Code / Cursor / Windsurf / Zed**).
 
 ---
 
@@ -77,10 +80,11 @@ After installation, open **Antigravity → Plugins** to verify **Coord Broker** 
 | `coord_reply_coordination` | Reply to an active coordination thread (auto-escalates after round 3) |
 | `coord_get_thread` | Read full thread history and round payloads |
 | `coord_commit_coordination` | Finalize agreed ownership updates atomically or escalate |
+| `coord_goal_lock` / `coord_goal_verify` / `coord_goal_status` | Lock Traceknot QA goal contracts, run verification, and inspect verdicts & defects |
 | `coord_set_pending_external` | Declare or clear an active external wait |
 | `coord_open_board` | Open the interactive **Coord-chan Control Room** MCP App dashboard |
 
-*(Additional app-only tools power live refresh, pruning, lock release, Overseer notes, and editor launch inside the board iframe.)*
+*(Additional app-only tools power live refresh, Session Detail Drawer inspection, obligation approvals, risk acceptances, conflict pair waivers, thread interventions, pruning, lock release, Overseer notes, and editor launch inside the board iframe.)*
 
 ## CLI Reference
 
@@ -109,6 +113,7 @@ coord-broker status [--repo PATH] [--include-done]
 | --- | --- | --- |
 | `COORD_BROKER_DB` | `~/.local/state/coord-broker/broker.db` | Custom SQLite database path |
 | `COORD_EDITOR` | Auto-detect (`rscode`, `vscode`, `cursor`, `windsurf`, `zed`) | Preferred editor launched from board UI |
+| `COORD_PROTECTED_PATHS` | — | Optional comma-separated repo-relative protected path prefixes blocked by hooks |
 | `GITLAB_TOKEN` | — | Token used by `watch gitlab-*` (kept in memory only) |
 | `GITLAB_API_URL` | `https://gitlab.com/api/v4` | Custom GitLab REST API v4 endpoint |
 | `GITLAB_PROJECT` | — | Default GitLab project path when `--project` is omitted |

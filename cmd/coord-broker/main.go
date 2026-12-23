@@ -10,20 +10,27 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Jin-Doh/coord-broker/internal/bridge"
 	"github.com/Jin-Doh/coord-broker/internal/crypto"
+	"github.com/Jin-Doh/coord-broker/internal/daemon"
 	"github.com/Jin-Doh/coord-broker/internal/hooks"
 	"github.com/Jin-Doh/coord-broker/internal/hypervisor"
+	"github.com/Jin-Doh/coord-broker/internal/invariant"
 	"github.com/Jin-Doh/coord-broker/internal/mcpserver"
+	"github.com/Jin-Doh/coord-broker/internal/mesh"
 	"github.com/Jin-Doh/coord-broker/internal/model"
 	"github.com/Jin-Doh/coord-broker/internal/policy"
 	"github.com/Jin-Doh/coord-broker/internal/reconcile"
 	"github.com/Jin-Doh/coord-broker/internal/snapshot"
 	"github.com/Jin-Doh/coord-broker/internal/store"
+	"github.com/Jin-Doh/coord-broker/internal/traceknot"
+	"github.com/Jin-Doh/coord-broker/internal/train"
+	"github.com/Jin-Doh/coord-broker/internal/wakeup"
 	"github.com/Jin-Doh/coord-broker/internal/watch"
 )
 
@@ -46,12 +53,18 @@ func main() {
 		err = runHook(ctx, os.Args[2:])
 	case "bridge":
 		err = runBridge(ctx, os.Args[2:])
+	case "lock":
+		err = runLock(ctx, os.Args[2:])
 	case "guard":
 		err = runGuard(ctx, os.Args[2:])
 	case "prune":
 		err = runPrune(ctx, os.Args[2:])
 	case "status":
 		err = runStatus(ctx, os.Args[2:])
+	case "daemon":
+		err = runDaemon(ctx, os.Args[2:])
+	case "wait-ticket":
+		err = runWaitTicket(ctx, os.Args[2:])
 	case "exec":
 		err = runExec(ctx, os.Args[2:])
 	case "kill":
@@ -60,8 +73,18 @@ func main() {
 		err = runUnkill(ctx, os.Args[2:])
 	case "delegate":
 		err = runDelegate(ctx, os.Args[2:])
+	case "train":
+		err = runTrain(ctx, os.Args[2:])
+	case "invariant":
+		err = runInvariant(ctx, os.Args[2:])
 	case "snapshot":
 		err = runSnapshot(ctx, os.Args[2:])
+	case "mesh":
+		err = runMesh(ctx, os.Args[2:])
+	case "goal":
+		err = runGoal(ctx, os.Args[2:])
+	case "wakeup":
+		err = runWakeup(ctx, os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -90,16 +113,28 @@ Usage:
   coord-broker hook session-start|pre-invocation|pre-tool-use|post-tool-use|stop
   coord-broker guard pre-commit [--cwd PATH] [--session ID] [--db PATH] [--json]
   coord-broker prune [--db PATH] [--stale-minutes 20]
-  coord-broker bridge --master-url URL [--once] [--interval 15s]
+  coord-broker bridge --master-url URL [--once] [--interval 15s] [--agy-bin PATH]
+  coord-broker lock <acquire|renew|release> --key KEY --owner OWNER [--ttl 5m] [--fencing-token N] [--metadata JSON] [--master-url URL] [--token TOKEN]
   coord-broker status [--repo PATH] [--include-done]
+  coord-broker daemon run|install-unit|pause|resume|healthz [--db PATH] [--sock PATH] [--lock PATH]
+  coord-broker wait-ticket --ticket ID [--sock PATH] [--db PATH] [--timeout 30m]
   coord-broker exec --verdict-file PATH [--db PATH] [--operator-pub B64] -- <argv...>
   coord-broker kill --level 1|2|3 --reason TEXT [--db PATH]
   coord-broker unkill --operator-pub B64 --sig B64 --nonce N --epoch E [--db PATH]
   coord-broker delegate verify --file PATH --operator-pub B64 [--db PATH]
-  coord-broker snapshot list|create|restore [--db PATH] [--session ID] ...`)
+  coord-broker train status|enqueue [--db PATH] [--repo PATH] ...
+  coord-broker invariant list|alerts [--db PATH] [--repo PATH] [--session ID]
+  coord-broker snapshot list|create|restore [--db PATH] [--session ID] ...
+  coord-broker mesh status|repouid [--db PATH] [--origin URL]
+  coord-broker goal lock|add|verify|status|unlock|accept-risk [--db PATH] ...
+  coord-broker wakeup worker|drain|status|opt-out|opt-in [--db PATH] ...`)
 }
 
 func runServeMCP(ctx context.Context, args []string) error {
+	if strings.TrimSpace(os.Getenv("ANTIGRAVITY_AGENT")) != "" ||
+		strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")) != "" {
+		return errors.New("coord-broker serve-mcp is an operator/host MCP server and cannot be invoked inside an Antigravity agent session")
+	}
 	fs := flag.NewFlagSet("serve-mcp", flag.ContinueOnError)
 	dbPath := fs.String("db", "", "SQLite DB path (defaults to COORD_BROKER_DB or ~/.local/state/coord-broker/broker.db)")
 	if err := fs.Parse(args); err != nil {
@@ -319,6 +354,7 @@ func runBridge(ctx context.Context, args []string) error {
 	once := fs.Bool("once", false, "Run one poll iteration and exit")
 	interval := fs.Duration("interval", 15*time.Second, "Poll interval")
 	ergoBin := fs.String("ergo-bin", bridge.DefaultWorkerBin(), "Path to optional opencode-acp-mcp worker binary")
+	agyBin := fs.String("agy-bin", bridge.DefaultAgyBin(), "Path to optional agy CLI binary for headless READ-ONLY censor_review (defaults to COORD_AGY_BIN or ~/.local/bin/agy)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -338,6 +374,8 @@ func runBridge(ctx context.Context, args []string) error {
 		LSAddress: os.Getenv("ANTIGRAVITY_LS_ADDRESS"),
 		CSRFToken: os.Getenv("ANTIGRAVITY_CSRF_TOKEN"),
 		ErgoBin:   *ergoBin,
+		AgyBin:             *agyBin,
+		AllowHeadlessPatch: os.Getenv("COORD_ALLOW_HEADLESS_PATCH") == "1",
 	})
 
 	if *once {
@@ -366,6 +404,52 @@ func runBridge(ctx context.Context, args []string) error {
 	}
 }
 
+func runLock(ctx context.Context, args []string) error {
+	if len(args) < 1 {
+		return errors.New("lock action required: acquire|renew|release")
+	}
+	action := strings.ToLower(strings.TrimSpace(args[0]))
+	if action == "-h" || action == "--help" || action == "help" {
+		fmt.Fprintln(os.Stderr, `Usage:
+  coord-broker lock acquire --key KEY --owner OWNER [--ttl 5m] [--metadata JSON] [--master-url URL] [--token TOKEN]
+  coord-broker lock renew   --key KEY --owner OWNER --fencing-token N [--ttl 5m] [--master-url URL] [--token TOKEN]
+  coord-broker lock release --key KEY --owner OWNER --fencing-token N [--master-url URL] [--token TOKEN]`)
+		return nil
+	}
+	switch action {
+	case "acquire", "renew", "release":
+	default:
+		return fmt.Errorf("unknown lock action %q (expected acquire|renew|release)", action)
+	}
+
+	fs := flag.NewFlagSet("lock "+action, flag.ContinueOnError)
+	masterURL := fs.String("master-url", os.Getenv("COORD_BRIDGE_URL"), "Remote lock API base URL (defaults to COORD_BRIDGE_URL)")
+	authToken := fs.String("token", os.Getenv("COORD_BRIDGE_TOKEN"), "Bearer token for remote lock API (defaults to COORD_BRIDGE_TOKEN)")
+	key := fs.String("key", "", "Lock resource key (required)")
+	owner := fs.String("owner", "", "Lock owner identifier (required)")
+	ttl := fs.Duration("ttl", 5*time.Minute, "Lease TTL duration (1s..1h)")
+	fencingToken := fs.Int64("fencing-token", 0, "Fencing token (required for renew and release)")
+	metadata := fs.String("metadata", "", "Optional JSON metadata string (acquire only)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	raw, err := bridge.RunLockAction(ctx, bridge.LockRequest{
+		MasterURL:    *masterURL,
+		AuthToken:    *authToken,
+		Action:       action,
+		Key:          *key,
+		Owner:        *owner,
+		TTL:          *ttl,
+		FencingToken: *fencingToken,
+		Metadata:     *metadata,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(raw))
+	return nil
+}
 
 func runGuard(ctx context.Context, args []string) error {
 	if len(args) < 1 || args[0] != "pre-commit" {
@@ -543,7 +627,239 @@ func printJSON(v any) error {
 	return nil
 }
 
+func runDaemon(ctx context.Context, args []string) error {
+	if len(args) < 1 {
+		return errors.New("daemon subcommand required: run|install-unit|pause|resume|healthz")
+	}
+	sub := args[0]
+	rest := args[1:]
 
+	switch sub {
+	case "run":
+		fs := flag.NewFlagSet("daemon run", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		sockPath := fs.String("sock", "", "Unix domain socket path")
+		lockPath := fs.String("lock", "", "flock singleton lock file path")
+		opPubB64 := fs.String("operator-pub", os.Getenv("COORD_OPERATOR_PUB"), "Base64 operator_ed25519 public key")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		resolvedDB := *dbPath
+		if resolvedDB == "" {
+			resolvedDB = store.DefaultDBPath()
+		}
+		resolvedSock := *sockPath
+		if resolvedSock == "" {
+			resolvedSock = defaultSockPath(resolvedDB)
+		}
+		resolvedLock := *lockPath
+		if resolvedLock == "" {
+			resolvedLock = defaultLockPath(resolvedDB)
+		}
+		var opPub []byte
+		if strings.TrimSpace(*opPubB64) != "" {
+			var err error
+			opPub, err = crypto.ParsePublicKeyBase64(*opPubB64)
+			if err != nil {
+				return fmt.Errorf("invalid --operator-pub: %w", err)
+			}
+		}
+		st, err := store.Open(resolvedDB)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		d, err := daemon.New(daemon.Config{
+			LockPath:    resolvedLock,
+			SockPath:    resolvedSock,
+			Store:       st,
+			OperatorPub: opPub,
+			Version:     "1.0.0",
+		})
+		if err != nil {
+			return err
+		}
+		return d.Run(ctx)
+
+	case "install-unit":
+		fs := flag.NewFlagSet("daemon install-unit", flag.ContinueOnError)
+		kind := fs.String("kind", "launch-agent", "Manifest kind: launch-agent|launch-daemon|systemd")
+		binPath := fs.String("binary", "", "Path to coord-broker binary")
+		dbPath := fs.String("db", "", "SQLite DB path")
+		sockPath := fs.String("sock", "", "UDS socket path")
+		userName := fs.String("user", daemon.DefaultLaunchDaemonUser, "Service user (required non-root for launch-daemon)")
+		outPath := fs.String("out", "", "Optional output path (defaults to stdout)")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		resolvedBin := strings.TrimSpace(*binPath)
+		if resolvedBin == "" {
+			resolvedBin, _ = os.Executable()
+		}
+		resolvedDB := *dbPath
+		if resolvedDB == "" {
+			resolvedDB = store.DefaultDBPath()
+		}
+		resolvedSock := *sockPath
+		if resolvedSock == "" {
+			resolvedSock = defaultSockPath(resolvedDB)
+		}
+		cfg := daemon.ManifestConfig{
+			BinaryPath: resolvedBin,
+			DBPath:     resolvedDB,
+			SockPath:   resolvedSock,
+			LogDir:     filepath.Join(filepath.Dir(resolvedDB), "logs"),
+			UserName:   *userName,
+		}
+		var content string
+		var err error
+		switch strings.ToLower(strings.TrimSpace(*kind)) {
+		case "launch-agent":
+			content, err = daemon.GenerateLaunchAgentPlist(cfg)
+		case "launch-daemon":
+			content, err = daemon.GenerateLaunchDaemonPlist(cfg)
+		case "systemd":
+			content, err = daemon.GenerateSystemdUnit(cfg)
+		default:
+			return fmt.Errorf("unknown manifest kind %q (expected launch-agent|launch-daemon|systemd)", *kind)
+		}
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(*outPath) != "" {
+			if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(*outPath, []byte(content), 0o644)
+		}
+		fmt.Print(content)
+		return nil
+
+	case "pause":
+		fs := flag.NewFlagSet("daemon pause", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		reason := fs.String("reason", "paused via CLI", "Pause reason")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		pol, err := policy.New(st, policy.Config{})
+		if err != nil {
+			return err
+		}
+		ks, err := pol.TriggerKill(ctx, 1, *reason, "cli")
+		if err != nil {
+			return err
+		}
+		return printJSON(ks)
+
+	case "resume":
+		return runUnkill(ctx, rest)
+
+	case "healthz":
+		fs := flag.NewFlagSet("daemon healthz", flag.ContinueOnError)
+		sockPath := fs.String("sock", "", "UDS socket path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		resolvedSock := *sockPath
+		if resolvedSock == "" {
+			resolvedSock = defaultSockPath("")
+		}
+		hctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		resp, err := daemon.CallUDS(hctx, resolvedSock, daemon.RPCRequest{
+			ID:     "healthz-cli",
+			Method: daemon.MethodHealthz,
+			Role:   daemon.RoleAgentHook,
+		})
+		if err != nil {
+			return err
+		}
+		if !resp.OK {
+			return fmt.Errorf("daemon healthz failed: %s (%s)", resp.Error, resp.Code)
+		}
+		fmt.Println(string(resp.Result))
+		return nil
+
+	default:
+		return fmt.Errorf("unknown daemon subcommand %q", sub)
+	}
+}
+
+func runWaitTicket(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("wait-ticket", flag.ContinueOnError)
+	ticketID := fs.String("ticket", "", "Sleep ticket ID")
+	sockPath := fs.String("sock", "", "UDS socket path")
+	dbPath := fs.String("db", "", "SQLite DB path")
+	timeout := fs.Duration("timeout", 30*time.Minute, "Maximum wait timeout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	id := strings.TrimSpace(*ticketID)
+	if id == "" {
+		return errors.New("--ticket is required")
+	}
+	resolvedDB := *dbPath
+	if resolvedDB == "" {
+		resolvedDB = store.DefaultDBPath()
+	}
+	resolvedSock := *sockPath
+	if resolvedSock == "" {
+		resolvedSock = defaultSockPath(resolvedDB)
+	}
+	st, err := store.Open(resolvedDB)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	_, _ = st.DB().ExecContext(ctx,
+		`UPDATE sleep_tickets SET wait_attached = 1, wait_pid = ?, updated_at = ? WHERE ticket_id = ?`,
+		os.Getpid(), time.Now().UTC().Format(time.RFC3339Nano), id,
+	)
+
+	// Best-effort liveness ping to daemon UDS socket if available.
+	if fi, sErr := os.Stat(resolvedSock); sErr == nil && fi.Mode()&os.ModeSocket != 0 {
+		pctx, pcancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		_, _ = daemon.CallUDS(pctx, resolvedSock, daemon.RPCRequest{ID: "wt-ping", Method: daemon.MethodPing, Role: daemon.RoleAgentHook})
+		pcancel()
+	}
+
+	deadline := time.Now().Add(*timeout)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var state, wakeMode, payload string
+		err := st.DB().QueryRowContext(ctx,
+			`SELECT state, wake_mode, trigger_payload_json FROM sleep_tickets WHERE ticket_id = ?`, id,
+		).Scan(&state, &wakeMode, &payload)
+		if err != nil {
+			return fmt.Errorf("read sleep_ticket %s: %w", id, err)
+		}
+		switch state {
+		case "TRIGGERED", "WOKEN", "RESPAWNED", "CANCELED", "EXPIRED", "DEAD_LETTER":
+			return printJSON(map[string]any{
+				"ticket_id": id,
+				"state":     state,
+				"wake_mode": wakeMode,
+				"payload":   payload,
+			})
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("wait-ticket %s timed out after %s (last state=%s)", id, timeout.String(), state)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
 
 func runExec(ctx context.Context, args []string) error {
 	var flagArgs, argv []string
@@ -756,7 +1072,162 @@ func runDelegate(ctx context.Context, args []string) error {
 	return printJSON(map[string]any{"valid": true, "lease_id": lease.LeaseID, "repo_uid": lease.RepoUID, "expires_at": lease.ExpiresAt})
 }
 
+func runTrain(ctx context.Context, args []string) error {
+	if len(args) < 1 {
+		return errors.New("train subcommand required: status|enqueue")
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "status":
+		fs := flag.NewFlagSet("train status", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		repo := fs.String("repo", "", "Optional repo root filter")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		query := `SELECT item_id, repo_root, session_id, branch, pinned_sha, state, priority, train_id, ejection_count FROM ship_items`
+		var qArgs []any
+		if strings.TrimSpace(*repo) != "" {
+			query += ` WHERE repo_root = ?`
+			qArgs = append(qArgs, strings.TrimSpace(*repo))
+		}
+		query += ` ORDER BY updated_at DESC LIMIT 50`
+		rows, err := st.DB().QueryContext(ctx, query, qArgs...)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		items := make([]model.ShipItem, 0)
+		for rows.Next() {
+			var it model.ShipItem
+			if err := rows.Scan(&it.ItemID, &it.RepoRoot, &it.SessionID, &it.Branch, &it.PinnedSHA, &it.State, &it.Priority, &it.TrainID, &it.EjectionCount); err != nil {
+				continue
+			}
+			items = append(items, it)
+		}
+		return printJSON(items)
 
+	case "enqueue":
+		fs := flag.NewFlagSet("train enqueue", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		repo := fs.String("repo", "", "Git repository root")
+		sessionID := fs.String("session", "", "Session ID")
+		branch := fs.String("branch", "", "Branch name")
+		itemID := fs.String("item", "", "Optional item ID")
+		priority := fs.String("priority", "normal", "Priority: normal|hotfix|migration_barrier")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		eng, err := train.New(st, train.Config{})
+		if err != nil {
+			return err
+		}
+		item, err := eng.EnqueueShip(ctx, train.EnqueueRequest{
+			ItemID:    strings.TrimSpace(*itemID),
+			RepoRoot:  strings.TrimSpace(*repo),
+			SessionID: strings.TrimSpace(*sessionID),
+			Branch:    strings.TrimSpace(*branch),
+			Priority:  strings.TrimSpace(*priority),
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(item)
+
+	default:
+		return fmt.Errorf("unknown train subcommand %q", sub)
+	}
+}
+
+func runInvariant(ctx context.Context, args []string) error {
+	if len(args) < 1 {
+		return errors.New("invariant subcommand required: list|alerts")
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("invariant list", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		repo := fs.String("repo", "", "Optional repo root filter")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		resolvedDB := *dbPath
+		if resolvedDB == "" {
+			resolvedDB = store.DefaultDBPath()
+		}
+		var st *store.Store
+		var err error
+		if fi, statErr := os.Stat(resolvedDB); statErr == nil && !fi.IsDir() {
+			st, err = store.OpenReadOnly(resolvedDB)
+		} else {
+			st, err = store.Open(resolvedDB)
+		}
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		ledger, err := invariant.NewLedger(st)
+		if err != nil {
+			return err
+		}
+		items, err := ledger.List(ctx, strings.TrimSpace(*repo))
+		if err != nil {
+			return err
+		}
+		if items == nil {
+			items = []model.InvariantRecord{}
+		}
+		return printJSON(items)
+
+	case "alerts":
+		fs := flag.NewFlagSet("invariant alerts", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		sessionID := fs.String("session", "", "Session ID")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*sessionID) == "" {
+			return errors.New("--session is required")
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		ledger, err := invariant.NewLedger(st)
+		if err != nil {
+			return err
+		}
+		fw, err := invariant.NewFirewall(ledger)
+		if err != nil {
+			return err
+		}
+		alerts, err := fw.PopUnreadAlerts(ctx, strings.TrimSpace(*sessionID))
+		if err != nil {
+			return err
+		}
+		if alerts == nil {
+			alerts = []model.InvariantAlert{}
+		}
+		return printJSON(alerts)
+
+	default:
+		return fmt.Errorf("unknown invariant subcommand %q", sub)
+	}
+}
 
 func runSnapshot(ctx context.Context, args []string) error {
 	if len(args) < 1 {
@@ -879,3 +1350,480 @@ func runSnapshot(ctx context.Context, args []string) error {
 	}
 }
 
+func runMesh(ctx context.Context, args []string) error {
+	if len(args) < 1 {
+		return errors.New("mesh subcommand required: status|repouid")
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "repouid":
+		fs := flag.NewFlagSet("mesh repouid", flag.ContinueOnError)
+		origin := fs.String("origin", "", "Git origin URL")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*origin) == "" {
+			return errors.New("--origin is required")
+		}
+		return printJSON(map[string]string{
+			"origin":   mesh.NormalizeOriginURL(*origin),
+			"repo_uid": mesh.RepoUID(*origin),
+		})
+
+	case "status":
+		fs := flag.NewFlagSet("mesh status", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		var leaseCount, eventCount, healingCount int
+		_ = st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM mesh_leases`).Scan(&leaseCount)
+		_ = st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM sync_events`).Scan(&eventCount)
+		_ = st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM healing_jobs`).Scan(&healingCount)
+		return printJSON(map[string]any{
+			"mesh_leases":  leaseCount,
+			"sync_events":  eventCount,
+			"healing_jobs": healingCount,
+		})
+
+	default:
+		return fmt.Errorf("unknown mesh subcommand %q", sub)
+	}
+}
+
+func requireOperatorCLIContext(cmdLabel string) error {
+	if isAgentEnvActive() {
+		return fmt.Errorf("coord-broker %s is an operator-only command and cannot be invoked inside an Antigravity agent session; use the Control Room UI or an external operator terminal", cmdLabel)
+	}
+	return nil
+}
+
+func runGoal(ctx context.Context, args []string) error {
+	if len(args) < 1 {
+		return errors.New("goal subcommand required: lock|add|verify|status|unlock|accept-risk")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "lock":
+		fs := flag.NewFlagSet("goal lock", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		specPath := fs.String("file", "", "Path to JSON GoalContract file")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*specPath) == "" {
+			return errors.New("--file is required")
+		}
+		raw, err := os.ReadFile(*specPath)
+		if err != nil {
+			return fmt.Errorf("read goal spec: %w", err)
+		}
+		var g traceknot.GoalContract
+		if err := json.Unmarshal(raw, &g); err != nil {
+			return fmt.Errorf("decode goal spec: %w", err)
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		saved, err := traceknot.LockGoal(ctx, st, g)
+		if err != nil {
+			return err
+		}
+		return printJSON(saved)
+
+	case "add":
+		fs := flag.NewFlagSet("goal add", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		goalID := fs.String("goal", "", "Target locked goal ID")
+		specPath := fs.String("file", "", "Path to JSON additions file ({basis?, obligations?, assurance?})")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*goalID) == "" || strings.TrimSpace(*specPath) == "" {
+			return errors.New("--goal and --file are required")
+		}
+		raw, err := os.ReadFile(*specPath)
+		if err != nil {
+			return fmt.Errorf("read additions spec: %w", err)
+		}
+		var payload struct {
+			Assurance   string                 `json:"assurance"`
+			Basis       []traceknot.BasisItem  `json:"basis"`
+			Obligations []traceknot.Obligation `json:"obligations"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return fmt.Errorf("decode additions spec: %w", err)
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		updated, err := traceknot.AddObligations(ctx, st, *goalID, payload.Basis, payload.Obligations, payload.Assurance)
+		if err != nil {
+			return err
+		}
+		return printJSON(updated)
+
+	case "verify":
+		fs := flag.NewFlagSet("goal verify", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		goalID := fs.String("goal", "", "Goal ID (optional if --session provided)")
+		sessionID := fs.String("session", "", "Session ID")
+		wt := fs.String("wt", "", "Worktree path (default: cwd)")
+		skipExec := fs.Bool("skip-exec", false, "Evaluate recorded external evidence without running commands")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		gid := strings.TrimSpace(*goalID)
+		if gid == "" && strings.TrimSpace(*sessionID) != "" {
+			g, gErr := traceknot.GetActiveGoalForSession(ctx, st, *sessionID)
+			if gErr != nil {
+				return gErr
+			}
+			gid = g.GoalID
+		}
+		if gid == "" {
+			return errors.New("--goal or --session is required")
+		}
+		worktree := strings.TrimSpace(*wt)
+		if worktree == "" {
+			worktree, _ = os.Getwd()
+		}
+		run, err := traceknot.RunVerification(ctx, st, gid, worktree, traceknot.EvaluateRunOptions{SkipExecution: *skipExec})
+		if err != nil {
+			return err
+		}
+		if err := printJSON(run); err != nil {
+			return err
+		}
+		if run.QAVerdict != traceknot.VerdictPass && run.QAVerdict != traceknot.VerdictPassWithAcceptedRisk {
+			return fmt.Errorf("verification verdict is %s (%s)", run.QAVerdict, run.Rationale)
+		}
+		return nil
+
+	case "status":
+		fs := flag.NewFlagSet("goal status", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		sessionID := fs.String("session", "", "Session ID")
+		wt := fs.String("wt", "", "Optional worktree path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		if strings.TrimSpace(*sessionID) == "" {
+			goals, err := traceknot.ListBoardGoals(ctx, st, "", 50)
+			if err != nil {
+				return err
+			}
+			return printJSON(goals)
+		}
+		gate, err := traceknot.EvaluateDeliveryGate(ctx, st, *sessionID, *wt)
+		if err != nil {
+			return err
+		}
+		return printJSON(gate)
+
+	case "unlock":
+		if err := requireOperatorCLIContext("goal unlock"); err != nil {
+			return err
+		}
+		fs := flag.NewFlagSet("goal unlock", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		goalID := fs.String("goal", "", "Goal ID to unlock")
+		by := fs.String("by", "operator:cli", "Operator identifier")
+		reason := fs.String("reason", "", "Reason for unlocking")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*goalID) == "" || strings.TrimSpace(*reason) == "" {
+			return errors.New("--goal and --reason are required")
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		unlocked, err := traceknot.UnlockGoal(ctx, st, *goalID, *by, *reason)
+		if err != nil {
+			return err
+		}
+		return printJSON(unlocked)
+
+	case "accept-risk":
+		if err := requireOperatorCLIContext("goal accept-risk"); err != nil {
+			return err
+		}
+		fs := flag.NewFlagSet("goal accept-risk", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		goalID := fs.String("goal", "", "Goal ID")
+		targetID := fs.String("target", "", "Defect ID or residual risk key")
+		by := fs.String("by", "operator:cli", "Approver identity")
+		reason := fs.String("reason", "", "Risk acceptance justification")
+		mitigation := fs.String("mitigation", "", "Active mitigation")
+		ttl := fs.Duration("ttl", 24*time.Hour, "Validity duration")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		acc, err := traceknot.AcceptRisk(ctx, st, traceknot.RiskAcceptance{
+			GoalID:     strings.TrimSpace(*goalID),
+			TargetID:   strings.TrimSpace(*targetID),
+			ApprovedBy: strings.TrimSpace(*by),
+			Reason:     strings.TrimSpace(*reason),
+			Mitigation: strings.TrimSpace(*mitigation),
+			ExpiresAt:  time.Now().UTC().Add(*ttl),
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(acc)
+
+	case "record-evidence":
+		if err := requireOperatorCLIContext("goal record-evidence"); err != nil {
+			return err
+		}
+		fs := flag.NewFlagSet("goal record-evidence", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		filePath := fs.String("file", "", "Path to JSON ExternalEvidence file")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*filePath) == "" {
+			return errors.New("--file is required")
+		}
+		raw, err := os.ReadFile(*filePath)
+		if err != nil {
+			return fmt.Errorf("read evidence file: %w", err)
+		}
+		var ev traceknot.ExternalEvidence
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return fmt.Errorf("decode evidence: %w", err)
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		saved, err := traceknot.RecordExternalEvidence(ctx, st, ev, true)
+		if err != nil {
+			return err
+		}
+		return printJSON(saved)
+
+	case "resolve-defect":
+		if err := requireOperatorCLIContext("goal resolve-defect"); err != nil {
+			return err
+		}
+		fs := flag.NewFlagSet("goal resolve-defect", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		goalID := fs.String("goal", "", "Goal ID")
+		defectID := fs.String("defect", "", "Defect ID")
+		status := fs.String("status", traceknot.DefectClosed, "Terminal defect status (CLOSED|CONFIRMED|REJECTED|DEFERRED)")
+		summary := fs.String("summary", "resolved by operator", "Resolution summary")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*goalID) == "" || strings.TrimSpace(*defectID) == "" {
+			return errors.New("--goal and --defect are required")
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		saved, err := traceknot.RecordDefect(ctx, st, traceknot.DefectRecord{
+			DefectID: strings.TrimSpace(*defectID),
+			GoalID:   strings.TrimSpace(*goalID),
+			Summary:  strings.TrimSpace(*summary),
+			Status:   strings.TrimSpace(*status),
+		}, true)
+		if err != nil {
+			return err
+		}
+		return printJSON(saved)
+
+	default:
+		return fmt.Errorf("unknown goal subcommand %q", sub)
+	}
+}
+
+func runWakeup(ctx context.Context, args []string) error {
+	if len(args) < 1 {
+		return errors.New("wakeup subcommand required: worker|drain|status|opt-out|opt-in")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "worker":
+		fs := flag.NewFlagSet("wakeup worker", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		interval := fs.Duration("interval", time.Second, "Polling interval for pending wakeup events")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		return wakeup.RunWorker(ctx, st, wakeup.DefaultConfig(), nil, *interval)
+
+	case "drain":
+		fs := flag.NewFlagSet("wakeup drain", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		res, err := wakeup.DrainPending(ctx, st, wakeup.DefaultConfig(), nil)
+		if err != nil {
+			return err
+		}
+		return printJSON(res)
+
+	case "status":
+		fs := flag.NewFlagSet("wakeup status", flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		limit := fs.Int("limit", 20, "Maximum recent wakeup events to list")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		prefs, err := wakeup.ListPrefs(ctx, st)
+		if err != nil {
+			return err
+		}
+		events, err := wakeup.ListRecentEvents(ctx, st, *limit)
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{
+			"env_disabled": wakeup.EnvDisabled(),
+			"env_ready":    wakeup.EnvReady(),
+			"prefs":        prefs,
+			"events":       events,
+		})
+
+	case "opt-out", "opt-in":
+		fs := flag.NewFlagSet("wakeup "+sub, flag.ContinueOnError)
+		dbPath := fs.String("db", "", "SQLite DB path")
+		sessionID := fs.String("session", "", "Target session ID (defaults to ANTIGRAVITY_CONVERSATION_ID)")
+		global := fs.Bool("global", false, "Apply globally across all sessions (operator CLI only)")
+		reason := fs.String("reason", "", "Optional reason")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		target := strings.TrimSpace(*sessionID)
+		if *global || target == wakeup.GlobalOptOutKey {
+			if err := requireOperatorCLIContext("wakeup " + sub + " --global"); err != nil {
+				return err
+			}
+			target = wakeup.GlobalOptOutKey
+		} else {
+			if target == "" {
+				target = strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+			}
+			if target == "" {
+				return errors.New("--session or --global is required")
+			}
+			// Inside an agent shell, an agent may only toggle opt-out/opt-in for its own session
+			// so a peer cannot force-unmute a sibling that opted out.
+			if isAgentEnvActive() {
+				envCID := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+				envRoot := strings.TrimSpace(os.Getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID"))
+				if target != envCID && target != envRoot {
+					return fmt.Errorf("agent shell cannot modify wakeup preference for another session %q (allowed: own session or operator CLI)", target)
+				}
+			}
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = st.Close() }()
+		pref, err := wakeup.SetOptOut(ctx, st, target, sub == "opt-in", *reason)
+		if err != nil {
+			return err
+		}
+		return printJSON(pref)
+
+	default:
+		return fmt.Errorf("unknown wakeup subcommand %q", sub)
+	}
+}
+
+func isAgentEnvActive() bool {
+	if strings.TrimSpace(os.Getenv("ANTIGRAVITY_AGENT")) != "" ||
+		strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID")) != "" ||
+		strings.TrimSpace(os.Getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID")) != "" {
+		return true
+	}
+	return hasAntigravityLanguageServerAncestor()
+}
+
+// hasAntigravityLanguageServerAncestor provides defense-in-depth against agent shells stripping
+// ANTIGRAVITY_* env vars (via env -i, unset, python3 os.environ.clear(), etc.) by inspecting
+// the OS process parent chain for Antigravity's language_server process.
+func hasAntigravityLanguageServerAncestor() bool {
+	pid := os.Getppid()
+	for hop := 0; hop < 12 && pid > 1; hop++ {
+		out, err := exec.Command("ps", "-o", "ppid=,command=", "-p", strconv.Itoa(pid)).Output()
+		if err != nil {
+			return false
+		}
+		line := strings.TrimSpace(string(out))
+		if line == "" {
+			return false
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return false
+		}
+		cmdStr := strings.ToLower(strings.Join(fields[1:], " "))
+		if strings.Contains(cmdStr, "/antigravity.app/") && strings.Contains(cmdStr, "language_server") {
+			return true
+		}
+		if strings.Contains(cmdStr, "language_server") && strings.Contains(cmdStr, "antigravity") {
+			return true
+		}
+		nextPPID, err := strconv.Atoi(fields[0])
+		if err != nil || nextPPID <= 1 || nextPPID == pid {
+			return false
+		}
+		pid = nextPPID
+	}
+	return false
+}

@@ -47,7 +47,7 @@ func TestAxioms(t *testing.T) {
 			t.Errorf("expected path %q to be blocked by NO_SELF_AMENDMENT", p)
 		}
 	}
-	allowed := []string{"internal/app/engine.go", "cmd/app/main.go", "web/src/App.tsx"}
+	allowed := []string{"internal/train/engine.go", "cmd/app/main.go", "web/src/App.tsx"}
 	if err := CheckNoSelfAmendment(allowed); err != nil {
 		t.Errorf("expected normal paths allowed, got: %v", err)
 	}
@@ -425,5 +425,162 @@ func TestBudgetConcurrencyAndDecisionQueue(t *testing.T) {
 	}
 	if resolved.Status != "approved" || resolved.ResolvedAt == nil {
 		t.Fatalf("unexpected resolved card: %+v", resolved)
+	}
+}
+
+func TestDecisionQueueRecentExpiryAndOperatorSig(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	eng, err := New(st, Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. FormatTimestamp uses fixed 9-digit fractional seconds even on exact seconds.
+	if got := FormatTimestamp(now); got != "2026-12-23T10:00:00.000000000Z" {
+		t.Fatalf("FormatTimestamp = %q, want fixed 9-digit UTC layout", got)
+	}
+
+	// 2. RequiresOperatorSignature behavior across tiers, kinds, and COORD_OPERATOR_PUB presence.
+	l2Card := model.DecisionCard{Kind: "ESCALATED_CONFLICT_OR_BISECT", Tier: "L2"}
+	l3Card := model.DecisionCard{Kind: "L3_MUTATION_APPROVAL", Tier: "L3"}
+	constCard := model.DecisionCard{Kind: "CONSTITUTION_AMENDMENT", Tier: "L3"}
+	if RequiresOperatorSignature(l2Card, false) || RequiresOperatorSignature(l2Card, true) {
+		t.Fatalf("L2 card must not require operator signature")
+	}
+	if RequiresOperatorSignature(l3Card, false) {
+		t.Fatalf("L3_MUTATION_APPROVAL without operatorPub must be UI-approvable")
+	}
+	if !RequiresOperatorSignature(l3Card, true) {
+		t.Fatalf("L3_MUTATION_APPROVAL with operatorPub must require operator signature")
+	}
+	if !RequiresOperatorSignature(constCard, false) || !RequiresOperatorSignature(constCard, true) {
+		t.Fatalf("CONSTITUTION_AMENDMENT must always require operator signature")
+	}
+
+	// 3. Seed active & done sessions for ExpireStaleL3Decisions tests.
+	if _, err := st.UpsertSession(model.SessionRecord{SessionID: "sess-active", RepoRoot: "/repo", Status: model.StatusImplementing}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{SessionID: "sess-done", RepoRoot: "/repo", Status: model.StatusDone}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Old pending L3 for active session (60m old -> should expire).
+	now = time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	cOldPending, err := eng.CreateDecision(ctx, model.DecisionCard{
+		Kind: "L3_MUTATION_APPROVAL", Tier: "L3", RepoUID: "repo-a", SessionID: "sess-active", Title: "old pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Old CONSTITUTION_AMENDMENT & BUDGET_OR_LOOP_BREACH (60m old -> MUST remain pending/exempt!).
+	cConst, err := eng.CreateDecision(ctx, model.DecisionCard{
+		Kind: "CONSTITUTION_AMENDMENT", Tier: "L3", RepoUID: "repo-a", SessionID: "sess-active", Title: "amendment",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cBudget, err := eng.CreateDecision(ctx, model.DecisionCard{
+		Kind: "BUDGET_OR_LOOP_BREACH", Tier: "L2", RepoUID: "repo-a", SessionID: "sess-active", Title: "budget",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Approved L3 resolved 15m ago -> should expire (>10m approvedTTL).
+	now = time.Date(2026, 12, 23, 9, 45, 0, 0, time.UTC)
+	cOldApproved, err := eng.CreateDecision(ctx, model.DecisionCard{
+		Kind: "L3_MUTATION_APPROVAL", Tier: "L3", RepoUID: "repo-a", SessionID: "sess-active", Title: "old approved",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.ResolveDecision(ctx, ResolveDecisionRequest{
+		DecisionID: cOldApproved.DecisionID, Status: "approved", LocalHumanUI: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh pending L3 for done session & missing session -> both should expire!
+	now = time.Date(2026, 12, 23, 9, 55, 0, 0, time.UTC)
+	cDoneSess, err := eng.CreateDecision(ctx, model.DecisionCard{
+		Kind: "L3_MUTATION_APPROVAL", Tier: "L3", RepoUID: "repo-a", SessionID: "sess-done", Title: "done session L3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cMissingSess, err := eng.CreateDecision(ctx, model.DecisionCard{
+		Kind: "L3_MUTATION_APPROVAL", Tier: "L3", RepoUID: "repo-a", SessionID: "sess-ghost", Title: "missing session L3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fresh pending L3 for active session & fresh approved L3 -> both should survive!
+	cFreshPending, err := eng.CreateDecision(ctx, model.DecisionCard{
+		Kind: "L3_MUTATION_APPROVAL", Tier: "L3", RepoUID: "repo-a", SessionID: "sess-active", Title: "fresh pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cFreshApproved, err := eng.CreateDecision(ctx, model.DecisionCard{
+		Kind: "L3_MUTATION_APPROVAL", Tier: "L3", RepoUID: "repo-b", SessionID: "sess-active", Title: "fresh approved repo-b",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.ResolveDecision(ctx, ResolveDecisionRequest{
+		DecisionID: cFreshApproved.DecisionID, Status: "approved", LocalHumanUI: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now = time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	nExpired, err := eng.ExpireStaleL3Decisions(ctx, 45*time.Minute, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("ExpireStaleL3Decisions: %v", err)
+	}
+	if nExpired != 4 {
+		t.Fatalf("expected 4 expired L3 decisions (old pending, old approved, done sess, missing sess), got %d", nExpired)
+	}
+
+	for _, id := range []string{cOldPending.DecisionID, cOldApproved.DecisionID, cDoneSess.DecisionID, cMissingSess.DecisionID} {
+		got, err := eng.GetDecision(ctx, id)
+		if err != nil || got.Status != "expired" {
+			t.Fatalf("expected decision %s expired, got status=%q err=%v", id, got.Status, err)
+		}
+	}
+	for _, id := range []string{cFreshPending.DecisionID, cConst.DecisionID, cBudget.DecisionID} {
+		got, err := eng.GetDecision(ctx, id)
+		if err != nil || got.Status != "pending" {
+			t.Fatalf("expected decision %s to remain pending, got status=%q err=%v", id, got.Status, err)
+		}
+	}
+	if got, err := eng.GetDecision(ctx, cFreshApproved.DecisionID); err != nil || got.Status != "approved" {
+		t.Fatalf("expected fresh approved decision to remain approved, got status=%q err=%v", got.Status, err)
+	}
+
+	// 4. ListRecent returns all pending + up to resolvedLimit resolved, respecting repoUID filter.
+	recentA, err := eng.ListRecent(ctx, "repo-a", 2)
+	if err != nil {
+		t.Fatalf("ListRecent repo-a: %v", err)
+	}
+	// repo-a has 3 pending (cConst, cBudget, cFreshPending) + limit 2 resolved = 5 cards total.
+	if len(recentA) != 5 {
+		t.Fatalf("expected 5 cards for repo-a (3 pending + 2 resolved), got %d", len(recentA))
+	}
+	for i := 0; i < 3; i++ {
+		if recentA[i].Status != "pending" {
+			t.Fatalf("expected first 3 cards pending, index %d has status %q", i, recentA[i].Status)
+		}
+	}
+	for i := 3; i < 5; i++ {
+		if recentA[i].Status != "expired" {
+			t.Fatalf("expected resolved cards expired, index %d has status %q", i, recentA[i].Status)
+		}
+	}
+	recentB, err := eng.ListRecent(ctx, "repo-b", 10)
+	if err != nil || len(recentB) != 1 || recentB[0].DecisionID != cFreshApproved.DecisionID {
+		t.Fatalf("expected 1 approved card for repo-b, got %+v err=%v", recentB, err)
 	}
 }

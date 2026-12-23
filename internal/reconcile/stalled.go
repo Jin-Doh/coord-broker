@@ -47,11 +47,16 @@ func EvaluateSessionStalled(sess model.SessionRecord, now time.Time, threshold t
 	}
 	idleSeconds = int(idle.Seconds())
 
-	if sess.RunState == "RUN_STATE_RUNNING" {
-		return false, "", idleSeconds
-	}
-
 	mins := int(idle.Minutes())
+	if sess.RunState == "RUN_STATE_RUNNING" {
+		if idle < 2*threshold {
+			return false, "", idleSeconds
+		}
+		if sess.PendingExternal != nil {
+			return true, fmt.Sprintf("stale RUN_STATE_RUNNING (no activity for %dm) with pending %s#%s", mins, sess.PendingExternal.Kind, sess.PendingExternal.Ref), idleSeconds
+		}
+		return true, fmt.Sprintf("stale RUN_STATE_RUNNING (no activity for %dm) while %s", mins, sess.Status), idleSeconds
+	}
 	if sess.RunState == "RUN_STATE_IDLE" && idle >= threshold {
 		if sess.PendingExternal != nil {
 			return true, fmt.Sprintf("RUN_STATE_IDLE for %dm with pending %s#%s", mins, sess.PendingExternal.Kind, sess.PendingExternal.Ref), idleSeconds

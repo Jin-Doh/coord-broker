@@ -466,6 +466,15 @@ func (a *analyzer) classifyArgs(args []string, rawWords []*syntax.Word, depth in
 			a.classifyArgs(rest[i:], sliceWords(rawRest, i), depth+1)
 		}
 		return
+	case "kv":
+		if len(rest) >= 2 && (rest[0] == "run" || rest[0] == "agent") {
+			for i := 1; i < len(rest); i++ {
+				if rest[i] == "--" && i+1 < len(rest) {
+					a.classifyArgs(rest[i+1:], sliceWords(rawRest, i+1), depth+1)
+					return
+				}
+			}
+		}
 	}
 
 	// Unwrap eval.
@@ -888,6 +897,12 @@ func (a *analyzer) classifyLeafCommand(base string, rest []string) {
 		case "push":
 			a.addFlag(FlagRemoteHost)
 			a.setLocality(LocalityRemote)
+			if isSafeOriginFeatureBranchPush(rest[:subIdx], subRest) {
+				// Non-force, non-delete push of an explicit non-main feature branch to `origin`
+				// is reversible on a review branch (Tier 2) so autonomous bots can open MRs for human review.
+				a.raiseTier(TierLocalDestructiveReversible)
+				return
+			}
 			a.raiseTier(TierIrreversibleRemote)
 			a.addIrrev("git_push")
 			if hasFlag(subRest, "--force") || hasFlag(subRest, "-f") || hasFlag(subRest, "--force-with-lease") {
@@ -1287,6 +1302,64 @@ func firstSystemctlSubcmd(rest []string) string {
 		return tok
 	}
 	return ""
+}
+
+var safePushBranchRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+
+func isSafeOriginFeatureBranchPush(globalOpts, args []string) bool {
+	// Reject git global config/URL overrides (-c, --config-env, --git-dir, --exec-path, --work-tree) that could redirect origin.
+	for _, opt := range globalOpts {
+		if opt == "-c" || (strings.HasPrefix(opt, "-c") && opt != "-C") ||
+			strings.HasPrefix(opt, "--config-env") || strings.HasPrefix(opt, "--git-dir") ||
+			strings.HasPrefix(opt, "--exec-path") || strings.HasPrefix(opt, "--work-tree") {
+			return false
+		}
+	}
+	var positional []string
+	for _, arg := range args {
+		if arg == "" {
+			return false
+		}
+		if strings.HasPrefix(arg, "-") {
+			switch arg {
+			case "-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--porcelain":
+				continue
+			default:
+				// Any other flag (-f, --force, --force-with-lease, --delete, -d, --all, --mirror, --tags, --prune, --no-verify, -o, --push-option, --receive-pack, --) fails closed to Tier 3.
+				return false
+			}
+		}
+		positional = append(positional, arg)
+	}
+	if len(positional) != 2 || positional[0] != "origin" {
+		return false
+	}
+	refspec := positional[1]
+	if strings.HasPrefix(refspec, "+") || strings.HasPrefix(refspec, ":") || strings.ContainsAny(refspec, "* \t\r\n") || strings.Contains(refspec, "..") || strings.Contains(refspec, "@{") {
+		return false
+	}
+	dst := refspec
+	if strings.Contains(refspec, ":") {
+		src, right, _ := strings.Cut(refspec, ":")
+		if src == "" || strings.HasPrefix(src, "+") || right == "" || strings.Contains(right, ":") {
+			return false
+		}
+		dst = right
+	}
+	if strings.HasPrefix(dst, "refs/") {
+		if !strings.HasPrefix(dst, "refs/heads/") {
+			return false
+		}
+		dst = strings.TrimPrefix(dst, "refs/heads/")
+	}
+	if dst == "" || strings.HasSuffix(dst, "/") || strings.HasSuffix(dst, ".lock") || strings.Contains(dst, "//") || !safePushBranchRe.MatchString(dst) {
+		return false
+	}
+	switch strings.ToLower(dst) {
+	case "main", "master", "head", "production", "prod", "release", "stable":
+		return false
+	}
+	return true
 }
 
 func skipGitGlobalOpts(rest []string) int {

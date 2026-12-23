@@ -23,6 +23,7 @@ var (
 	buildErr  error
 )
 
+// brokerBinary compiles the real coord-broker binary once per test process.
 func brokerBinary(t *testing.T) string {
 	t.Helper()
 	buildOnce.Do(func() {
@@ -112,6 +113,29 @@ func initTempGitRepo(t *testing.T) string {
 	return root
 }
 
+// initBareAndClone creates a bare origin remote and one working clone with an initial commit on main.
+func initBareAndClone(t *testing.T) (bareDir, workDir, initialSHA string) {
+	t.Helper()
+	root := t.TempDir()
+	bareDir = filepath.Join(root, "origin.git")
+	workDir = filepath.Join(root, "main")
+
+	runGit(t, "", "init", "--bare", "-b", "main", bareDir)
+	runGit(t, "", "clone", bareDir, workDir)
+	runGit(t, workDir, "checkout", "-B", "main")
+	if err := os.WriteFile(filepath.Join(workDir, "go.mod"), []byte("module example.com/qarepo\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("hello qa\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, workDir, "add", "-A")
+	runGit(t, workDir, "commit", "-m", "initial")
+	runGit(t, workDir, "push", "-u", "origin", "main")
+	initialSHA = runGit(t, workDir, "rev-parse", "HEAD")
+	return bareDir, workDir, initialSHA
+}
+
 func runCLI(ctx context.Context, bin string, env []string, stdin string, args ...string) (stdout, stderr string, exitCode int) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	if len(env) > 0 {
@@ -144,3 +168,15 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 }
 
 func waitTime() time.Time { return time.Now().UTC() }
+
+func waitForFile(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for file %s", path)
+}

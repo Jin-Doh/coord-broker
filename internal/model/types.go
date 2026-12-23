@@ -59,9 +59,10 @@ type SessionRecord struct {
 	ClaimedResources  []string         `json:"claimed_resources"`
 	DelegatedIssues   []DelegatedIssue `json:"delegated_issues"`
 	PendingExternal   *PendingExternal `json:"pending_external,omitempty"`
-	RunState          string           `json:"run_state,omitempty"`
-	LastActiveAt      *time.Time       `json:"last_active_at,omitempty"`
-	HostID            string           `json:"host_id,omitempty"`
+	RunState             string           `json:"run_state,omitempty"`
+	LastActiveAt         *time.Time       `json:"last_active_at,omitempty"`
+	ParentConversationID string           `json:"parent_conversation_id,omitempty"`
+	HostID               string           `json:"host_id,omitempty"`
 	ProjectID         string           `json:"project_id,omitempty"`
 	EnvironmentID     string           `json:"environment_id,omitempty"`
 	LineageID         string           `json:"lineage_id,omitempty"`
@@ -143,6 +144,22 @@ type ConflictInfo struct {
 	Severity           string   `json:"severity,omitempty"`
 	MergeConflictFiles []string `json:"merge_conflict_files,omitempty"`
 	MergeDetail        string   `json:"merge_detail,omitempty"`
+	Waived             bool     `json:"waived,omitempty"`
+	WaiverIDs          []string `json:"waiver_ids,omitempty"`
+}
+
+// PairPathWaiver grants a time-bounded, path-scoped overlap waiver between two sessions.
+type PairPathWaiver struct {
+	WaiverID   string     `json:"waiver_id"`
+	RepoRoot   string     `json:"repo_root"`
+	SessionA   string     `json:"session_a"`
+	SessionB   string     `json:"session_b"`
+	PathPrefix string     `json:"path_prefix"`
+	Reason     string     `json:"reason,omitempty"`
+	GrantedBy  string     `json:"granted_by,omitempty"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
 }
 
 // OverseerNote stores a one-line operator instruction injected on a session's next turn.
@@ -648,7 +665,7 @@ type ASTMergeResult struct {
 	Detail        string `json:"detail,omitempty"`
 }
 
-// HealingJob tracks a closed-loop self-healing lifecycle.
+// HealingJob tracks a closed-loop autonomous self-healing lifecycle (Axis 6).
 type HealingJob struct {
 	JobID            string          `json:"job_id"`
 	IncidentID       string          `json:"incident_id"`

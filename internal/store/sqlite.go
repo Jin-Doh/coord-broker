@@ -22,7 +22,7 @@ import (
 
 const (
 	timeLayout    = "2006-01-02T15:04:05.000000000Z"
-	schemaVersion = 2
+	schemaVersion = 6
 )
 
 // Sentinel errors returned by Store operations.
@@ -196,6 +196,9 @@ func initSchema(db *sql.DB) error {
 			pending_external_json TEXT NOT NULL DEFAULT '',
 			run_state TEXT NOT NULL DEFAULT '',
 			last_active_at TEXT NOT NULL DEFAULT '',
+			parent_conversation_id TEXT NOT NULL DEFAULT '',
+			not_found_strikes INTEGER NOT NULL DEFAULT 0,
+			last_not_found_at TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL,
 			heartbeat_at TEXT NOT NULL
 		);`,
@@ -591,6 +594,8 @@ func initSchema(db *sql.DB) error {
 			created_at TEXT NOT NULL,
 			resolved_at TEXT NOT NULL DEFAULT ''
 		);`,
+		`CREATE INDEX IF NOT EXISTS idx_decision_queue_status_repo_created ON decision_queue(status, repo_uid, created_at);`,
+		`CREATE INDEX IF NOT EXISTS idx_decision_queue_l3_lookup ON decision_queue(kind, status, session_id, diff_tree_hash);`,
 		`CREATE TABLE IF NOT EXISTS autonomy_budgets (
 			scope TEXT PRIMARY KEY,
 			auto_prs_hour INTEGER NOT NULL DEFAULT 0,
@@ -608,6 +613,142 @@ func initSchema(db *sql.DB) error {
 			value TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		);`,
+		// --- Native Traceknot Goal Contract & Proof-Carrying Verification Tables ---
+		`CREATE TABLE IF NOT EXISTS session_goals (
+			goal_id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			repo_root TEXT NOT NULL DEFAULT '',
+			worktree_path TEXT NOT NULL DEFAULT '',
+			branch TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL DEFAULT '',
+			assurance TEXT NOT NULL DEFAULT 'local',
+			state TEXT NOT NULL DEFAULT 'locked',
+			contract_hash TEXT NOT NULL,
+			basis_json TEXT NOT NULL DEFAULT '[]',
+			obligations_json TEXT NOT NULL DEFAULT '[]',
+			last_verdict TEXT NOT NULL DEFAULT 'INCOMPLETE',
+			last_snapshot_id TEXT NOT NULL DEFAULT '',
+			last_head_sha TEXT NOT NULL DEFAULT '',
+			last_run_id TEXT NOT NULL DEFAULT '',
+			last_verified_at TEXT NOT NULL DEFAULT '',
+			unlocked_by TEXT NOT NULL DEFAULT '',
+			unlock_reason TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_session_goals_session_state ON session_goals(session_id, state, updated_at DESC);`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_session_goals_one_locked ON session_goals(session_id) WHERE state = 'locked';`,
+		`CREATE INDEX IF NOT EXISTS idx_session_goals_repo_state ON session_goals(repo_root, state, updated_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS goal_verifications (
+			run_id TEXT PRIMARY KEY,
+			goal_id TEXT NOT NULL REFERENCES session_goals(goal_id) ON DELETE CASCADE,
+			session_id TEXT NOT NULL,
+			contract_hash TEXT NOT NULL,
+			snapshot_id TEXT NOT NULL,
+			head_sha TEXT NOT NULL DEFAULT '',
+			verified_worktree_path TEXT NOT NULL DEFAULT '',
+			verified_branch TEXT NOT NULL DEFAULT '',
+			worktree_clean INTEGER NOT NULL DEFAULT 0,
+			assurance TEXT NOT NULL DEFAULT 'local',
+			qa_verdict TEXT NOT NULL,
+			release_ready INTEGER NOT NULL DEFAULT 0,
+			observations_json TEXT NOT NULL DEFAULT '[]',
+			evaluations_json TEXT NOT NULL DEFAULT '[]',
+			outcomes_json TEXT NOT NULL DEFAULT '[]',
+			open_defect_ids_json TEXT NOT NULL DEFAULT '[]',
+			accepted_risk_ids_json TEXT NOT NULL DEFAULT '[]',
+			rationale TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_goal_verifications_goal ON goal_verifications(goal_id, created_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS goal_defects (
+			defect_id TEXT PRIMARY KEY,
+			goal_id TEXT NOT NULL REFERENCES session_goals(goal_id) ON DELETE CASCADE,
+			snapshot_id TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL,
+			basis_ids_json TEXT NOT NULL DEFAULT '[]',
+			obligation_id TEXT NOT NULL DEFAULT '',
+			evidence_id TEXT NOT NULL DEFAULT '',
+			expected TEXT NOT NULL DEFAULT '',
+			actual TEXT NOT NULL DEFAULT '',
+			severity TEXT NOT NULL DEFAULT 'S2',
+			priority TEXT NOT NULL DEFAULT 'P1',
+			status TEXT NOT NULL DEFAULT 'NEW',
+			owner TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_goal_defects_goal_status ON goal_defects(goal_id, status);`,
+		`CREATE TABLE IF NOT EXISTS goal_risk_acceptances (
+			acceptance_id TEXT PRIMARY KEY,
+			goal_id TEXT NOT NULL REFERENCES session_goals(goal_id) ON DELETE CASCADE,
+			target_id TEXT NOT NULL,
+			approved_by TEXT NOT NULL,
+			reason TEXT NOT NULL,
+			mitigation TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_goal_risk_acc_goal ON goal_risk_acceptances(goal_id);`,
+		`CREATE TABLE IF NOT EXISTS goal_external_evidence (
+			evidence_id TEXT PRIMARY KEY,
+			goal_id TEXT NOT NULL REFERENCES session_goals(goal_id) ON DELETE CASCADE,
+			obligation_id TEXT NOT NULL,
+			snapshot_id TEXT NOT NULL,
+			producer_kind TEXT NOT NULL,
+			producer_identity TEXT NOT NULL,
+			independence TEXT NOT NULL,
+			exec_kind TEXT NOT NULL,
+			exec_identity TEXT NOT NULL,
+			exit_status TEXT NOT NULL,
+			verdict TEXT NOT NULL,
+			summary TEXT NOT NULL,
+			artifacts_json TEXT NOT NULL DEFAULT '[]',
+			content_hash TEXT NOT NULL DEFAULT '',
+			observed_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_goal_ext_ev_goal ON goal_external_evidence(goal_id, obligation_id, observed_at DESC);`,
+		// --- Official agentapi Auto-Wake Transactional Outbox & Opt-Out Preferences ---
+		`CREATE TABLE IF NOT EXISTS wakeup_events (
+			event_id TEXT PRIMARY KEY,
+			thread_id TEXT NOT NULL,
+			round INTEGER NOT NULL,
+			repo_root TEXT NOT NULL DEFAULT '',
+			sender_session TEXT NOT NULL,
+			recipient_session TEXT NOT NULL,
+			intent TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			message TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL,
+			skip_reason TEXT NOT NULL DEFAULT '',
+			error_text TEXT NOT NULL DEFAULT '',
+			attempt_count INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL,
+			dispatched_at TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL,
+			UNIQUE(thread_id, round, recipient_session)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_wakeup_events_status ON wakeup_events(status, created_at);`,
+		`CREATE INDEX IF NOT EXISTS idx_wakeup_events_recipient ON wakeup_events(recipient_session, status, dispatched_at);`,
+		`CREATE TABLE IF NOT EXISTS wakeup_prefs (
+			session_id TEXT PRIMARY KEY,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			reason TEXT NOT NULL DEFAULT '',
+			updated_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS pair_path_waivers (
+			waiver_id TEXT PRIMARY KEY,
+			repo_root TEXT NOT NULL,
+			session_a TEXT NOT NULL,
+			session_b TEXT NOT NULL,
+			path_prefix TEXT NOT NULL,
+			reason TEXT NOT NULL DEFAULT '',
+			granted_by TEXT NOT NULL DEFAULT 'control-room',
+			expires_at TEXT NOT NULL,
+			revoked_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_pair_path_waivers_lookup ON pair_path_waivers(repo_root, session_a, session_b, expires_at);`,
 	}
 
 	for _, stmt := range stmts {
@@ -629,17 +770,23 @@ func initSchema(db *sql.DB) error {
 		{"sessions.lineage_id", `ALTER TABLE sessions ADD COLUMN lineage_id TEXT NOT NULL DEFAULT ''`},
 		{"sessions.generation", `ALTER TABLE sessions ADD COLUMN generation INTEGER NOT NULL DEFAULT 0`},
 		{"sessions.t0_dirty_unverified", `ALTER TABLE sessions ADD COLUMN t0_dirty_unverified INTEGER NOT NULL DEFAULT 0`},
+		{"sessions.parent_conversation_id", `ALTER TABLE sessions ADD COLUMN parent_conversation_id TEXT NOT NULL DEFAULT ''`},
+		{"sessions.not_found_strikes", `ALTER TABLE sessions ADD COLUMN not_found_strikes INTEGER NOT NULL DEFAULT 0`},
+		{"sessions.last_not_found_at", `ALTER TABLE sessions ADD COLUMN last_not_found_at TEXT NOT NULL DEFAULT ''`},
 		{"resource_locks.scope", `ALTER TABLE resource_locks ADD COLUMN scope TEXT NOT NULL DEFAULT 'local'`},
 		{"resource_locks.fencing_epoch", `ALTER TABLE resource_locks ADD COLUMN fencing_epoch INTEGER NOT NULL DEFAULT 0`},
+		{"session_goals.worktree_path", `ALTER TABLE session_goals ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''`},
+		{"goal_verifications.verified_worktree_path", `ALTER TABLE goal_verifications ADD COLUMN verified_worktree_path TEXT NOT NULL DEFAULT ''`},
+		{"goal_verifications.verified_branch", `ALTER TABLE goal_verifications ADD COLUMN verified_branch TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, m := range migrations {
-		if _, err := db.Exec(m.stmt); err != nil {
+		if err := execWithBusyRetry(db, m.stmt, 20); err != nil {
 			if !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
 				return fmt.Errorf("migrate %s: %w", m.name, err)
 			}
 		}
 	}
-	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
+	if err := execWithBusyRetry(db, fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion), 20); err != nil {
 		return fmt.Errorf("set schema user_version: %w", err)
 	}
 	return nil
@@ -647,6 +794,21 @@ func initSchema(db *sql.DB) error {
 
 func formatTime(t time.Time) string {
 	return t.UTC().Format(timeLayout)
+}
+
+func canonicalPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err == nil {
+		p = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	return filepath.Clean(p)
 }
 
 func parseTime(s string) (time.Time, error) {
@@ -668,6 +830,11 @@ func isBusyErr(err error) bool {
 	return strings.Contains(msg, "SQLITE_BUSY") ||
 		strings.Contains(msg, "SQLITE_LOCKED") ||
 		strings.Contains(msg, "database is locked")
+}
+
+// WithImmediateTx executes fn inside a BEGIN IMMEDIATE SQLite transaction with retry on SQLITE_BUSY.
+func (s *Store) WithImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
+	return s.withImmediateTx(ctx, fn)
 }
 
 // withImmediateTx executes fn inside a BEGIN IMMEDIATE SQLite transaction with retry on busy.
@@ -774,6 +941,7 @@ func scanSession(row interface{ Scan(...any) error }) (model.SessionRecord, erro
 		&pendingStr,
 		&runStateStr,
 		&lastActiveStr,
+		&rec.ParentConversationID,
 		&updatedStr,
 		&heartbeatStr,
 	); err != nil {
@@ -834,7 +1002,7 @@ func scanSession(row interface{ Scan(...any) error }) (model.SessionRecord, erro
 	return rec, nil
 }
 
-const sessionSelectCols = `session_id, repo_root, worktree_path, branch, title, base_commit_sha, behind_main, status, summary, claimed_paths_json, touched_paths_json, claimed_resources_json, delegated_issues_json, pending_external_json, run_state, last_active_at, updated_at, heartbeat_at`
+const sessionSelectCols = `session_id, repo_root, worktree_path, branch, title, base_commit_sha, behind_main, status, summary, claimed_paths_json, touched_paths_json, claimed_resources_json, delegated_issues_json, pending_external_json, run_state, last_active_at, parent_conversation_id, updated_at, heartbeat_at`
 
 func getSessionLocked(ctx context.Context, conn *sql.Conn, sessionID string) (model.SessionRecord, error) {
 	row := conn.QueryRowContext(ctx, `SELECT `+sessionSelectCols+` FROM sessions WHERE session_id = ?`, sessionID)
@@ -890,8 +1058,8 @@ func (s *Store) UpsertSession(rec model.SessionRecord) (model.SessionRecord, err
 			INSERT INTO sessions (
 				session_id, repo_root, worktree_path, branch, title, base_commit_sha,
 				behind_main, status, summary, claimed_paths_json, claimed_resources_json,
-				delegated_issues_json, pending_external_json, updated_at, heartbeat_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				delegated_issues_json, pending_external_json, parent_conversation_id, updated_at, heartbeat_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(session_id) DO UPDATE SET
 				repo_root = excluded.repo_root,
 				worktree_path = excluded.worktree_path,
@@ -911,6 +1079,10 @@ func (s *Store) UpsertSession(rec model.SessionRecord) (model.SessionRecord, err
 					WHEN excluded.pending_external_json != '' THEN excluded.pending_external_json
 					ELSE sessions.pending_external_json
 				END,
+				parent_conversation_id = CASE
+					WHEN excluded.parent_conversation_id != '' THEN excluded.parent_conversation_id
+					ELSE sessions.parent_conversation_id
+				END,
 				updated_at = excluded.updated_at,
 				heartbeat_at = excluded.heartbeat_at`,
 			rec.SessionID,
@@ -926,6 +1098,7 @@ func (s *Store) UpsertSession(rec model.SessionRecord) (model.SessionRecord, err
 			resJSON,
 			issuesJSON,
 			pendingJSON,
+			strings.TrimSpace(rec.ParentConversationID),
 			nowStr,
 			nowStr,
 		)
@@ -1084,6 +1257,34 @@ func (s *Store) TouchHeartbeat(sessionID, repoRoot, worktreePath, branch, headSH
 			return err
 		}
 
+		exRepo := canonicalPath(existing.RepoRoot)
+		inRepo := canonicalPath(repoRoot)
+		exWT := canonicalPath(existing.WorktreePath)
+		inWT := canonicalPath(worktreePath)
+
+		preserveLinkedWT := false
+		if exWT != "" && exRepo != "" && exWT != exRepo {
+			sameRepo := inRepo == "" || inRepo == exRepo
+			incomingIsMain := inWT == "" || (inRepo != "" && inWT == inRepo) || inWT == exRepo
+			if sameRepo && incomingIsMain && exWT != inWT {
+				if _, statErr := os.Stat(existing.WorktreePath); statErr == nil {
+					preserveLinkedWT = true
+				}
+			}
+		}
+
+		if preserveLinkedWT {
+			_, err = conn.ExecContext(ctx,
+				`UPDATE sessions SET heartbeat_at = ? WHERE session_id = ?`,
+				nowStr, sessionID,
+			)
+			if err != nil {
+				return fmt.Errorf("touch heartbeat %s: %w", sessionID, err)
+			}
+			rec, err = getSessionLocked(ctx, conn, sessionID)
+			return err
+		}
+
 		newRepo := existing.RepoRoot
 		if repoRoot != "" {
 			newRepo = repoRoot
@@ -1093,7 +1294,11 @@ func (s *Store) TouchHeartbeat(sessionID, repoRoot, worktreePath, branch, headSH
 			newWT = worktreePath
 		}
 		newBranch := existing.Branch
+		branchSwitched := false
 		if branch != "" {
+			if existing.Branch != "" && existing.Branch != branch {
+				branchSwitched = true
+			}
 			newBranch = branch
 		}
 		newSHA := existing.BaseCommitSHA
@@ -1105,12 +1310,24 @@ func (s *Store) TouchHeartbeat(sessionID, repoRoot, worktreePath, branch, headSH
 			newBehind = behindMain
 		}
 
-		_, err = conn.ExecContext(ctx, `
-			UPDATE sessions
-			SET repo_root = ?, worktree_path = ?, branch = ?, base_commit_sha = ?, behind_main = ?, heartbeat_at = ?
-			WHERE session_id = ?`,
-			newRepo, newWT, newBranch, newSHA, newBehind, nowStr, sessionID,
-		)
+		if branchSwitched {
+			// Reset historical touched_paths on branch switch so already-merged files do not
+			// permanently block sibling sessions in Option A conflict checks.
+			_, err = conn.ExecContext(ctx, `
+				UPDATE sessions
+				SET repo_root = ?, worktree_path = ?, branch = ?, base_commit_sha = ?, behind_main = ?,
+				    touched_paths_json = '[]', heartbeat_at = ?
+				WHERE session_id = ?`,
+				newRepo, newWT, newBranch, newSHA, newBehind, nowStr, sessionID,
+			)
+		} else {
+			_, err = conn.ExecContext(ctx, `
+				UPDATE sessions
+				SET repo_root = ?, worktree_path = ?, branch = ?, base_commit_sha = ?, behind_main = ?, heartbeat_at = ?
+				WHERE session_id = ?`,
+				newRepo, newWT, newBranch, newSHA, newBehind, nowStr, sessionID,
+			)
+		}
 		if err != nil {
 			return fmt.Errorf("touch heartbeat %s: %w", sessionID, err)
 		}
@@ -1138,6 +1355,24 @@ func (s *Store) SetSessionTitle(sessionID, title string) error {
 	return nil
 }
 
+// SetSessionParent records the parent Antigravity conversation ID for sessionID.
+func (s *Store) SetSessionParent(sessionID, parentID string) error {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return errors.New("session_id is required")
+	}
+	ctx := context.Background()
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE sessions SET parent_conversation_id = ? WHERE session_id = ?`,
+			strings.TrimSpace(parentID), sid,
+		); err != nil {
+			return fmt.Errorf("set session parent %s: %w", sid, err)
+		}
+		return nil
+	})
+}
+
 const maxTouchedPaths = 200
 
 func normalizeTouchedPath(p string) string {
@@ -1155,7 +1390,8 @@ func normalizeTouchedPath(p string) string {
 }
 
 // RecordTouchedPath records an auto-observed file edit path for sessionID,
-// refreshes heartbeat_at and git metadata, and promotes analyzing/done sessions to implementing.
+// refreshes heartbeat_at and git metadata, and promotes analyzing sessions to implementing.
+// Sessions already marked done are never silently resurrected; explicit UpsertSession is required.
 func (s *Store) RecordTouchedPath(sessionID, repoRoot, worktreePath, branch, headSHA string, behindMain int, relPath string) error {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -1195,17 +1431,23 @@ func (s *Store) RecordTouchedPath(sessionID, repoRoot, worktreePath, branch, hea
 		if err != nil {
 			return err
 		}
+		if existing.Status == model.StatusDone {
+			return nil
+		}
 
+		branchSwitched := branch != "" && existing.Branch != "" && existing.Branch != branch
 		set := make(map[string]struct{}, len(existing.TouchedPaths)+1)
 		merged := make([]string, 0, len(existing.TouchedPaths)+1)
-		for _, p := range existing.TouchedPaths {
-			np := normalizeTouchedPath(p)
-			if np == "" {
-				continue
-			}
-			if _, ok := set[np]; !ok {
-				set[np] = struct{}{}
-				merged = append(merged, np)
+		if !branchSwitched {
+			for _, p := range existing.TouchedPaths {
+				np := normalizeTouchedPath(p)
+				if np == "" {
+					continue
+				}
+				if _, ok := set[np]; !ok {
+					set[np] = struct{}{}
+					merged = append(merged, np)
+				}
 			}
 		}
 		if _, ok := set[normPath]; !ok {
@@ -1242,7 +1484,7 @@ func (s *Store) RecordTouchedPath(sessionID, repoRoot, worktreePath, branch, hea
 			newBehind = behindMain
 		}
 		newStatus := existing.Status
-		if newStatus == "" || newStatus == model.StatusAnalyzing || newStatus == model.StatusDone {
+		if newStatus == "" || newStatus == model.StatusAnalyzing {
 			newStatus = model.StatusImplementing
 		}
 
@@ -1295,14 +1537,113 @@ func (s *Store) UpdateSessionRuntimeState(sessionID, title, runState string, las
 	return nil
 }
 
-// PruneStaleSessions marks idle, unclaimed analyzing sessions older than staleAfter as done.
+// AncientPendingExternalTTL is the age threshold after which an idle session's
+// pending_external marker is treated as stale/abandoned and cleared during pruning.
+const AncientPendingExternalTTL = 12 * time.Hour
+
+// RecordNotFoundStrike persists a 404 strike for sessionID in SQLite.
+// Subsequent strikes are counted only once minSpacing has elapsed since last_not_found_at
+// (when minSpacing > 0) so brief LS restart bursts do not cause premature pruning.
+func (s *Store) RecordNotFoundStrike(sessionID string, now time.Time, strikeLimit int, minSpacing time.Duration) (shouldPrune bool, strikes int, err error) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return false, 0, errors.New("session_id is required")
+	}
+	if strikeLimit <= 0 {
+		strikeLimit = 3
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := formatTime(now)
+	ctx := context.Background()
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var (
+			curStrikes int
+			lastStr    string
+		)
+		rowErr := conn.QueryRowContext(ctx,
+			`SELECT not_found_strikes, last_not_found_at FROM sessions WHERE session_id = ?`,
+			sid,
+		).Scan(&curStrikes, &lastStr)
+		if errors.Is(rowErr, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if rowErr != nil {
+			return fmt.Errorf("read not_found_strikes for %s: %w", sid, rowErr)
+		}
+
+		if curStrikes > 0 && minSpacing > 0 && strings.TrimSpace(lastStr) != "" {
+			if lastAt, pErr := parseTime(lastStr); pErr == nil && now.Sub(lastAt) < minSpacing {
+				strikes = curStrikes
+				shouldPrune = curStrikes >= strikeLimit
+				return nil
+			}
+		}
+
+		curStrikes++
+		if _, uErr := conn.ExecContext(ctx,
+			`UPDATE sessions SET not_found_strikes = ?, last_not_found_at = ? WHERE session_id = ?`,
+			curStrikes, nowStr, sid,
+		); uErr != nil {
+			return fmt.Errorf("update not_found_strikes for %s: %w", sid, uErr)
+		}
+		strikes = curStrikes
+		shouldPrune = curStrikes >= strikeLimit
+		return nil
+	})
+	return shouldPrune, strikes, err
+}
+
+// ClearNotFoundStrike resets persisted 404 strikes for sessionID.
+func (s *Store) ClearNotFoundStrike(sessionID string) error {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return nil
+	}
+	var (
+		curStrikes int
+		lastStr    string
+	)
+	if err := s.db.QueryRow(
+		`SELECT not_found_strikes, last_not_found_at FROM sessions WHERE session_id = ?`,
+		sid,
+	).Scan(&curStrikes, &lastStr); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("check not_found_strikes for %s: %w", sid, err)
+	}
+	if curStrikes == 0 && lastStr == "" {
+		return nil
+	}
+	ctx := context.Background()
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE sessions SET not_found_strikes = 0, last_not_found_at = '' WHERE session_id = ?`,
+			sid,
+		); err != nil {
+			return fmt.Errorf("clear not_found_strikes for %s: %w", sid, err)
+		}
+		return nil
+	})
+}
+
+// PruneStaleSessions marks idle, unclaimed analyzing sessions older than staleAfter
+// and long-idle blocked sessions (>= 2*staleAfter) as done, clearing ancient pending_external (> 12h).
 // Sessions holding active resource locks or participating in open coordination threads are skipped.
 func (s *Store) PruneStaleSessions(staleAfter time.Duration) (int, error) {
+	return s.PruneStaleSessionsWithOptions(staleAfter, false)
+}
+
+// PruneStaleSessionsWithOptions prunes stale analyzing sessions (>= staleAfter),
+// stale blocked sessions (>= 2*staleAfter, or >= staleAfter when includeBlocked is true),
+// and clears ancient pending_external markers (> 12h) on idle sessions.
+func (s *Store) PruneStaleSessionsWithOptions(staleAfter time.Duration, includeBlocked bool) (int, error) {
 	if staleAfter <= 0 {
 		return 0, nil
 	}
 	now := time.Now().UTC()
-	cutoffStr := formatTime(now.Add(-staleAfter))
 	nowStr := formatTime(now)
 	ctx := context.Background()
 	var pruned int
@@ -1313,24 +1654,138 @@ func (s *Store) PruneStaleSessions(staleAfter time.Duration) (int, error) {
 		if err := purgeExpiredLocksLocked(ctx, conn, now); err != nil {
 			return err
 		}
-		res, err := conn.ExecContext(ctx, `
-			UPDATE sessions
-			SET status = ?, pending_external_json = '', updated_at = ?
-			WHERE status = ?
-			  AND claimed_paths_json = '[]'
-			  AND claimed_resources_json = '[]'
-			  AND pending_external_json = ''
-			  AND heartbeat_at < ?
-			  AND session_id NOT IN (SELECT owner_session FROM resource_locks)
-			  AND session_id NOT IN (SELECT initiator_session FROM coord_threads WHERE status = ?)
-			  AND session_id NOT IN (SELECT target_session FROM coord_threads WHERE status = ?)`,
-			model.StatusDone, nowStr, model.StatusAnalyzing, cutoffStr, model.ThreadOpen, model.ThreadOpen,
+
+		lockedOwners := make(map[string]struct{})
+		lockRows, err := conn.QueryContext(ctx, `SELECT owner_session FROM resource_locks`)
+		if err != nil {
+			return fmt.Errorf("list lock owners for prune: %w", err)
+		}
+		for lockRows.Next() {
+			var owner string
+			if err := lockRows.Scan(&owner); err != nil {
+				_ = lockRows.Close()
+				return err
+			}
+			lockedOwners[owner] = struct{}{}
+		}
+		if err := lockRows.Close(); err != nil {
+			return err
+		}
+		if err := lockRows.Err(); err != nil {
+			return err
+		}
+
+		openParticipants := make(map[string]struct{})
+		thrRows, err := conn.QueryContext(ctx,
+			`SELECT initiator_session, target_session FROM coord_threads WHERE status = ?`,
+			model.ThreadOpen,
 		)
 		if err != nil {
-			return fmt.Errorf("prune stale sessions: %w", err)
+			return fmt.Errorf("list open thread participants for prune: %w", err)
 		}
-		n, _ := res.RowsAffected()
-		pruned = int(n)
+		for thrRows.Next() {
+			var initS, targS string
+			if err := thrRows.Scan(&initS, &targS); err != nil {
+				_ = thrRows.Close()
+				return err
+			}
+			openParticipants[initS] = struct{}{}
+			openParticipants[targS] = struct{}{}
+		}
+		if err := thrRows.Close(); err != nil {
+			return err
+		}
+		if err := thrRows.Err(); err != nil {
+			return err
+		}
+
+		sessRows, err := conn.QueryContext(ctx,
+			`SELECT `+sessionSelectCols+` FROM sessions WHERE status != ?`,
+			model.StatusDone,
+		)
+		if err != nil {
+			return fmt.Errorf("list active sessions for prune: %w", err)
+		}
+		var active []model.SessionRecord
+		for sessRows.Next() {
+			rec, scanErr := scanSession(sessRows)
+			if scanErr != nil {
+				_ = sessRows.Close()
+				return scanErr
+			}
+			active = append(active, rec)
+		}
+		if err := sessRows.Close(); err != nil {
+			return err
+		}
+		if err := sessRows.Err(); err != nil {
+			return err
+		}
+
+		blockedThreshold := 2 * staleAfter
+		if includeBlocked {
+			blockedThreshold = staleAfter
+		}
+
+		for _, sess := range active {
+			lastAct := sess.HeartbeatAt
+			if sess.LastActiveAt != nil && sess.LastActiveAt.After(lastAct) {
+				lastAct = *sess.LastActiveAt
+			}
+			if lastAct.IsZero() {
+				lastAct = sess.UpdatedAt
+			}
+			idle := now.Sub(lastAct)
+
+			hasPending := sess.PendingExternal != nil
+			if hasPending {
+				pStart := sess.PendingExternal.StartedAt
+				if pStart.IsZero() {
+					pStart = sess.HeartbeatAt
+				}
+				if now.Sub(pStart) >= AncientPendingExternalTTL && idle >= staleAfter {
+					if _, uErr := conn.ExecContext(ctx,
+						`UPDATE sessions SET pending_external_json = '', updated_at = ? WHERE session_id = ?`,
+						nowStr, sess.SessionID,
+					); uErr != nil {
+						return fmt.Errorf("clear ancient pending_external %s: %w", sess.SessionID, uErr)
+					}
+					hasPending = false
+				}
+			}
+
+			if hasPending {
+				continue
+			}
+			if _, holdsLock := lockedOwners[sess.SessionID]; holdsLock {
+				continue
+			}
+			if _, inOpenThread := openParticipants[sess.SessionID]; inOpenThread {
+				continue
+			}
+			if sess.RunState == "RUN_STATE_RUNNING" && idle < 2*staleAfter {
+				continue
+			}
+
+			shouldPrune := false
+			switch sess.Status {
+			case model.StatusAnalyzing:
+				if len(sess.ClaimedPaths) == 0 && len(sess.ClaimedResources) == 0 && len(sess.TouchedPaths) == 0 && idle >= staleAfter {
+					shouldPrune = true
+				}
+			case model.StatusBlocked:
+				if idle >= blockedThreshold {
+					shouldPrune = true
+				}
+			}
+
+			if shouldPrune {
+				if _, err := markSessionDoneLocked(ctx, conn, sess.SessionID, now); err != nil {
+					return err
+				}
+				pruned++
+			}
+		}
 		return nil
 	})
 	return pruned, err
@@ -1477,7 +1932,88 @@ func (s *Store) ReleaseResourceLock(repoRoot, resource, ownerSession string) err
 	})
 }
 
-// MarkSessionDone transitions a session to status="done" and clears pending_external.
+func markSessionDoneLocked(ctx context.Context, conn *sql.Conn, sessionID string, now time.Time) (model.SessionRecord, error) {
+	nowStr := formatTime(now)
+	res, err := conn.ExecContext(ctx, `
+		UPDATE sessions
+		SET status = ?,
+		    pending_external_json = '',
+		    claimed_paths_json = '[]',
+		    touched_paths_json = '[]',
+		    claimed_resources_json = '[]',
+		    not_found_strikes = 0,
+		    last_not_found_at = '',
+		    updated_at = ?
+		WHERE session_id = ?`,
+		model.StatusDone, nowStr, sessionID,
+	)
+	if err != nil {
+		return model.SessionRecord{}, fmt.Errorf("mark session done %q: %w", sessionID, err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return model.SessionRecord{}, ErrNotFound
+	}
+
+	if _, err := conn.ExecContext(ctx, `DELETE FROM resource_locks WHERE owner_session = ?`, sessionID); err != nil {
+		return model.SessionRecord{}, fmt.Errorf("clear resource_locks for done session %q: %w", sessionID, err)
+	}
+
+	rows, err := conn.QueryContext(ctx,
+		`SELECT `+threadSelectCols+` FROM coord_threads
+		 WHERE status = ? AND (initiator_session = ? OR target_session = ?)`,
+		model.ThreadOpen, sessionID, sessionID,
+	)
+	if err != nil {
+		return model.SessionRecord{}, fmt.Errorf("list open threads for done session %q: %w", sessionID, err)
+	}
+	var openThreads []threadRow
+	for rows.Next() {
+		tr, scanErr := scanThreadRow(rows)
+		if scanErr != nil {
+			_ = rows.Close()
+			return model.SessionRecord{}, scanErr
+		}
+		openThreads = append(openThreads, tr)
+	}
+	if err := rows.Close(); err != nil {
+		return model.SessionRecord{}, err
+	}
+	if err := rows.Err(); err != nil {
+		return model.SessionRecord{}, err
+	}
+
+	for _, tr := range openThreads {
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE coord_threads SET status = ?, updated_at = ? WHERE thread_id = ?`,
+			model.ThreadExpired, nowStr, tr.thread.ThreadID,
+		); err != nil {
+			return model.SessionRecord{}, fmt.Errorf("expire thread %s for done session %q: %w", tr.thread.ThreadID, sessionID, err)
+		}
+	}
+	skipSelf := map[string]bool{sessionID: true}
+	for _, tr := range openThreads {
+		if err := restoreSessionsLocked(ctx, conn, tr, skipSelf, now); err != nil {
+			return model.SessionRecord{}, err
+		}
+	}
+
+	if _, err := conn.ExecContext(ctx, `
+		UPDATE decision_queue
+		SET status = 'expired', note = 'session done', resolved_at = ?
+		WHERE kind = 'L3_MUTATION_APPROVAL'
+		  AND session_id = ?
+		  AND status IN ('pending', 'approved')`,
+		nowStr, sessionID,
+	); err != nil {
+		return model.SessionRecord{}, fmt.Errorf("expire L3 decisions for done session %q: %w", sessionID, err)
+	}
+
+	return getSessionLocked(ctx, conn, sessionID)
+}
+
+// MarkSessionDone atomically transitions a session to status="done" and clears its claims,
+// pending_external, resource locks, open coordination threads, and pending/approved L3 decisions.
 func (s *Store) MarkSessionDone(sessionID string) (model.SessionRecord, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -1487,18 +2023,8 @@ func (s *Store) MarkSessionDone(sessionID string) (model.SessionRecord, error) {
 	ctx := context.Background()
 	var out model.SessionRecord
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx,
-			`UPDATE sessions SET status = ?, pending_external_json = '', updated_at = ? WHERE session_id = ?`,
-			model.StatusDone, formatTime(now), sessionID,
-		)
-		if err != nil {
-			return fmt.Errorf("mark session done %q: %w", sessionID, err)
-		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			return ErrNotFound
-		}
-		out, err = getSessionLocked(ctx, conn, sessionID)
+		var err error
+		out, err = markSessionDoneLocked(ctx, conn, sessionID, now)
 		return err
 	})
 	if err != nil {

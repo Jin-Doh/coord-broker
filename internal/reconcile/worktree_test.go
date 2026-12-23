@@ -2,11 +2,13 @@ package reconcile
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/Jin-Doh/coord-broker/internal/model"
 	"github.com/Jin-Doh/coord-broker/internal/store"
@@ -435,5 +437,129 @@ func TestMergeProbeZeroPollutionAndSeverity(t *testing.T) {
 	}
 	if gotConf == nil || gotConf.Severity != model.ConflictSeverityClean || len(gotConf.MergeConflictFiles) != 0 {
 		t.Fatalf("expected clean_merge with 0 conflict files, got %+v", gotConf)
+	}
+}
+
+func TestInspectRepoSkipsStalledAgreedAndWaivedConflicts(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	mainDir := filepath.Join(tmp, "main")
+	wtA := filepath.Join(tmp, "wt-a")
+	wtB := filepath.Join(tmp, "wt-b")
+	wtStalled := filepath.Join(tmp, "wt-stalled")
+	if err := os.MkdirAll(mainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, mainDir, "init", "-b", "main")
+	writeFile(t, filepath.Join(mainDir, "a.go"), "package p\n")
+	writeFile(t, filepath.Join(mainDir, "b.go"), "package p\n")
+	mustGit(t, mainDir, "add", ".")
+	mustGit(t, mainDir, "commit", "-m", "init")
+	mustGit(t, mainDir, "worktree", "add", "-b", "fa", wtA)
+	mustGit(t, mainDir, "worktree", "add", "-b", "fb", wtB)
+	mustGit(t, mainDir, "worktree", "add", "-b", "fs", wtStalled)
+
+	canonMain := evalPath(t, mainDir)
+	canonA := evalPath(t, wtA)
+	canonB := evalPath(t, wtB)
+	canonS := evalPath(t, wtStalled)
+
+	st, err := store.Open(filepath.Join(tmp, "waive.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	for _, rec := range []model.SessionRecord{
+		{SessionID: "s-a", RepoRoot: canonMain, WorktreePath: canonA, Branch: "fa", Status: model.StatusImplementing, ClaimedPaths: []string{"a.go", "b.go"}},
+		{SessionID: "s-b", RepoRoot: canonMain, WorktreePath: canonB, Branch: "fb", Status: model.StatusImplementing, ClaimedPaths: []string{"a.go", "b.go"}},
+		{SessionID: "s-stalled", RepoRoot: canonMain, WorktreePath: canonS, Branch: "fs", Status: model.StatusImplementing, ClaimedPaths: []string{"a.go", "b.go"}},
+	} {
+		if _, err := st.UpsertSession(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Mark s-stalled as 2h idle (stalled).
+	twoHoursAgo := time.Now().UTC().Add(-2 * time.Hour).Format("2006-01-02T15:04:05.000000000Z")
+	if _, err := st.DB().Exec(`UPDATE sessions SET heartbeat_at = ?, run_state = 'RUN_STATE_IDLE' WHERE session_id = 's-stalled'`, twoHoursAgo); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Stalled sibling must not generate conflicts; s-a and s-b conflict on [a.go, b.go].
+	rec1, _, err := InspectRepo(ctx, st, canonMain, false)
+	if err != nil {
+		t.Fatalf("InspectRepo(1): %v", err)
+	}
+	byID := map[string]model.ReconciledSession{}
+	for _, rs := range rec1 {
+		byID[rs.Session.SessionID] = rs
+	}
+	if !byID["s-stalled"].Stalled || len(byID["s-stalled"].Conflicts) != 0 {
+		t.Fatalf("expected s-stalled stalled with 0 conflicts, got %+v", byID["s-stalled"])
+	}
+	if len(byID["s-a"].Conflicts) != 1 || !reflect.DeepEqual(byID["s-a"].Conflicts[0].OverlapPaths, []string{"a.go", "b.go"}) {
+		t.Fatalf("expected s-a conflict with s-b on [a.go, b.go], got %+v", byID["s-a"].Conflicts)
+	}
+
+	// 2. Partial pair path waiver on a.go leaves only b.go and records waiver_ids.
+	wA, err := st.CreatePairPathWaiver(canonMain, "s-a", "s-b", "a.go", "allow a.go", "op", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec2, _, err := InspectRepo(ctx, st, canonMain, false)
+	if err != nil {
+		t.Fatalf("InspectRepo(2): %v", err)
+	}
+	for _, rs := range rec2 {
+		if rs.Session.SessionID == "s-a" {
+			if len(rs.Conflicts) != 1 || !reflect.DeepEqual(rs.Conflicts[0].OverlapPaths, []string{"b.go"}) || !reflect.DeepEqual(rs.Conflicts[0].WaiverIDs, []string{wA.WaiverID}) {
+				t.Fatalf("expected partial waiver leaving [b.go] with waiver %s, got %+v", wA.WaiverID, rs.Conflicts)
+			}
+		}
+	}
+
+	// 3. Waiving b.go as well clears the conflict completely.
+	wB, err := st.CreatePairPathWaiver(canonMain, "s-b", "s-a", "b.go", "allow b.go", "op", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec3, _, err := InspectRepo(ctx, st, canonMain, false)
+	if err != nil {
+		t.Fatalf("InspectRepo(3): %v", err)
+	}
+	for _, rs := range rec3 {
+		if len(rs.Conflicts) != 0 {
+			t.Fatalf("expected 0 conflicts when all paths waived, got %s -> %+v", rs.Session.SessionID, rs.Conflicts)
+		}
+	}
+
+	// 4. Revoke both waivers -> conflict returns; then agree thread -> conflict clears again.
+	if err := st.RevokePairPathWaiver(wA.WaiverID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokePairPathWaiver(wB.WaiverID); err != nil {
+		t.Fatal(err)
+	}
+	th, err := st.OpenOrAdvanceCoordination(store.CoordRequest{
+		RepoRoot:         canonMain,
+		InitiatorSession: "s-a",
+		TargetSession:    "s-b",
+		Intent:           "sync",
+		Payload:          json.RawMessage(`{}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.OperatorResolveThread(th.Thread.ThreadID, model.ThreadAgreed, "approved", nil); err != nil {
+		t.Fatal(err)
+	}
+	rec4, _, err := InspectRepo(ctx, st, canonMain, false)
+	if err != nil {
+		t.Fatalf("InspectRepo(4): %v", err)
+	}
+	for _, rs := range rec4 {
+		if len(rs.Conflicts) != 0 {
+			t.Fatalf("expected 0 conflicts after agreed coordination, got %s -> %+v", rs.Session.SessionID, rs.Conflicts)
+		}
 	}
 }

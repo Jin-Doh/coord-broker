@@ -374,14 +374,19 @@ func InspectRepo(ctx context.Context, st *store.Store, repoRoot string, includeD
 		reconciled = append(reconciled, rs)
 	}
 
-	// Detect pairwise conflicts across active (non-done) sessions.
+	// Detect pairwise conflicts across active (non-done, non-stalled) sessions.
 	for i := 0; i < len(reconciled); i++ {
-		if reconciled[i].Session.Status == model.StatusDone {
+		if reconciled[i].Session.Status == model.StatusDone || reconciled[i].Stalled {
 			continue
 		}
+		sidI := reconciled[i].Session.SessionID
 		wtI := canonicalPath(reconciled[i].Session.WorktreePath)
 		for j := i + 1; j < len(reconciled); j++ {
-			if reconciled[j].Session.Status == model.StatusDone {
+			if reconciled[j].Session.Status == model.StatusDone || reconciled[j].Stalled {
+				continue
+			}
+			sidJ := reconciled[j].Session.SessionID
+			if agreed, agreeErr := st.HasAgreedCoordination(sidI, sidJ, canonRoot); agreeErr == nil && agreed {
 				continue
 			}
 			wtJ := canonicalPath(reconciled[j].Session.WorktreePath)
@@ -404,6 +409,21 @@ func InspectRepo(ctx context.Context, st *store.Store, repoRoot string, includeD
 			}
 			overlapPaths = uniqueSorted(overlapPaths)
 
+			var unwaivedPaths []string
+			var matchedWaiverIDs []string
+			for _, p := range overlapPaths {
+				waivers, wErr := st.MatchingPairPathWaivers(canonRoot, sidI, sidJ, p)
+				if wErr == nil && len(waivers) > 0 {
+					for _, w := range waivers {
+						matchedWaiverIDs = append(matchedWaiverIDs, w.WaiverID)
+					}
+					continue
+				}
+				unwaivedPaths = append(unwaivedPaths, p)
+			}
+			unwaivedPaths = uniqueSorted(unwaivedPaths)
+			matchedWaiverIDs = uniqueSorted(matchedWaiverIDs)
+
 			resSet := make(map[string]struct{}, len(reconciled[i].Session.ClaimedResources))
 			for _, r := range reconciled[i].Session.ClaimedResources {
 				if tr := strings.TrimSpace(r); tr != "" {
@@ -419,28 +439,30 @@ func InspectRepo(ctx context.Context, st *store.Store, repoRoot string, includeD
 			}
 			overlapResources = uniqueSorted(overlapResources)
 
-			if len(overlapPaths) > 0 || len(overlapResources) > 0 {
+			if len(unwaivedPaths) > 0 || len(overlapResources) > 0 {
 				severity := model.ConflictSeverityOverlap
 				detail := "Overlapping path/resource claim"
 				var mergeFiles []string
-				if diffWorktrees && len(overlapPaths) > 0 {
-					severity, mergeFiles, detail = probeWorktreePairMerge(gctx, canonRoot, wtI, wtJ, overlapPaths)
+				if diffWorktrees && len(unwaivedPaths) > 0 {
+					severity, mergeFiles, detail = probeWorktreePairMerge(gctx, canonRoot, wtI, wtJ, unwaivedPaths)
 				}
 				reconciled[i].Conflicts = append(reconciled[i].Conflicts, model.ConflictInfo{
-					OtherSessionID:     reconciled[j].Session.SessionID,
-					OverlapPaths:       overlapPaths,
+					OtherSessionID:     sidJ,
+					OverlapPaths:       unwaivedPaths,
 					OverlapResources:   overlapResources,
 					Severity:           severity,
 					MergeConflictFiles: mergeFiles,
 					MergeDetail:        detail,
+					WaiverIDs:          matchedWaiverIDs,
 				})
 				reconciled[j].Conflicts = append(reconciled[j].Conflicts, model.ConflictInfo{
-					OtherSessionID:     reconciled[i].Session.SessionID,
-					OverlapPaths:       overlapPaths,
+					OtherSessionID:     sidI,
+					OverlapPaths:       unwaivedPaths,
 					OverlapResources:   overlapResources,
 					Severity:           severity,
 					MergeConflictFiles: mergeFiles,
 					MergeDetail:        detail,
+					WaiverIDs:          matchedWaiverIDs,
 				})
 			}
 		}
@@ -466,6 +488,71 @@ func CheckWorktreePathModified(ctx context.Context, wtPath, relPath string) bool
 		return true
 	}
 	return false
+}
+
+// HasOriginMainRef reports whether origin/main exists in wtPath.
+func HasOriginMainRef(ctx context.Context, wtPath string) bool {
+	wtPath = strings.TrimSpace(wtPath)
+	if wtPath == "" {
+		return false
+	}
+	gctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	_, err := runGit(gctx, wtPath, "rev-parse", "--verify", "--quiet", "origin/main")
+	return err == nil
+}
+
+// ListWorktreeBranchDiffFilesStrict returns files changed in origin/main...HEAD and propagates errors
+// (failing closed when origin/main is absent or git fails).
+func ListWorktreeBranchDiffFilesStrict(ctx context.Context, wtPath string) ([]string, error) {
+	wtPath = strings.TrimSpace(wtPath)
+	if wtPath == "" {
+		return nil, fmt.Errorf("worktree path is required")
+	}
+	gctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if _, err := runGit(gctx, wtPath, "rev-parse", "--verify", "--quiet", "origin/main"); err != nil {
+		return nil, fmt.Errorf("origin/main ref unavailable: %w", err)
+	}
+	out, err := runGit(gctx, wtPath, "diff", "--name-only", "origin/main...HEAD")
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(string(out), "\n")
+	seen := make(map[string]struct{}, len(lines))
+	files := make([]string, 0, len(lines))
+	for _, line := range lines {
+		p := normalizeRelPath(line)
+		if p == "" {
+			continue
+		}
+		if _, exists := seen[p]; !exists {
+			seen[p] = struct{}{}
+			files = append(files, p)
+		}
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+// ListWorktreeChangedFilesStrict returns dirty + branch-diff files and propagates git errors
+// (so callers can fail safe instead of mistaking a git timeout/index.lock for a clean worktree).
+func ListWorktreeChangedFilesStrict(ctx context.Context, wtPath string) ([]string, error) {
+	wtPath = strings.TrimSpace(wtPath)
+	if wtPath == "" {
+		return nil, fmt.Errorf("worktree path is required")
+	}
+	gctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	dirty, err := queryDirtyFiles(gctx, wtPath)
+	if err != nil {
+		return nil, err
+	}
+	diff, err := ListWorktreeBranchDiffFilesStrict(gctx, wtPath)
+	if err != nil {
+		return nil, err
+	}
+	return uniqueSorted(append(dirty, diff...)), nil
 }
 
 // ListWorktreeChangedFiles returns unique sorted dirty and branch-diff files (relative to origin/main) in wtPath.

@@ -15,6 +15,7 @@ import (
 	"github.com/Jin-Doh/coord-broker/internal/model"
 	"github.com/Jin-Doh/coord-broker/internal/reconcile"
 	"github.com/Jin-Doh/coord-broker/internal/store"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // GuardConflict describes one sibling session claim or active edit blocking a path.
@@ -53,13 +54,62 @@ var (
 	gitDashCRe    = regexp.MustCompile(`-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))`)
 	cdCmdRe       = regexp.MustCompile(`^cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))$`)
 	gitAddRe      = regexp.MustCompile(`\bgit\b((?:\s+-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|\s+-[^\s]+)*)\s+(?:add|stage)\b(.*)$`)
-	gitCommitRe   = regexp.MustCompile(`\bgit\b((?:\s+-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|\s+-[^\s]+)*)\s+commit\b(.*)$`)
-	gitPushRe     = regexp.MustCompile(`\bgit\b((?:\s+-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|\s+-[^\s]+)*)\s+push\b`)
-	commitAllFlag = regexp.MustCompile(`(?:^|\s)(?:--all|-[a-zA-Z]*a[a-zA-Z]*)(?:\s|$)`)
+	gitCommitRe    = regexp.MustCompile(`\bgit\b((?:\s+-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|\s+-[^\s]+)*)\s+commit\b(.*)$`)
+	gitPushRe      = regexp.MustCompile(`\bgit\b((?:\s+-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|\s+-[^\s]+)*)\s+push\b`)
+	mrCreateRe     = regexp.MustCompile(`\b(?:glab\s+mr\s+create|gh\s+pr\s+create)\b`)
+	commitAllFlag  = regexp.MustCompile(`(?:^|\s)(?:--all|-[a-zA-Z]*a[a-zA-Z]*)(?:\s|$)`)
+
+	tier0ExactPaths = []string{
+		"AGENTS.md",
+		"core/.golangci.yml",
+		".gitlab-ci.yml",
+		"quality-ratchet.json",
+	}
+	tier0DirPrefixes = []string{
+		".github/workflows",
+		"core/internal/auth",
+		"core/db/migrations",
+	}
+	serialMergeTrainPrefixes = []string{
+		"core/db/migrations",
+		"contracts/openapi.json",
+		"deploy",
+	}
 )
+
+func isSwarmBotEnv() bool {
+	return os.Getenv("COORD_SWARM_BOT") == "1"
+}
+
+func isMakerRoleEnv() bool {
+	return os.Getenv("COORD_ROLE") == "maker"
+}
 
 func isPathOrUnder(normPath, prefix string) bool {
 	return normPath == prefix || strings.HasPrefix(normPath, prefix+"/")
+}
+
+func isTier0Path(relPath string) bool {
+	norm := normalizeClaimPath(relPath)
+	if norm == "" {
+		return false
+	}
+	for _, exact := range tier0ExactPaths {
+		if norm == exact {
+			return true
+		}
+	}
+	for _, prefix := range tier0DirPrefixes {
+		if isPathOrUnder(norm, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isGoldenReplayPath(relPath string) bool {
+	norm := normalizeClaimPath(relPath)
+	return norm != "" && isPathOrUnder(norm, "evals/golden_replay")
 }
 
 func configuredProtectedPaths() []string {
@@ -77,8 +127,10 @@ func configuredProtectedPaths() []string {
 }
 
 func checkPolicyPaths(files []string) []GuardConflict {
+	swarmBot := isSwarmBotEnv()
+	makerRole := isMakerRoleEnv()
 	protected := configuredProtectedPaths()
-	if len(protected) == 0 {
+	if !swarmBot && !makerRole && len(protected) == 0 {
 		return nil
 	}
 	var blocked []GuardConflict
@@ -87,6 +139,16 @@ func checkPolicyPaths(files []string) []GuardConflict {
 		if norm == "" {
 			continue
 		}
+		if swarmBot && isTier0Path(norm) {
+			blocked = append(blocked, GuardConflict{
+				OtherSessionID: "tier0-constitution",
+				Branch:         "policy",
+				OverlapPaths:   []string{norm},
+				Source:         "tier0_constitution",
+			})
+			continue
+		}
+		matchedProtected := false
 		for _, rule := range protected {
 			if isPathOrUnder(norm, rule) {
 				blocked = append(blocked, GuardConflict{
@@ -95,11 +157,65 @@ func checkPolicyPaths(files []string) []GuardConflict {
 					OverlapPaths:   []string{norm},
 					Source:         "protected_path",
 				})
+				matchedProtected = true
 				break
 			}
 		}
+		if matchedProtected {
+			continue
+		}
+		if makerRole && isGoldenReplayPath(norm) {
+			blocked = append(blocked, GuardConflict{
+				OtherSessionID: "role-maker-guard",
+				Branch:         "policy",
+				OverlapPaths:   []string{norm},
+				Source:         "golden_replay_maker",
+			})
+		}
 	}
 	return blocked
+}
+
+func matchingSerialTrainPrefixes(files []string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, f := range files {
+		norm := normalizeClaimPath(f)
+		if norm == "" {
+			continue
+		}
+		for _, prefix := range serialMergeTrainPrefixes {
+			if isPathOrUnder(norm, prefix) {
+				if _, dup := seen[prefix]; !dup {
+					seen[prefix] = struct{}{}
+					out = append(out, prefix)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func hasSerialTrainOverlap(myPrefixes []string, sibPaths []string) []string {
+	if len(myPrefixes) == 0 || len(sibPaths) == 0 {
+		return nil
+	}
+	sibPrefixes := matchingSerialTrainPrefixes(sibPaths)
+	if len(sibPrefixes) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(sibPrefixes))
+	for _, p := range sibPrefixes {
+		set[p] = struct{}{}
+	}
+	var overlap []string
+	for _, p := range myPrefixes {
+		if _, ok := set[p]; ok {
+			overlap = append(overlap, p)
+		}
+	}
+	return overlap
 }
 
 func canonicalWT(p string) string {
@@ -272,9 +388,2112 @@ func shouldSkipSibling(st *store.Store, sib model.SessionRecord, selfID, canonRo
 	return false
 }
 
-// CheckEditGuard checks whether editing/writing targetPath violates COORD_PROTECTED_PATHS or
-// collides with any active, non-stalled sibling session's claimed paths, auto-touched paths,
-// or live modified worktree files (Option A).
+// liveTouchedPaths filters a sibling's historical touched_paths against its actual live worktree
+// changes when the sibling worktree exists locally on disk and has an origin/main baseline.
+// Fails SAFE to sib.TouchedPaths if git errors or times out.
+func liveTouchedPaths(ctx context.Context, sib model.SessionRecord, canonWT string, cachedChanged map[string][]string) []string {
+	if len(sib.TouchedPaths) == 0 {
+		return nil
+	}
+	sibWT := strings.TrimSpace(sib.WorktreePath)
+	if sibWT == "" || canonicalWT(sibWT) == canonWT {
+		return sib.TouchedPaths
+	}
+	fi, err := os.Stat(sibWT)
+	if err != nil || !fi.IsDir() {
+		return sib.TouchedPaths
+	}
+	key := canonicalWT(sibWT)
+	changed, ok := cachedChanged[key]
+	if !ok {
+		strictChanged, strictErr := reconcile.ListWorktreeChangedFilesStrict(ctx, sibWT)
+		if strictErr != nil {
+			// Fail safe: preserve stored touched_paths on missing origin/main, timeout, or index.lock.
+			return sib.TouchedPaths
+		}
+		changed = strictChanged
+		cachedChanged[key] = changed
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	changedSet := make(map[string]struct{}, len(changed))
+	for _, p := range changed {
+		changedSet[normalizeClaimPath(p)] = struct{}{}
+	}
+	var filtered []string
+	for _, tp := range sib.TouchedPaths {
+		if _, active := changedSet[normalizeClaimPath(tp)]; active {
+			filtered = append(filtered, tp)
+		}
+	}
+	return filtered
+}
+
+// DeliveryTarget describes a single remote delivery invocation detected in a shell AST.
+type DeliveryTarget struct {
+	TargetDir     string
+	Action        string
+	Refspec       string
+	UnresolvedVar bool
+}
+
+// CommandGateMatch describes an AST-detected delivery or operator-only CLI command.
+type CommandGateMatch struct {
+	IsOperatorOnlyCLI bool
+	IsDelivery        bool
+	Action            string
+	TargetDir         string
+	DeliveryTargets   []DeliveryTarget
+}
+
+func (m *CommandGateMatch) addDelivery(dt DeliveryTarget) {
+	m.DeliveryTargets = append(m.DeliveryTargets, dt)
+	if !m.IsDelivery {
+		m.IsDelivery = true
+		m.Action = dt.Action
+		m.TargetDir = dt.TargetDir
+	}
+}
+
+func (m *CommandGateMatch) merge(nested CommandGateMatch) {
+	if nested.IsOperatorOnlyCLI {
+		m.IsOperatorOnlyCLI = true
+		m.Action = nested.Action
+		m.TargetDir = nested.TargetDir
+		return
+	}
+	for _, dt := range nested.DeliveryTargets {
+		m.addDelivery(dt)
+	}
+	if len(nested.DeliveryTargets) == 0 && nested.IsDelivery {
+		m.addDelivery(DeliveryTarget{
+			TargetDir: nested.TargetDir,
+			Action:    nested.Action,
+		})
+	}
+}
+
+type shellVarVal struct {
+	val        string
+	unresolved bool
+}
+
+type shellDirEntry struct {
+	dir        string
+	unresolved bool
+}
+
+type shellEvalState struct {
+	cwd      string
+	cwdUnres bool
+	oldPwd   string
+	oldUnres bool
+	dirStack []shellDirEntry
+	vars     map[string]shellVarVal
+	exported map[string]bool
+}
+
+func newShellEvalState(cwd string) *shellEvalState {
+	return &shellEvalState{
+		cwd:      cwd,
+		vars:     make(map[string]shellVarVal),
+		exported: make(map[string]bool),
+	}
+}
+
+func (s *shellEvalState) clone() *shellEvalState {
+	cp := &shellEvalState{
+		cwd:      s.cwd,
+		cwdUnres: s.cwdUnres,
+		oldPwd:   s.oldPwd,
+		oldUnres: s.oldUnres,
+		dirStack: append([]shellDirEntry(nil), s.dirStack...),
+		vars:     make(map[string]shellVarVal, len(s.vars)),
+		exported: make(map[string]bool, len(s.exported)),
+	}
+	for k, v := range s.vars {
+		cp.vars[k] = v
+	}
+	for k, v := range s.exported {
+		cp.exported[k] = v
+	}
+	return cp
+}
+
+func (s *shellEvalState) childEnvState(cwd string, cwdUnres bool, extraEnv map[string]shellVarVal) *shellEvalState {
+	cp := &shellEvalState{
+		cwd:      cwd,
+		cwdUnres: cwdUnres,
+		oldPwd:   s.oldPwd,
+		oldUnres: s.oldUnres,
+		vars:     make(map[string]shellVarVal),
+		exported: make(map[string]bool),
+	}
+	for k, isExp := range s.exported {
+		if !isExp {
+			continue
+		}
+		if v, ok := s.vars[k]; ok {
+			cp.vars[k] = v
+			cp.exported[k] = true
+		}
+	}
+	for k, v := range extraEnv {
+		cp.vars[k] = v
+		cp.exported[k] = true
+	}
+	return cp
+}
+
+func (s *shellEvalState) exportedEnvMap(prefixAssigns map[string]shellVarVal, envOverrides map[string]shellVarVal) map[string]shellVarVal {
+	out := make(map[string]shellVarVal)
+	for k, isExp := range s.exported {
+		if !isExp {
+			continue
+		}
+		if v, ok := s.vars[k]; ok {
+			out[k] = v
+		}
+	}
+	for k, v := range prefixAssigns {
+		out[k] = v
+	}
+	for k, v := range envOverrides {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *shellEvalState) resolveDir(target string, targetUnres bool) (string, bool) {
+	if targetUnres {
+		if !strings.Contains(target, "$") {
+			target = "$UNRESOLVED_VAR"
+		}
+		if !filepath.IsAbs(target) && s.cwd != "" {
+			return filepath.Join(s.cwd, target), true
+		}
+		return target, true
+	}
+	if target == "" {
+		return s.cwd, s.cwdUnres
+	}
+	if filepath.IsAbs(target) {
+		return filepath.Clean(target), false
+	}
+	if s.cwdUnres {
+		if s.cwd != "" {
+			return filepath.Join(s.cwd, target), true
+		}
+		return "$UNRESOLVED_VAR/" + target, true
+	}
+	if s.cwd != "" {
+		return filepath.Clean(filepath.Join(s.cwd, target)), false
+	}
+	return target, false
+}
+
+func (s *shellEvalState) homeDir() (string, bool) {
+	if v, ok := s.vars["HOME"]; ok {
+		return v.val, v.unresolved
+	}
+	if h := strings.TrimSpace(os.Getenv("HOME")); h != "" {
+		return h, false
+	}
+	if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" {
+		return h, false
+	}
+	return "$HOME", true
+}
+
+func (s *shellEvalState) applyCD(args []string, argUnres []bool) {
+	idx := 0
+	for idx < len(args) {
+		a := args[idx]
+		if a == "--" {
+			idx++
+			break
+		}
+		if a == "-L" || a == "-P" || a == "-e" || a == "-@" {
+			idx++
+			continue
+		}
+		break
+	}
+	prevCwd, prevUnres := s.cwd, s.cwdUnres
+	if idx >= len(args) {
+		home, homeUnres := s.homeDir()
+		s.oldPwd, s.oldUnres = prevCwd, prevUnres
+		s.cwd, s.cwdUnres = home, homeUnres
+		return
+	}
+	target := args[idx]
+	unres := idx < len(argUnres) && argUnres[idx]
+	if !unres && target == "-" {
+		if s.oldPwd != "" || s.oldUnres {
+			nextCwd, nextUnres := s.oldPwd, s.oldUnres
+			s.oldPwd, s.oldUnres = prevCwd, prevUnres
+			s.cwd, s.cwdUnres = nextCwd, nextUnres
+			return
+		}
+		if ov, ok := s.vars["OLDPWD"]; ok && (ov.val != "" || ov.unresolved) {
+			s.oldPwd, s.oldUnres = prevCwd, prevUnres
+			s.cwd, s.cwdUnres = ov.val, ov.unresolved
+			return
+		}
+		s.oldPwd, s.oldUnres = prevCwd, prevUnres
+		s.cwd, s.cwdUnres = "$OLDPWD", true
+		return
+	}
+	nextCwd, nextUnres := s.resolveDir(target, unres)
+	s.oldPwd, s.oldUnres = prevCwd, prevUnres
+	s.cwd, s.cwdUnres = nextCwd, nextUnres
+}
+
+func (s *shellEvalState) applyPushd(args []string, argUnres []bool) {
+	idx := 0
+	for idx < len(args) {
+		a := args[idx]
+		if a == "--" {
+			idx++
+			break
+		}
+		if a == "-n" {
+			idx++
+			continue
+		}
+		break
+	}
+	if idx >= len(args) {
+		// Bare pushd swaps top two directories on stack.
+		if len(s.dirStack) > 0 {
+			top := s.dirStack[len(s.dirStack)-1]
+			s.dirStack[len(s.dirStack)-1] = shellDirEntry{dir: s.cwd, unresolved: s.cwdUnres}
+			s.oldPwd, s.oldUnres = s.cwd, s.cwdUnres
+			s.cwd, s.cwdUnres = top.dir, top.unresolved
+		}
+		return
+	}
+	s.dirStack = append(s.dirStack, shellDirEntry{dir: s.cwd, unresolved: s.cwdUnres})
+	s.applyCD(args[idx:], argUnres[idx:])
+}
+
+func (s *shellEvalState) applyPopd() {
+	if len(s.dirStack) == 0 {
+		return
+	}
+	top := s.dirStack[len(s.dirStack)-1]
+	s.dirStack = s.dirStack[:len(s.dirStack)-1]
+	s.oldPwd, s.oldUnres = s.cwd, s.cwdUnres
+	s.cwd, s.cwdUnres = top.dir, top.unresolved
+}
+
+func (s *shellEvalState) applyAssign(as *syntax.Assign, markExport bool) {
+	if as == nil || as.Name == nil {
+		return
+	}
+	name := as.Name.Value
+	if !as.Naked {
+		val := ""
+		unres := false
+		if as.Value != nil {
+			val, unres = evalWordWithVars(as.Value, s)
+		} else if as.Array != nil {
+			val = "$" + name
+			unres = true
+		}
+		if as.Append {
+			prev := s.vars[name]
+			val = prev.val + val
+			unres = prev.unresolved || unres
+		}
+		s.vars[name] = shellVarVal{val: val, unresolved: unres}
+	}
+	if markExport {
+		s.exported[name] = true
+	}
+}
+
+func (s *shellEvalState) applyUnset(args []string) {
+	afterDD := false
+	for _, a := range args {
+		if !afterDD && a == "--" {
+			afterDD = true
+			continue
+		}
+		if !afterDD && strings.HasPrefix(a, "-") {
+			continue
+		}
+		delete(s.vars, a)
+		delete(s.exported, a)
+	}
+}
+
+// InspectCommandGate parses commandLine with mvdan.cc/sh/v3/syntax (heredoc- and quote-aware)
+// to detect (a) operator-only coord-broker CLI/DB mutations and (b) remote delivery commands
+// (`git push`, `glab mr create/merge`, `gh pr create/merge`, git alias/dynamic push indirection).
+func InspectCommandGate(commandLine, cwd string) CommandGateMatch {
+	return InspectCommandGateForSession(commandLine, cwd, "", "")
+}
+
+// InspectCommandGateForSession inspects shell AST for delivery commands, operator-only goal/wakeup/serve-mcp/DB mutations,
+// cross-session wakeup tampering, and attempts to strip ANTIGRAVITY_* identity env vars.
+func InspectCommandGateForSession(commandLine, cwd, callerSessionID, rootSessionID string) CommandGateMatch {
+	if strings.TrimSpace(commandLine) == "" {
+		return CommandGateMatch{}
+	}
+	if strings.TrimSpace(cwd) == "" {
+		cwd, _ = os.Getwd()
+	}
+	return inspectShellASTForGateWithState(commandLine, newShellEvalState(cwd), strings.TrimSpace(callerSessionID), strings.TrimSpace(rootSessionID), 0)
+}
+
+// IsDeliveryCommand reports whether commandLine performs a remote delivery action.
+func IsDeliveryCommand(commandLine, cwd string) (action string, targetDir string, ok bool) {
+	m := InspectCommandGate(commandLine, cwd)
+	if m.IsDelivery {
+		return m.Action, m.TargetDir, true
+	}
+	return "", "", false
+}
+
+func inspectShellASTForGateWithState(src string, st *shellEvalState, callerSessionID, rootSessionID string, depth int) CommandGateMatch {
+	if depth > 4 || strings.TrimSpace(src) == "" {
+		return CommandGateMatch{}
+	}
+	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err := parser.Parse(strings.NewReader(src), "cmd")
+	if err != nil {
+		return CommandGateMatch{}
+	}
+	var found CommandGateMatch
+	walkStmtsForGate(file.Stmts, st, callerSessionID, rootSessionID, depth, &found)
+	return found
+}
+
+func walkStmtsForGate(stmts []*syntax.Stmt, st *shellEvalState, callerSessionID, rootSessionID string, depth int, found *CommandGateMatch) {
+	for _, stmt := range stmts {
+		if found.IsOperatorOnlyCLI {
+			return
+		}
+		walkStmtForGate(stmt, st, callerSessionID, rootSessionID, depth, found)
+	}
+}
+
+func walkStmtForGate(stmt *syntax.Stmt, st *shellEvalState, callerSessionID, rootSessionID string, depth int, found *CommandGateMatch) {
+	if stmt == nil || found.IsOperatorOnlyCLI {
+		return
+	}
+
+	// Check output redirects targeting broker.db or COORD_BROKER_DB (even on bare redirects like `> broker.db`).
+	for _, redir := range stmt.Redirs {
+		if redir == nil {
+			continue
+		}
+		if redir.Word != nil {
+			inspectWordSubstsForGate(redir.Word, st, callerSessionID, rootSessionID, depth, found)
+			if found.IsOperatorOnlyCLI {
+				return
+			}
+		}
+		if isOutputRedirOp(redir.Op) && redir.Word != nil {
+			rawWord := evalShellWordLiteral(redir.Word)
+			expWord, _ := evalWordWithVars(redir.Word, st)
+			if isBrokerDBTarget(rawWord, expWord, st) {
+				found.IsOperatorOnlyCLI = true
+				found.Action = "write coord-broker database"
+				found.TargetDir = st.cwd
+				return
+			}
+		}
+	}
+
+	// Inspect shell/interpreter heredocs (`bash <<'EOF' ... EOF`, `python3 - <<'EOF' ... EOF`) and herestrings.
+	if call, ok := stmt.Cmd.(*syntax.CallExpr); ok && len(call.Args) > 0 && len(stmt.Redirs) > 0 {
+		words := make([]string, 0, len(call.Args))
+		wordUnres := make([]bool, 0, len(call.Args))
+		for _, w := range call.Args {
+			v, u := evalWordWithVars(w, st)
+			words = append(words, v)
+			wordUnres = append(wordUnres, u)
+		}
+		prefixEnv := evalPrefixAssigns(call.Assigns, st)
+		wrap := unwrapGateWrappersChecked(words, wordUnres, st)
+		base := strings.ToLower(filepath.Base(wrap.exe))
+		cmdEnv := st.exportedEnvMap(prefixEnv, wrap.envOverrides)
+		if isGateShell(base) {
+			for _, redir := range stmt.Redirs {
+				var body string
+				switch redir.Op {
+				case syntax.Hdoc, syntax.DashHdoc:
+					if redir.Hdoc != nil {
+						body = evalShellWordLiteral(redir.Hdoc)
+					}
+				case syntax.WordHdoc:
+					if redir.Word != nil {
+						body, _ = evalWordWithVars(redir.Word, st)
+					}
+				}
+				if body != "" {
+					childState := st.childEnvState(wrap.cwd, wrap.cwdUnres, cmdEnv)
+					found.merge(inspectShellASTForGateWithState(body, childState, callerSessionID, rootSessionID, depth+1))
+					if found.IsOperatorOnlyCLI {
+						return
+					}
+				}
+			}
+		} else if isInlineInterpreter(base) {
+			for _, redir := range stmt.Redirs {
+				var body string
+				switch redir.Op {
+				case syntax.Hdoc, syntax.DashHdoc:
+					if redir.Hdoc != nil {
+						body = evalShellWordLiteral(redir.Hdoc)
+					}
+				case syntax.WordHdoc:
+					if redir.Word != nil {
+						body, _ = evalWordWithVars(redir.Word, st)
+					}
+				}
+				if body != "" && inlineScriptAttemptsOperatorBypass([]string{body}) {
+					found.IsOperatorOnlyCLI = true
+					found.Action = base + " inline ANTIGRAVITY_* / operator-CLI / broker.db bypass"
+					found.TargetDir = wrap.cwd
+					return
+				}
+			}
+		} else if isSQLiteCLI(base) {
+			envDB := resolveBrokerDBEnv(st)
+			rawArgs := make([]string, 0, len(call.Args))
+			for _, w := range call.Args {
+				rawArgs = append(rawArgs, evalShellWordLiteral(w))
+			}
+			argsTargetingDB := sqliteArgsTargetBrokerDB(wrap.args, rawArgs, st, envDB)
+			for _, redir := range stmt.Redirs {
+				var body string
+				switch redir.Op {
+				case syntax.Hdoc, syntax.DashHdoc:
+					if redir.Hdoc != nil {
+						body = evalShellWordLiteral(redir.Hdoc)
+					}
+				case syntax.WordHdoc:
+					if redir.Word != nil {
+						body, _ = evalWordWithVars(redir.Word, st)
+					}
+				}
+				if body != "" && (textReferencesBrokerDB(body, envDB) || (argsTargetingDB && sqliteHasDangerousSQLOrDotCmd(body))) {
+					found.IsOperatorOnlyCLI = true
+					found.Action = base + " heredoc write coord-broker database"
+					found.TargetDir = wrap.cwd
+					return
+				}
+			}
+		}
+	}
+
+	walkCmdForGate(stmt.Cmd, st, callerSessionID, rootSessionID, depth, found)
+}
+
+func walkCmdForGate(cmd syntax.Command, st *shellEvalState, callerSessionID, rootSessionID string, depth int, found *CommandGateMatch) {
+	if cmd == nil || found.IsOperatorOnlyCLI {
+		return
+	}
+	switch node := cmd.(type) {
+	case *syntax.BinaryCmd:
+		if node.Op == syntax.Pipe || node.Op == syntax.PipeAll {
+			// Inspect pipelines feeding into a shell or inline interpreter (`echo "git push ..." | sh`).
+			if node.Y != nil {
+				if rhsCall, ok := node.Y.Cmd.(*syntax.CallExpr); ok && len(rhsCall.Args) > 0 {
+					rhsWords := make([]string, 0, len(rhsCall.Args))
+					rhsUnres := make([]bool, 0, len(rhsCall.Args))
+					for _, w := range rhsCall.Args {
+						v, u := evalWordWithVars(w, st)
+						rhsWords = append(rhsWords, v)
+						rhsUnres = append(rhsUnres, u)
+					}
+					prefixEnv := evalPrefixAssigns(rhsCall.Assigns, st)
+					wrap := unwrapGateWrappersChecked(rhsWords, rhsUnres, st)
+					rhsBase := strings.ToLower(filepath.Base(wrap.exe))
+					if isGateShell(rhsBase) {
+						if pipedSrc := extractPipedScriptLiteralsWithState(node.X, st); pipedSrc != "" {
+							childState := st.childEnvState(wrap.cwd, wrap.cwdUnres, st.exportedEnvMap(prefixEnv, wrap.envOverrides))
+							found.merge(inspectShellASTForGateWithState(pipedSrc, childState, callerSessionID, rootSessionID, depth+1))
+							if found.IsOperatorOnlyCLI {
+								return
+							}
+						}
+					} else if isInlineInterpreter(rhsBase) {
+						if pipedSrc := extractPipedScriptLiteralsWithState(node.X, st); pipedSrc != "" && inlineScriptAttemptsOperatorBypass([]string{pipedSrc}) {
+							found.IsOperatorOnlyCLI = true
+							found.Action = rhsBase + " piped operator-CLI / broker.db bypass"
+							found.TargetDir = wrap.cwd
+							return
+						}
+					} else if isSQLiteCLI(rhsBase) {
+						if pipedSrc := extractPipedScriptLiteralsWithState(node.X, st); pipedSrc != "" {
+							envDB := resolveBrokerDBEnv(st)
+							rhsRaw := make([]string, 0, len(rhsCall.Args))
+							for _, w := range rhsCall.Args {
+								rhsRaw = append(rhsRaw, evalShellWordLiteral(w))
+							}
+							if textReferencesBrokerDB(pipedSrc, envDB) || (sqliteArgsTargetBrokerDB(wrap.args, rhsRaw, st, envDB) && sqliteHasDangerousSQLOrDotCmd(pipedSrc)) {
+								found.IsOperatorOnlyCLI = true
+								found.Action = rhsBase + " piped write coord-broker database"
+								found.TargetDir = wrap.cwd
+								return
+							}
+						}
+					}
+				}
+			}
+			// Pipeline stages execute in subshells: isolate cwd/var mutations from parent shell.
+			walkStmtForGate(node.X, st.clone(), callerSessionID, rootSessionID, depth, found)
+			if found.IsOperatorOnlyCLI {
+				return
+			}
+			walkStmtForGate(node.Y, st.clone(), callerSessionID, rootSessionID, depth, found)
+			return
+		}
+		walkStmtForGate(node.X, st, callerSessionID, rootSessionID, depth, found)
+		if found.IsOperatorOnlyCLI {
+			return
+		}
+		walkStmtForGate(node.Y, st, callerSessionID, rootSessionID, depth, found)
+
+	case *syntax.Subshell:
+		sub := st.clone()
+		walkStmtsForGate(node.Stmts, sub, callerSessionID, rootSessionID, depth, found)
+
+	case *syntax.Block:
+		walkStmtsForGate(node.Stmts, st, callerSessionID, rootSessionID, depth, found)
+
+	case *syntax.IfClause:
+		walkStmtsForGate(node.Cond, st, callerSessionID, rootSessionID, depth, found)
+		if found.IsOperatorOnlyCLI {
+			return
+		}
+		walkStmtsForGate(node.Then, st.clone(), callerSessionID, rootSessionID, depth, found)
+		if found.IsOperatorOnlyCLI {
+			return
+		}
+		if node.Else != nil {
+			walkCmdForGate(node.Else, st.clone(), callerSessionID, rootSessionID, depth, found)
+		}
+
+	case *syntax.WhileClause:
+		walkStmtsForGate(node.Cond, st, callerSessionID, rootSessionID, depth, found)
+		if found.IsOperatorOnlyCLI {
+			return
+		}
+		walkStmtsForGate(node.Do, st.clone(), callerSessionID, rootSessionID, depth, found)
+
+	case *syntax.ForClause:
+		walkStmtsForGate(node.Do, st.clone(), callerSessionID, rootSessionID, depth, found)
+
+	case *syntax.CaseClause:
+		if node.Word != nil {
+			inspectWordSubstsForGate(node.Word, st, callerSessionID, rootSessionID, depth, found)
+		}
+		for _, item := range node.Items {
+			if found.IsOperatorOnlyCLI {
+				return
+			}
+			walkStmtsForGate(item.Stmts, st.clone(), callerSessionID, rootSessionID, depth, found)
+		}
+
+	case *syntax.FuncDecl:
+		if node.Body != nil {
+			walkStmtForGate(node.Body, st.clone(), callerSessionID, rootSessionID, depth, found)
+		}
+
+	case *syntax.TimeClause:
+		walkStmtForGate(node.Stmt, st, callerSessionID, rootSessionID, depth, found)
+
+	case *syntax.CoprocClause:
+		walkStmtForGate(node.Stmt, st.clone(), callerSessionID, rootSessionID, depth, found)
+
+	case *syntax.DeclClause:
+		isExport := node.Variant != nil && node.Variant.Value == "export"
+		for _, as := range node.Args {
+			if as == nil {
+				continue
+			}
+			if as.Value != nil {
+				inspectWordSubstsForGate(as.Value, st, callerSessionID, rootSessionID, depth, found)
+				if found.IsOperatorOnlyCLI {
+					return
+				}
+			}
+			if as.Name == nil && as.Value != nil {
+				flagStr, _ := evalWordWithVars(as.Value, st)
+				if strings.HasPrefix(flagStr, "-") && strings.ContainsRune(flagStr[1:], 'x') {
+					isExport = true
+				}
+				continue
+			}
+			if as.Name != nil {
+				if isProtectedAgentIdentityVar(as.Name.Value) {
+					found.IsOperatorOnlyCLI = true
+					found.Action = "modify ANTIGRAVITY_* identity env var"
+					found.TargetDir = st.cwd
+					return
+				}
+				st.applyAssign(as, isExport)
+			}
+		}
+
+	case *syntax.CallExpr:
+		walkCallForGate(node, st, callerSessionID, rootSessionID, depth, found)
+	}
+}
+
+func inspectWordSubstsForGate(w *syntax.Word, st *shellEvalState, callerSessionID, rootSessionID string, depth int, found *CommandGateMatch) {
+	if w == nil || found.IsOperatorOnlyCLI {
+		return
+	}
+	for _, part := range w.Parts {
+		if found.IsOperatorOnlyCLI {
+			return
+		}
+		switch p := part.(type) {
+		case *syntax.CmdSubst:
+			walkStmtsForGate(p.Stmts, st.clone(), callerSessionID, rootSessionID, depth, found)
+		case *syntax.ProcSubst:
+			walkStmtsForGate(p.Stmts, st.clone(), callerSessionID, rootSessionID, depth, found)
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				if cs, ok := dp.(*syntax.CmdSubst); ok {
+					walkStmtsForGate(cs.Stmts, st.clone(), callerSessionID, rootSessionID, depth, found)
+					if found.IsOperatorOnlyCLI {
+						return
+					}
+				}
+			}
+		case *syntax.ParamExp:
+			if p.Exp != nil && p.Exp.Word != nil {
+				inspectWordSubstsForGate(p.Exp.Word, st, callerSessionID, rootSessionID, depth, found)
+			}
+		}
+	}
+}
+
+func evalPrefixAssigns(assigns []*syntax.Assign, st *shellEvalState) map[string]shellVarVal {
+	if len(assigns) == 0 {
+		return nil
+	}
+	out := make(map[string]shellVarVal, len(assigns))
+	for _, as := range assigns {
+		if as == nil || as.Name == nil {
+			continue
+		}
+		val := ""
+		unres := false
+		if as.Value != nil {
+			val, unres = evalWordWithVars(as.Value, st)
+		}
+		out[as.Name.Value] = shellVarVal{val: val, unresolved: unres}
+	}
+	return out
+}
+
+func walkCallForGate(node *syntax.CallExpr, st *shellEvalState, callerSessionID, rootSessionID string, depth int, found *CommandGateMatch) {
+	// Inspect command substitutions in assignments and args.
+	for _, as := range node.Assigns {
+		if as != nil && as.Value != nil {
+			inspectWordSubstsForGate(as.Value, st, callerSessionID, rootSessionID, depth, found)
+			if found.IsOperatorOnlyCLI {
+				return
+			}
+		}
+		if as != nil && as.Name != nil && isProtectedAgentIdentityVar(as.Name.Value) {
+			found.IsOperatorOnlyCLI = true
+			found.Action = "modify ANTIGRAVITY_* identity env var"
+			found.TargetDir = st.cwd
+			return
+		}
+	}
+	if len(node.Args) == 0 {
+		// Standalone assignments (`WT=/path/to/wt`) update shell vars left-to-right ONLY when len(Args)==0.
+		for _, as := range node.Assigns {
+			st.applyAssign(as, false)
+		}
+		return
+	}
+
+	for _, w := range node.Args {
+		inspectWordSubstsForGate(w, st, callerSessionID, rootSessionID, depth, found)
+		if found.IsOperatorOnlyCLI {
+			return
+		}
+	}
+
+	// Prefix assignments (len(Args) > 0) apply to child command env, NOT to arg expansion of this CallExpr.
+	prefixEnv := evalPrefixAssigns(node.Assigns, st)
+
+	words := make([]string, 0, len(node.Args))
+	rawWords := make([]string, 0, len(node.Args))
+	wordUnres := make([]bool, 0, len(node.Args))
+	hasDynamicCmd := wordHasExpansion(node.Args[0])
+	for _, w := range node.Args {
+		rawWords = append(rawWords, evalShellWordLiteral(w))
+		v, u := evalWordWithVars(w, st)
+		words = append(words, v)
+		wordUnres = append(wordUnres, u)
+	}
+
+	// Shell directory & variable builtins.
+	if !wordUnres[0] {
+		switch words[0] {
+		case "cd":
+			st.applyCD(words[1:], wordUnres[1:])
+			return
+		case "pushd":
+			st.applyPushd(words[1:], wordUnres[1:])
+			return
+		case "popd":
+			st.applyPopd()
+			return
+		case "unset":
+			if isAgentEnvStripCall(words, node.Assigns) {
+				found.IsOperatorOnlyCLI = true
+				found.Action = "strip ANTIGRAVITY_* identity env vars"
+				found.TargetDir = st.cwd
+				return
+			}
+			st.applyUnset(words[1:])
+			return
+		}
+	}
+
+	// Unwrap wrappers (env, exec, command, builtin, nohup, nice, time) while checking env-stripping,
+	// tracking `env -C/--chdir`, collecting `env KEY=VAL`, and `env -S` split-string payloads.
+	wrap := unwrapGateWrappersChecked(words, wordUnres, st)
+	if wrap.strippedEnv || isAgentEnvStripCall(words, node.Assigns) || (wrap.exe != "" && isAgentEnvStripCall(append([]string{wrap.exe}, wrap.args...), nil)) {
+		found.IsOperatorOnlyCLI = true
+		found.Action = "strip ANTIGRAVITY_* identity env vars"
+		found.TargetDir = wrap.cwd
+		return
+	}
+	cmdEnv := st.exportedEnvMap(prefixEnv, wrap.envOverrides)
+	for _, splitSrc := range wrap.splitScripts {
+		childState := st.childEnvState(wrap.cwd, wrap.cwdUnres, cmdEnv)
+		found.merge(inspectShellASTForGateWithState("env "+splitSrc, childState, callerSessionID, rootSessionID, depth+1))
+		if found.IsOperatorOnlyCLI {
+			return
+		}
+		found.merge(inspectShellASTForGateWithState(splitSrc, childState.clone(), callerSessionID, rootSessionID, depth+1))
+		if found.IsOperatorOnlyCLI {
+			return
+		}
+	}
+	if wrap.exe == "" {
+		return
+	}
+	base := strings.ToLower(filepath.Base(wrap.exe))
+	exeArgs := wrap.args
+	exeArgsUnres := wrap.argsUnres
+	// Raw args slice aligned with unwrapped exeArgs (best effort).
+	rawArgs := rawWords[len(rawWords)-len(exeArgs):]
+
+	// Block inline scripting interpreters (`python3 -c`, `node -e`, `bun -e`, `ruby -e`, `perl -e`)
+	// attempting to mutate ANTIGRAVITY_* identity env vars, invoke operator-only CLI, or touch broker.db.
+	if isInlineInterpreter(base) && (inlineScriptAttemptsOperatorBypass(exeArgs) || inlineScriptAttemptsOperatorBypass(rawArgs)) {
+		found.IsOperatorOnlyCLI = true
+		found.Action = base + " inline ANTIGRAVITY_* / operator-CLI / broker.db bypass"
+		found.TargetDir = wrap.cwd
+		return
+	}
+
+	// Unwrap `eval "..."` in current shell state (shares unexported vars).
+	if base == "eval" && len(exeArgs) > 0 {
+		evalState := st.clone()
+		evalState.cwd, evalState.cwdUnres = wrap.cwd, wrap.cwdUnres
+		for k, v := range prefixEnv {
+			evalState.vars[k] = v
+		}
+		found.merge(inspectShellASTForGateWithState(strings.Join(exeArgs, " "), evalState, callerSessionID, rootSessionID, depth+1))
+		return
+	}
+
+	// Unwrap nested `sh -c / -ec / bash -lc "..."`.
+	if isGateShell(base) {
+		if inline, ok := extractGateShellScript(exeArgs); ok {
+			childState := st.childEnvState(wrap.cwd, wrap.cwdUnres, cmdEnv)
+			found.merge(inspectShellASTForGateWithState(inline, childState, callerSessionID, rootSessionID, depth+1))
+		}
+		return
+	}
+
+	// Block direct writes/mutations to broker.db or COORD_BROKER_DB via sqlite3 or file tools.
+	if dbAction, blocked := checkBrokerDBWriteCommand(base, exeArgs, rawArgs, st); blocked {
+		found.IsOperatorOnlyCLI = true
+		found.Action = dbAction
+		found.TargetDir = wrap.cwd
+		return
+	}
+
+	// 1. Operator-only coord-broker CLI subcommands MUST be blocked regardless of binary basename
+	// (blocks copied binaries like /tmp/cb as well).
+	if len(exeArgs) >= 1 && strings.ToLower(strings.TrimSpace(exeArgs[0])) == "serve-mcp" {
+		found.IsOperatorOnlyCLI = true
+		found.Action = "coord-broker serve-mcp"
+		found.TargetDir = wrap.cwd
+		return
+	}
+	if len(exeArgs) >= 2 && strings.ToLower(exeArgs[0]) == "goal" {
+		switch strings.ToLower(exeArgs[1]) {
+		case "unlock", "accept-risk", "record-evidence", "resolve-defect":
+			found.IsOperatorOnlyCLI = true
+			found.Action = "coord-broker goal " + strings.ToLower(exeArgs[1])
+			found.TargetDir = wrap.cwd
+			return
+		}
+	}
+	if len(exeArgs) >= 2 && strings.ToLower(exeArgs[0]) == "wakeup" {
+		sub := strings.ToLower(exeArgs[1])
+		if sub == "opt-in" || sub == "opt-out" {
+			if blockedAction, blocked := checkWakeupCLIAccess(sub, exeArgs[2:], callerSessionID, rootSessionID); blocked {
+				found.IsOperatorOnlyCLI = true
+				found.Action = blockedAction
+				found.TargetDir = wrap.cwd
+				return
+			}
+		}
+	}
+
+	// 2. Dynamic command indirection when command name itself is unresolved (e.g. `$g push origin main`).
+	if hasDynamicCmd && wordUnres[0] {
+		for _, a := range words[1:] {
+			if strings.EqualFold(strings.TrimSpace(a), "push") {
+				found.addDelivery(DeliveryTarget{
+					TargetDir:     wrap.cwd,
+					Action:        "git push (dynamic)",
+					UnresolvedVar: true,
+				})
+				return
+			}
+		}
+	}
+
+	// 3. Git delivery detection (handles -C, -C<dir>, --work-tree, --git-dir, GIT_DIR/GIT_WORK_TREE,
+	//    --namespace, -c/-c<kv> alias.*=push, and explicit push refspecs).
+	if base == "git" {
+		for _, dt := range parseGitDeliveryTargets(exeArgs, exeArgsUnres, wrap.cwd, wrap.cwdUnres, cmdEnv) {
+			found.addDelivery(dt)
+		}
+		return
+	}
+
+	// 4. glab mr create/new/merge & gh pr create/merge (handles arbitrary global flags like -R org/repo).
+	if base == "glab" && hasSubcommandPair(exeArgs, "mr", "create", "new", "merge") {
+		found.addDelivery(DeliveryTarget{
+			TargetDir:     wrap.cwd,
+			Action:        "glab mr",
+			UnresolvedVar: wrap.cwdUnres,
+		})
+		return
+	}
+	if base == "gh" && hasSubcommandPair(exeArgs, "pr", "create", "merge") {
+		found.addDelivery(DeliveryTarget{
+			TargetDir:     wrap.cwd,
+			Action:        "gh pr",
+			UnresolvedVar: wrap.cwdUnres,
+		})
+		return
+	}
+}
+
+func isOutputRedirOp(op syntax.RedirOperator) bool {
+	switch op {
+	case syntax.RdrOut, syntax.AppOut, syntax.RdrClob, syntax.RdrInOut,
+		syntax.RdrAll, syntax.RdrAllClob, syntax.AppAll, syntax.AppAllClob:
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveBrokerDBEnv(st *shellEvalState) string {
+	if st != nil {
+		if v, ok := st.vars["COORD_BROKER_DB"]; ok && !v.unresolved && strings.TrimSpace(v.val) != "" {
+			return strings.TrimSpace(v.val)
+		}
+	}
+	return strings.TrimSpace(os.Getenv("COORD_BROKER_DB"))
+}
+
+func isBrokerDBPathString(s, envDB string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	// Strip SQLite URI prefix and query string if present.
+	cleaned := trimmed
+	if strings.HasPrefix(strings.ToLower(cleaned), "file:") {
+		cleaned = cleaned[5:]
+		if q := strings.IndexByte(cleaned, '?'); q >= 0 {
+			cleaned = cleaned[:q]
+		}
+	}
+	lower := strings.ToLower(filepath.ToSlash(cleaned))
+	base := filepath.Base(lower)
+	switch base {
+	case "broker.db", "broker.db-wal", "broker.db-shm", "broker.db-journal":
+		return true
+	}
+	defaultDB := strings.ToLower(filepath.ToSlash(store.DefaultDBPath()))
+	if defaultDB != "" && (lower == defaultDB ||
+		lower == defaultDB+"-wal" ||
+		lower == defaultDB+"-shm" ||
+		lower == defaultDB+"-journal") {
+		return true
+	}
+	if envDB != "" {
+		envLower := strings.ToLower(filepath.ToSlash(envDB))
+		if lower == envLower ||
+			lower == envLower+"-wal" ||
+			lower == envLower+"-shm" ||
+			lower == envLower+"-journal" {
+			return true
+		}
+	}
+	return false
+}
+
+func isBrokerDBTarget(rawWord, expandedWord string, st *shellEvalState) bool {
+	upperRaw := strings.ToUpper(rawWord)
+	if strings.Contains(upperRaw, "COORD_BROKER_DB") {
+		return true
+	}
+	envDB := resolveBrokerDBEnv(st)
+	if isBrokerDBPathString(expandedWord, envDB) || isBrokerDBPathString(rawWord, envDB) {
+		return true
+	}
+	return false
+}
+
+func isSQLiteCLI(base string) bool {
+	switch strings.ToLower(strings.TrimSpace(base)) {
+	case "sqlite3", "sqlite", "sqlcipher":
+		return true
+	default:
+		return false
+	}
+}
+
+func textReferencesBrokerDB(s, envDB string) bool {
+	if strings.TrimSpace(s) == "" {
+		return false
+	}
+	if strings.Contains(strings.ToUpper(s), "COORD_BROKER_DB") {
+		return true
+	}
+	lower := strings.ToLower(filepath.ToSlash(s))
+	if strings.Contains(lower, "broker.db") {
+		return true
+	}
+	if defaultDB := strings.ToLower(filepath.ToSlash(store.DefaultDBPath())); defaultDB != "" && strings.Contains(lower, defaultDB) {
+		return true
+	}
+	if envDB != "" && strings.Contains(lower, strings.ToLower(filepath.ToSlash(envDB))) {
+		return true
+	}
+	return false
+}
+
+var (
+	sqliteDangerousSQLRe = regexp.MustCompile(`(?i)\b(attach|insert|update|delete|drop|alter|replace|create|vacuum|reindex|pragma)\b`)
+	sqliteDotCmdRe       = regexp.MustCompile(`(?im)(?:^|[;\n\r])\s*\.[a-z]+`)
+)
+
+func sqliteHasDangerousSQLOrDotCmd(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if sqliteDotCmdRe.MatchString(t) {
+		return true
+	}
+	return sqliteDangerousSQLRe.MatchString(t)
+}
+
+func sqliteArgsTargetBrokerDB(args, rawArgs []string, st *shellEvalState, envDB string) bool {
+	for i, a := range args {
+		raw := a
+		if i < len(rawArgs) {
+			raw = rawArgs[i]
+		}
+		if isBrokerDBTarget(raw, a, st) || textReferencesBrokerDB(raw, envDB) || textReferencesBrokerDB(a, envDB) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEvalState) (string, bool) {
+	if len(args) == 0 {
+		return "", false
+	}
+	rawAt := func(i int) string {
+		if i >= 0 && i < len(rawArgs) {
+			return rawArgs[i]
+		}
+		return args[i]
+	}
+
+	switch base {
+	case "sqlite3", "sqlite", "sqlcipher":
+		envDB := resolveBrokerDBEnv(st)
+		targetsDB := false
+		readOnlyFlag := false
+		allDBURIsReadOnly := true
+		hasUnsafeFlag := false
+		hasDangerousArg := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			raw := rawAt(i)
+			al := strings.ToLower(strings.TrimSpace(a))
+			if al == "-readonly" || al == "--readonly" {
+				readOnlyFlag = true
+				continue
+			}
+			if al == "-init" || al == "--init" || al == "-cmd" || al == "--cmd" {
+				hasUnsafeFlag = true
+				if i+1 < len(args) {
+					nextRaw := rawAt(i + 1)
+					if isBrokerDBTarget(nextRaw, args[i+1], st) || textReferencesBrokerDB(nextRaw, envDB) || textReferencesBrokerDB(args[i+1], envDB) {
+						targetsDB = true
+					}
+					if sqliteHasDangerousSQLOrDotCmd(args[i+1]) || sqliteHasDangerousSQLOrDotCmd(nextRaw) {
+						hasDangerousArg = true
+					}
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(al, "-init=") || strings.HasPrefix(al, "--init=") || strings.HasPrefix(al, "-cmd=") || strings.HasPrefix(al, "--cmd=") {
+				hasUnsafeFlag = true
+			}
+			directDB := isBrokerDBTarget(raw, a, st)
+			refDB := textReferencesBrokerDB(raw, envDB) || textReferencesBrokerDB(a, envDB)
+			if directDB || refDB {
+				targetsDB = true
+				if !directDB || !strings.Contains(al, "mode=ro") {
+					allDBURIsReadOnly = false
+				}
+			}
+			if !directDB && (sqliteHasDangerousSQLOrDotCmd(a) || sqliteHasDangerousSQLOrDotCmd(raw)) {
+				hasDangerousArg = true
+			}
+		}
+		if targetsDB && (hasUnsafeFlag || hasDangerousArg || (!readOnlyFlag && !allDBURIsReadOnly)) {
+			return base + " write coord-broker database", true
+		}
+		return "", false
+
+	case "rm", "unlink", "shred", "truncate", "touch", "chmod", "chown", "tee":
+		afterDD := false
+		for i, a := range args {
+			if !afterDD && a == "--" {
+				afterDD = true
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-") {
+				continue
+			}
+			if isBrokerDBTarget(rawAt(i), a, st) {
+				return base + " coord-broker database", true
+			}
+		}
+		return "", false
+
+	case "dd":
+		for i, a := range args {
+			if strings.HasPrefix(a, "of=") {
+				val := strings.TrimPrefix(a, "of=")
+				rawVal := strings.TrimPrefix(rawAt(i), "of=")
+				if isBrokerDBTarget(rawVal, val, st) {
+					return "dd write coord-broker database", true
+				}
+			}
+		}
+		return "", false
+
+	case "mv":
+		afterDD := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if !afterDD && a == "--" {
+				afterDD = true
+				continue
+			}
+			if !afterDD && (a == "-t" || a == "--target-directory") && i+1 < len(args) {
+				if isBrokerDBTarget(rawAt(i+1), args[i+1], st) {
+					return "mv coord-broker database", true
+				}
+				i++
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-t") && len(a) > 2 {
+				if isBrokerDBTarget(strings.TrimPrefix(rawAt(i), "-t"), a[2:], st) {
+					return "mv coord-broker database", true
+				}
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "--target-directory=") {
+				if isBrokerDBTarget(strings.TrimPrefix(rawAt(i), "--target-directory="), strings.TrimPrefix(a, "--target-directory="), st) {
+					return "mv coord-broker database", true
+				}
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-") {
+				continue
+			}
+			if isBrokerDBTarget(rawAt(i), a, st) {
+				return "mv coord-broker database", true
+			}
+		}
+		return "", false
+
+	case "cp", "install", "rsync", "ln":
+		afterDD := false
+		var posIdx []int
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if !afterDD && a == "--" {
+				afterDD = true
+				continue
+			}
+			if !afterDD && (a == "-t" || a == "--target-directory") && i+1 < len(args) {
+				if isBrokerDBTarget(rawAt(i+1), args[i+1], st) {
+					return base + " overwrite coord-broker database", true
+				}
+				i++
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-t") && len(a) > 2 {
+				if isBrokerDBTarget(strings.TrimPrefix(rawAt(i), "-t"), a[2:], st) {
+					return base + " overwrite coord-broker database", true
+				}
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "--target-directory=") {
+				if isBrokerDBTarget(strings.TrimPrefix(rawAt(i), "--target-directory="), strings.TrimPrefix(a, "--target-directory="), st) {
+					return base + " overwrite coord-broker database", true
+				}
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-") {
+				continue
+			}
+			posIdx = append(posIdx, i)
+		}
+		if len(posIdx) > 0 {
+			last := posIdx[len(posIdx)-1]
+			if isBrokerDBTarget(rawAt(last), args[last], st) {
+				return base + " overwrite coord-broker database", true
+			}
+		}
+		return "", false
+
+	case "sed":
+		inPlace := false
+		afterDD := false
+		hasScriptFlag := false
+		var posIdx []int
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if !afterDD && a == "--" {
+				afterDD = true
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-") && len(a) > 1 {
+				if a == "-i" {
+					inPlace = true
+					if i+1 < len(args) && (args[i+1] == "" || strings.HasPrefix(args[i+1], ".")) {
+						i++
+					}
+					continue
+				}
+				if strings.HasPrefix(a, "--in-place") {
+					inPlace = true
+					continue
+				}
+				if !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'i') {
+					inPlace = true
+				}
+				if a == "-e" || a == "-f" || a == "--expression" || a == "--file" {
+					hasScriptFlag = true
+					if i+1 < len(args) {
+						i++
+					}
+				} else if strings.HasPrefix(a, "--expression=") || strings.HasPrefix(a, "--file=") {
+					hasScriptFlag = true
+				}
+				continue
+			}
+			posIdx = append(posIdx, i)
+		}
+		if inPlace {
+			start := 0
+			if !hasScriptFlag && len(posIdx) > 0 {
+				start = 1
+			}
+			for _, idx := range posIdx[start:] {
+				if isBrokerDBTarget(rawAt(idx), args[idx], st) {
+					return "sed -i coord-broker database", true
+				}
+			}
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func extractPipedScriptLiteralsWithState(stmt *syntax.Stmt, st *shellEvalState) string {
+	if stmt == nil {
+		return ""
+	}
+	var parts []string
+	syntax.Walk(stmt, func(n syntax.Node) bool {
+		if call, ok := n.(*syntax.CallExpr); ok && len(call.Args) >= 2 {
+			cmdVal, _ := evalWordWithVars(call.Args[0], st)
+			cmd := strings.ToLower(filepath.Base(cmdVal))
+			if cmd == "echo" || cmd == "printf" {
+				for _, arg := range call.Args[1:] {
+					val, _ := evalWordWithVars(arg, st)
+					if val != "" && val != "-n" && val != "-e" {
+						parts = append(parts, val)
+					}
+				}
+			}
+		}
+		return true
+	})
+	return strings.Join(parts, "\n")
+}
+
+func isProtectedAgentIdentityVar(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAgentEnvStripCall(words []string, assigns []*syntax.Assign) bool {
+	for _, as := range assigns {
+		if as != nil && as.Name != nil && isProtectedAgentIdentityVar(as.Name.Value) {
+			return true
+		}
+	}
+	if len(words) == 0 {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(words[0]))
+	if base == "unset" {
+		for _, a := range words[1:] {
+			if isProtectedAgentIdentityVar(a) {
+				return true
+			}
+		}
+		return false
+	}
+	if base == "env" {
+		for i := 1; i < len(words); i++ {
+			a := strings.TrimSpace(words[i])
+			if a == "--" {
+				break
+			}
+			if a == "-i" || a == "-" || a == "--ignore-environment" {
+				return true
+			}
+			if a == "-u" || a == "--unset" {
+				if i+1 < len(words) && isProtectedAgentIdentityVar(words[i+1]) {
+					return true
+				}
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "--unset=") {
+				if isProtectedAgentIdentityVar(strings.TrimPrefix(a, "--unset=")) {
+					return true
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "-u") && len(a) > 2 {
+				if isProtectedAgentIdentityVar(strings.TrimPrefix(a, "-u")) {
+					return true
+				}
+				continue
+			}
+			if eq := strings.IndexByte(a, '='); eq > 0 {
+				if isProtectedAgentIdentityVar(a[:eq]) {
+					return true
+				}
+				continue
+			}
+			if !strings.HasPrefix(a, "-") {
+				break
+			}
+		}
+	}
+	return false
+}
+
+func checkWakeupCLIAccess(sub string, args []string, callerSessionID, rootSessionID string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		a := strings.TrimSpace(args[i])
+		al := strings.ToLower(a)
+		if al == "--global" || al == "-global" || strings.HasPrefix(al, "--global=") || strings.HasPrefix(al, "-global=") || a == "*" {
+			return "coord-broker wakeup " + sub + " --global", true
+		}
+		var target string
+		hasSessionFlag := false
+		switch {
+		case al == "--session" || al == "-session":
+			hasSessionFlag = true
+			if i+1 < len(args) {
+				target = strings.TrimSpace(args[i+1])
+				i++
+			}
+		case strings.HasPrefix(al, "--session="):
+			hasSessionFlag = true
+			target = strings.TrimSpace(a[len("--session="):])
+		case strings.HasPrefix(al, "-session="):
+			hasSessionFlag = true
+			target = strings.TrimSpace(a[len("-session="):])
+		}
+		if hasSessionFlag {
+			if target == "*" {
+				return "coord-broker wakeup " + sub + " --session=*", true
+			}
+			if target != "" && (callerSessionID != "" || rootSessionID != "") {
+				if target != callerSessionID && target != rootSessionID {
+					return fmt.Sprintf("coord-broker wakeup %s --session %s (cross-session)", sub, target), true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func unescapeUnquotedLit(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			b.WriteByte(s[i])
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func unescapeDblQuotedLit(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			next := s[i+1]
+			if next == '$' || next == '"' || next == '\\' || next == '`' || next == '\n' {
+				i++
+				b.WriteByte(next)
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func printSyntaxNode(node syntax.Node) string {
+	var tmp bytes.Buffer
+	if syntax.NewPrinter().Print(&tmp, node) == nil {
+		return tmp.String()
+	}
+	return ""
+}
+
+func evalParamExp(pe *syntax.ParamExp, st *shellEvalState) (string, bool) {
+	if pe == nil {
+		return "", false
+	}
+	raw := printSyntaxNode(pe)
+	if pe.Param == nil || pe.Excl || pe.Length || pe.Slice != nil || pe.Repl != nil || pe.Index != nil {
+		return raw, true
+	}
+	name := pe.Param.Value
+	if name == "" {
+		return raw, true
+	}
+	// Special shell parameters ($?, $#, $@, $*, $1..$9, $$, $!) cannot be resolved statically.
+	if len(name) == 1 && !((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z') || name[0] == '_') {
+		return raw, true
+	}
+
+	var v shellVarVal
+	var ok bool
+	if st != nil {
+		v, ok = st.vars[name]
+		if !ok {
+			switch name {
+			case "PWD":
+				v = shellVarVal{val: st.cwd, unresolved: st.cwdUnres}
+				ok = true
+			case "OLDPWD":
+				if st.oldPwd != "" || st.oldUnres {
+					v = shellVarVal{val: st.oldPwd, unresolved: st.oldUnres}
+					ok = true
+				}
+			case "HOME":
+				if h := strings.TrimSpace(os.Getenv("HOME")); h != "" {
+					v = shellVarVal{val: h}
+					ok = true
+				}
+			}
+		}
+	}
+
+	if pe.Exp != nil {
+		switch pe.Exp.Op {
+		case syntax.DefaultUnsetOrNull:
+			if !ok || (!v.unresolved && v.val == "") {
+				return evalWordWithVars(pe.Exp.Word, st)
+			}
+			if v.unresolved {
+				return raw, true
+			}
+			return v.val, false
+		case syntax.DefaultUnset:
+			if !ok {
+				return evalWordWithVars(pe.Exp.Word, st)
+			}
+			if v.unresolved {
+				return raw, true
+			}
+			return v.val, false
+		case syntax.AssignUnsetOrNull:
+			if !ok || (!v.unresolved && v.val == "") {
+				defVal, defUnres := evalWordWithVars(pe.Exp.Word, st)
+				if st != nil {
+					st.vars[name] = shellVarVal{val: defVal, unresolved: defUnres}
+				}
+				return defVal, defUnres
+			}
+			if v.unresolved {
+				return raw, true
+			}
+			return v.val, false
+		case syntax.AssignUnset:
+			if !ok {
+				defVal, defUnres := evalWordWithVars(pe.Exp.Word, st)
+				if st != nil {
+					st.vars[name] = shellVarVal{val: defVal, unresolved: defUnres}
+				}
+				return defVal, defUnres
+			}
+			if v.unresolved {
+				return raw, true
+			}
+			return v.val, false
+		case syntax.AlternateUnsetOrNull:
+			if !ok || (!v.unresolved && v.val == "") {
+				return "", false
+			}
+			if v.unresolved {
+				return raw, true
+			}
+			return evalWordWithVars(pe.Exp.Word, st)
+		case syntax.AlternateUnset:
+			if !ok {
+				return "", false
+			}
+			if v.unresolved {
+				return raw, true
+			}
+			return evalWordWithVars(pe.Exp.Word, st)
+		default:
+			return raw, true
+		}
+	}
+
+	if !ok {
+		return raw, true
+	}
+	if v.unresolved {
+		if strings.Contains(v.val, "$") {
+			return v.val, true
+		}
+		return raw, true
+	}
+	return v.val, false
+}
+
+func evalWordWithVars(w *syntax.Word, st *shellEvalState) (string, bool) {
+	if w == nil {
+		return "", false
+	}
+	var b strings.Builder
+	unresolved := false
+	for idx, part := range w.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			val := unescapeUnquotedLit(p.Value)
+			if idx == 0 && (val == "~" || strings.HasPrefix(val, "~/")) && !strings.HasPrefix(p.Value, `\~`) {
+				if st != nil {
+					home, homeUnres := st.homeDir()
+					if homeUnres {
+						unresolved = true
+						b.WriteString(val)
+					} else if val == "~" {
+						b.WriteString(home)
+					} else {
+						b.WriteString(filepath.Join(home, val[2:]))
+					}
+					continue
+				}
+			}
+			b.WriteString(val)
+		case *syntax.SglQuoted:
+			// NEVER expand variables inside single quotes.
+			b.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				switch inner := dp.(type) {
+				case *syntax.Lit:
+					b.WriteString(unescapeDblQuotedLit(inner.Value))
+				case *syntax.ParamExp:
+					v, u := evalParamExp(inner, st)
+					b.WriteString(v)
+					if u {
+						unresolved = true
+					}
+				default:
+					b.WriteString(printSyntaxNode(inner))
+					unresolved = true
+				}
+			}
+		case *syntax.ParamExp:
+			v, u := evalParamExp(p, st)
+			b.WriteString(v)
+			if u {
+				unresolved = true
+			}
+		default:
+			b.WriteString(printSyntaxNode(part))
+			unresolved = true
+		}
+	}
+	return b.String(), unresolved
+}
+
+func wordHasExpansion(w *syntax.Word) bool {
+	if w == nil {
+		return false
+	}
+	for _, p := range w.Parts {
+		switch dp := p.(type) {
+		case *syntax.ParamExp, *syntax.CmdSubst:
+			return true
+		case *syntax.DblQuoted:
+			for _, inner := range dp.Parts {
+				switch inner.(type) {
+				case *syntax.ParamExp, *syntax.CmdSubst:
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func evalShellWordLiteral(w *syntax.Word) string {
+	if w == nil {
+		return ""
+	}
+	var b strings.Builder
+	printer := syntax.NewPrinter()
+	for _, part := range w.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			b.WriteString(p.Value)
+		case *syntax.SglQuoted:
+			b.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				if lit, ok := dp.(*syntax.Lit); ok {
+					b.WriteString(lit.Value)
+				} else {
+					var tmp bytes.Buffer
+					if printer.Print(&tmp, dp) == nil {
+						b.WriteString(tmp.String())
+					}
+				}
+			}
+		default:
+			var tmp bytes.Buffer
+			if printer.Print(&tmp, part) == nil {
+				b.WriteString(tmp.String())
+			}
+		}
+	}
+	return b.String()
+}
+
+type unwrappedCommand struct {
+	exe          string
+	args         []string
+	argsUnres    []bool
+	cwd          string
+	cwdUnres     bool
+	strippedEnv  bool
+	splitScripts []string
+	envOverrides map[string]shellVarVal
+}
+
+func unwrapGateWrappersChecked(words []string, wordUnres []bool, st *shellEvalState) unwrappedCommand {
+	res := unwrappedCommand{
+		cwd:          st.cwd,
+		cwdUnres:     st.cwdUnres,
+		envOverrides: make(map[string]shellVarVal),
+	}
+	if len(words) == 0 {
+		return res
+	}
+	curExe := strings.TrimSpace(words[0])
+	curArgs := words[1:]
+	var curUnres []bool
+	if len(wordUnres) > 1 {
+		curUnres = wordUnres[1:]
+	} else {
+		curUnres = make([]bool, len(curArgs))
+	}
+
+	resolveChdir := func(dir string, unres bool) {
+		tmp := &shellEvalState{cwd: res.cwd, cwdUnres: res.cwdUnres}
+		res.cwd, res.cwdUnres = tmp.resolveDir(dir, unres)
+	}
+
+	for depth := 0; depth < 8 && curExe != ""; depth++ {
+		if isAgentEnvStripCall(append([]string{curExe}, curArgs...), nil) {
+			res.strippedEnv = true
+		}
+		base := strings.ToLower(filepath.Base(curExe))
+		switch base {
+		case "env", "command", "nohup", "nice", "time", "exec", "builtin":
+			i := 0
+			for i < len(curArgs) {
+				a := strings.TrimSpace(curArgs[i])
+				aUnres := i < len(curUnres) && curUnres[i]
+				if a == "--" {
+					i++
+					break
+				}
+				if base == "env" {
+					if a == "-S" || a == "--split-string" {
+						if i+1 < len(curArgs) {
+							res.splitScripts = append(res.splitScripts, curArgs[i+1])
+							i += 2
+							continue
+						}
+					}
+					if strings.HasPrefix(a, "--split-string=") {
+						res.splitScripts = append(res.splitScripts, strings.TrimPrefix(a, "--split-string="))
+						i++
+						continue
+					}
+					if strings.HasPrefix(a, "-S") && len(a) > 2 {
+						res.splitScripts = append(res.splitScripts, strings.TrimPrefix(a, "-S"))
+						i++
+						continue
+					}
+					if (a == "-C" || a == "--chdir") && i+1 < len(curArgs) {
+						nextUnres := i+1 < len(curUnres) && curUnres[i+1]
+						resolveChdir(curArgs[i+1], nextUnres)
+						i += 2
+						continue
+					}
+					if strings.HasPrefix(a, "--chdir=") {
+						resolveChdir(strings.TrimPrefix(a, "--chdir="), aUnres)
+						i++
+						continue
+					}
+					if strings.HasPrefix(a, "-C") && len(a) > 2 {
+						resolveChdir(a[2:], aUnres)
+						i++
+						continue
+					}
+				}
+				if strings.HasPrefix(a, "-") {
+					if (base == "env" && (a == "-u" || a == "--unset")) || (base == "nice" && a == "-n") {
+						i += 2
+						continue
+					}
+					i++
+					continue
+				}
+				if base == "env" && strings.Contains(a, "=") && !strings.HasPrefix(a, "=") {
+					if eq := strings.IndexByte(a, '='); eq > 0 {
+						res.envOverrides[a[:eq]] = shellVarVal{val: a[eq+1:], unresolved: aUnres}
+					}
+					i++
+					continue
+				}
+				break
+			}
+			if i >= len(curArgs) {
+				res.exe = ""
+				res.args = nil
+				res.argsUnres = nil
+				return res
+			}
+			curExe = curArgs[i]
+			curArgs = curArgs[i+1:]
+			if i+1 <= len(curUnres) {
+				curUnres = curUnres[i+1:]
+			} else {
+				curUnres = nil
+			}
+		default:
+			res.exe = curExe
+			res.args = curArgs
+			res.argsUnres = curUnres
+			return res
+		}
+	}
+	res.exe = curExe
+	res.args = curArgs
+	res.argsUnres = curUnres
+	return res
+}
+
+func isInlineInterpreter(base string) bool {
+	if base == "python" || base == "python3" || strings.HasPrefix(base, "python3.") ||
+		base == "node" || base == "nodejs" || base == "bun" || base == "deno" ||
+		base == "ruby" || base == "perl" {
+		return true
+	}
+	return false
+}
+
+func inlineScriptAttemptsOperatorBypass(args []string) bool {
+	joined := strings.Join(args, " ")
+	upper := strings.ToUpper(joined)
+	if strings.Contains(upper, "ANTIGRAVITY_AGENT") ||
+		strings.Contains(upper, "ANTIGRAVITY_CONVERSATION_ID") ||
+		strings.Contains(upper, "ANTIGRAVITY_ROOT_CONVERSATION_ID") ||
+		strings.Contains(upper, "COORD_BROKER_DB") {
+		return true
+	}
+	lower := strings.ToLower(joined)
+	if strings.Contains(lower, "serve-mcp") || strings.Contains(lower, "broker.db") {
+		return true
+	}
+	if envDB := strings.ToLower(strings.TrimSpace(os.Getenv("COORD_BROKER_DB"))); envDB != "" && strings.Contains(lower, envDB) {
+		return true
+	}
+	if (strings.Contains(lower, "coord-broker") || strings.Contains(lower, "wakeup") || strings.Contains(lower, "goal")) &&
+		(strings.Contains(lower, "unlock") || strings.Contains(lower, "accept-risk") ||
+			strings.Contains(lower, "record-evidence") || strings.Contains(lower, "resolve-defect") ||
+			strings.Contains(lower, "--global") || strings.Contains(lower, "-global") ||
+			strings.Contains(lower, "--session=*") || strings.Contains(lower, "-session=*")) {
+		return true
+	}
+	return false
+}
+
+func isGateShell(base string) bool {
+	switch base {
+	case "sh", "bash", "zsh", "dash", "ash", "ksh":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractGateShellScript(args []string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		a := strings.TrimSpace(args[i])
+		if a == "--" {
+			return "", false
+		}
+		if a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')) {
+			if i+1 < len(args) {
+				return args[i+1], true
+			}
+		}
+	}
+	return "", false
+}
+
+type gitDirSpec struct {
+	dir    string
+	unres  bool
+	isSet  bool
+}
+
+type parsedGitCommand struct {
+	primaryDir   string
+	primaryUnres bool
+	allDirs      []shellDirEntry
+	rawSub       string
+	subArgs      []string
+	subArgsUnres []bool
+	pushAliases  map[string]bool
+}
+
+func parseGitCommandDetails(args []string, argsUnres []bool, curCwd string, curCwdUnres bool, cmdEnv map[string]shellVarVal) parsedGitCommand {
+	cDir, cUnres := curCwd, curCwdUnres
+	hasDashC := false
+	var gitDirSpecVal, workTreeSpecVal gitDirSpec
+
+	resolveRel := func(baseDir string, baseUnres bool, raw string, rawUnres bool, stripDotGit bool) (string, bool) {
+		tmp := &shellEvalState{cwd: baseDir, cwdUnres: baseUnres}
+		d, nu := tmp.resolveDir(raw, rawUnres)
+		if stripDotGit && !nu && filepath.Base(d) == ".git" {
+			d = filepath.Dir(d)
+		}
+		return d, nu
+	}
+
+	if gd, ok := cmdEnv["GIT_DIR"]; ok && (gd.val != "" || gd.unresolved) {
+		d, u := resolveRel(curCwd, curCwdUnres, gd.val, gd.unresolved, true)
+		gitDirSpecVal = gitDirSpec{dir: d, unres: u, isSet: true}
+	}
+	if wt, ok := cmdEnv["GIT_WORK_TREE"]; ok && (wt.val != "" || wt.unresolved) {
+		d, u := resolveRel(curCwd, curCwdUnres, wt.val, wt.unresolved, false)
+		workTreeSpecVal = gitDirSpec{dir: d, unres: u, isSet: true}
+	}
+
+	pushAliases := make(map[string]bool)
+	unresAt := func(idx int) bool {
+		return idx >= 0 && idx < len(argsUnres) && argsUnres[idx]
+	}
+
+	rawSub := ""
+	var subArgs []string
+	var subArgsUnres []bool
+
+	i := 0
+	for i < len(args) {
+		a := strings.TrimSpace(args[i])
+		switch {
+		case a == "-C" && i+1 < len(args):
+			cDir, cUnres = resolveRel(cDir, cUnres, args[i+1], unresAt(i+1), false)
+			hasDashC = true
+			i += 2
+			continue
+		case strings.HasPrefix(a, "-C") && len(a) > 2:
+			cDir, cUnres = resolveRel(cDir, cUnres, a[2:], unresAt(i), false)
+			hasDashC = true
+			i++
+			continue
+		case a == "--work-tree" && i+1 < len(args):
+			d, u := resolveRel(cDir, cUnres, args[i+1], unresAt(i+1), false)
+			workTreeSpecVal = gitDirSpec{dir: d, unres: u, isSet: true}
+			i += 2
+			continue
+		case a == "--git-dir" && i+1 < len(args):
+			d, u := resolveRel(cDir, cUnres, args[i+1], unresAt(i+1), true)
+			gitDirSpecVal = gitDirSpec{dir: d, unres: u, isSet: true}
+			i += 2
+			continue
+		case strings.HasPrefix(a, "--work-tree="):
+			d, u := resolveRel(cDir, cUnres, strings.TrimPrefix(a, "--work-tree="), unresAt(i), false)
+			workTreeSpecVal = gitDirSpec{dir: d, unres: u, isSet: true}
+			i++
+			continue
+		case strings.HasPrefix(a, "--git-dir="):
+			d, u := resolveRel(cDir, cUnres, strings.TrimPrefix(a, "--git-dir="), unresAt(i), true)
+			gitDirSpecVal = gitDirSpec{dir: d, unres: u, isSet: true}
+			i++
+			continue
+		case a == "-c" && i+1 < len(args):
+			registerGitPushAlias(args[i+1], pushAliases)
+			i += 2
+			continue
+		case strings.HasPrefix(a, "-c") && len(a) > 2:
+			registerGitPushAlias(a[2:], pushAliases)
+			i++
+			continue
+		case (a == "--namespace" || a == "--super-prefix" || a == "--config-env") && i+1 < len(args):
+			i += 2
+			continue
+		case strings.HasPrefix(a, "-"):
+			i++
+			continue
+		default:
+			rawSub = a
+			subArgs = args[i+1:]
+			if i+1 <= len(argsUnres) {
+				subArgsUnres = argsUnres[i+1:]
+			}
+			i = len(args)
+		}
+	}
+
+	// Build distinct target directories in precedence order:
+	// GIT_DIR / --git-dir takes precedence over -C in real git; never let -C overwrite it.
+	var dirs []shellDirEntry
+	addUniqueDir := func(d string, u bool) {
+		for idx, existing := range dirs {
+			if existing.dir == d {
+				if u && !existing.unresolved {
+					dirs[idx].unresolved = true
+				}
+				return
+			}
+		}
+		dirs = append(dirs, shellDirEntry{dir: d, unresolved: u})
+	}
+	if gitDirSpecVal.isSet {
+		addUniqueDir(gitDirSpecVal.dir, gitDirSpecVal.unres)
+	}
+	if workTreeSpecVal.isSet {
+		addUniqueDir(workTreeSpecVal.dir, workTreeSpecVal.unres)
+	}
+	if hasDashC || (!gitDirSpecVal.isSet && !workTreeSpecVal.isSet) {
+		addUniqueDir(cDir, cUnres)
+	}
+	primary := shellDirEntry{dir: cDir, unresolved: cUnres}
+	if len(dirs) > 0 {
+		primary = dirs[0]
+	}
+
+	return parsedGitCommand{
+		primaryDir:   primary.dir,
+		primaryUnres: primary.unresolved,
+		allDirs:      dirs,
+		rawSub:       rawSub,
+		subArgs:      subArgs,
+		subArgsUnres: subArgsUnres,
+		pushAliases:  pushAliases,
+	}
+}
+
+func parseGitGlobalAndSubcommand(args []string, argsUnres []bool, curCwd string, curCwdUnres bool, cmdEnv map[string]shellVarVal) (targetDir string, dirUnres bool, sub string, subArgs []string, subArgsUnres []bool, pushAliases map[string]bool) {
+	p := parseGitCommandDetails(args, argsUnres, curCwd, curCwdUnres, cmdEnv)
+	return p.primaryDir, p.primaryUnres, p.rawSub, p.subArgs, p.subArgsUnres, p.pushAliases
+}
+
+func extractGitPushRefspecs(subArgs []string, subArgsUnres []bool) ([]string, []bool) {
+	isDelete := false
+	afterDD := false
+	var pos []string
+	var posUnres []bool
+	unresAt := func(i int) bool {
+		return i >= 0 && i < len(subArgsUnres) && subArgsUnres[i]
+	}
+
+	for i := 0; i < len(subArgs); i++ {
+		a := strings.TrimSpace(subArgs[i])
+		if !afterDD && a == "--" {
+			afterDD = true
+			continue
+		}
+		if !afterDD && strings.HasPrefix(a, "-") {
+			if a == "-d" || a == "--delete" {
+				isDelete = true
+				continue
+			}
+			if a == "-o" || a == "--push-option" || a == "--repo" || a == "--receive-pack" || a == "--exec" {
+				i++
+				continue
+			}
+			continue
+		}
+		pos = append(pos, a)
+		posUnres = append(posUnres, unresAt(i))
+	}
+	if isDelete || len(pos) < 2 {
+		return nil, nil
+	}
+	return pos[1:], posUnres[1:]
+}
+
+func parseGitDeliveryTargets(args []string, argsUnres []bool, curCwd string, curCwdUnres bool, cmdEnv map[string]shellVarVal) []DeliveryTarget {
+	p := parseGitCommandDetails(args, argsUnres, curCwd, curCwdUnres, cmdEnv)
+	sub := strings.ToLower(p.rawSub)
+	if sub != "push" && !p.pushAliases[p.rawSub] && !p.pushAliases[sub] {
+		return nil
+	}
+	refspecs, refUnres := extractGitPushRefspecs(p.subArgs, p.subArgsUnres)
+	var out []DeliveryTarget
+	for _, d := range p.allDirs {
+		if len(refspecs) == 0 {
+			out = append(out, DeliveryTarget{
+				TargetDir:     d.dir,
+				Action:        "git push",
+				UnresolvedVar: d.unresolved,
+			})
+			continue
+		}
+		for i, rs := range refspecs {
+			u := d.unresolved || (i < len(refUnres) && refUnres[i])
+			out = append(out, DeliveryTarget{
+				TargetDir:     d.dir,
+				Action:        "git push",
+				Refspec:       rs,
+				UnresolvedVar: u,
+			})
+		}
+	}
+	return out
+}
+
+func registerGitPushAlias(kv string, pushAliases map[string]bool) {
+	if strings.HasPrefix(strings.ToLower(kv), "alias.") {
+		if eq := strings.IndexByte(kv, '='); eq > 6 {
+			aliasName := strings.TrimSpace(kv[6:eq])
+			aliasVal := strings.ToLower(strings.TrimSpace(kv[eq+1:]))
+			if strings.Contains(aliasVal, "push") {
+				pushAliases[aliasName] = true
+			}
+		}
+	}
+}
+
+func hasSubcommandPair(args []string, first string, seconds ...string) bool {
+	secSet := make(map[string]bool, len(seconds))
+	for _, s := range seconds {
+		secSet[s] = true
+	}
+	foundFirst := false
+	for i := 0; i < len(args); i++ {
+		a := strings.ToLower(strings.TrimSpace(args[i]))
+		if strings.HasPrefix(a, "-") {
+			// Skip value for common short/long global flags like `-R org/repo`, `--repo org/repo`.
+			if a == "-r" || a == "--repo" || a == "-h" || a == "--hostname" {
+				i++
+			}
+			continue
+		}
+		if !foundFirst {
+			if a == first {
+				foundFirst = true
+			} else {
+				return false
+			}
+		} else {
+			return secSet[a]
+		}
+	}
+	return false
+}
+
+// CheckEditGuard checks whether editing/writing targetPath violates Tier-0/Maker locks or
+// collides with any active, non-stalled sibling session's claimed paths, live auto-touched paths,
+// live modified worktree files (Option A), or Serial Merge Train prefixes.
 func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, explicitSessionID string) (EditGuardResult, error) {
 	if strings.TrimSpace(targetPath) == "" {
 		return EditGuardResult{Allowed: true, Note: "edit guard skipped"}, nil
@@ -308,6 +2527,8 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 	selfID := resolveSelfSessionID(active, explicitSessionID, canonRoot, canonWT)
 	now := time.Now().UTC()
 	stalledAfter := reconcile.StalledThreshold()
+	myTrain := matchingSerialTrainPrefixes([]string{relPath})
+	cachedChanged := make(map[string][]string)
 
 	var blocked []GuardConflict
 	for _, sib := range active {
@@ -320,8 +2541,11 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 		if shouldSkipSibling(st, sib, selfID, canonRoot, now, stalledAfter) {
 			continue
 		}
-
-		// Skip sibling rows registered against the same worktree only when selfID couldn't be identified.
+		if selfID != "" && st != nil {
+			if waived, wErr := st.HasActivePairPathWaiver(canonRoot, selfID, sib.SessionID, relPath); wErr == nil && waived {
+				continue
+			}
+		}
 		if ov := findPathOverlaps([]string{relPath}, sib.ClaimedPaths); len(ov) > 0 {
 			blocked = append(blocked, GuardConflict{
 				OtherSessionID: sib.SessionID,
@@ -331,7 +2555,8 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 			})
 			continue
 		}
-		if ov := findPathOverlaps([]string{relPath}, sib.TouchedPaths); len(ov) > 0 {
+		activeTouched := liveTouchedPaths(ctx, sib, canonWT, cachedChanged)
+		if ov := findPathOverlaps([]string{relPath}, activeTouched); len(ov) > 0 {
 			blocked = append(blocked, GuardConflict{
 				OtherSessionID: sib.SessionID,
 				Branch:         sib.Branch,
@@ -339,6 +2564,17 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 				Source:         "touched",
 			})
 			continue
+		}
+		if len(myTrain) > 0 {
+			if ov := hasSerialTrainOverlap(myTrain, append(append([]string(nil), sib.ClaimedPaths...), activeTouched...)); len(ov) > 0 {
+				blocked = append(blocked, GuardConflict{
+					OtherSessionID: sib.SessionID,
+					Branch:         sib.Branch,
+					OverlapPaths:   ov,
+					Source:         "serial_merge_train",
+				})
+				continue
+			}
 		}
 		if sib.WorktreePath != "" && canonicalWT(sib.WorktreePath) != canonWT {
 			if reconcile.CheckWorktreePathModified(ctx, sib.WorktreePath, relPath) {
@@ -349,6 +2585,22 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 					Source:         "worktree",
 				})
 				continue
+			}
+			if len(myTrain) > 0 {
+				key := canonicalWT(sib.WorktreePath)
+				sibChanged, ok := cachedChanged[key]
+				if !ok {
+					sibChanged = reconcile.ListWorktreeChangedFiles(ctx, sib.WorktreePath)
+					cachedChanged[key] = sibChanged
+				}
+				if ov := hasSerialTrainOverlap(myTrain, sibChanged); len(ov) > 0 {
+					blocked = append(blocked, GuardConflict{
+						OtherSessionID: sib.SessionID,
+						Branch:         sib.Branch,
+						OverlapPaths:   ov,
+						Source:         "serial_merge_train",
+					})
+				}
 			}
 		}
 	}
@@ -405,6 +2657,8 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 	selfID := resolveSelfSessionID(active, explicitSessionID, canonRoot, canonWT)
 	now := time.Now().UTC()
 	stalledAfter := reconcile.StalledThreshold()
+	myTrain := matchingSerialTrainPrefixes(files)
+	cachedChanged := make(map[string][]string)
 
 	var blocked []GuardConflict
 	for _, sib := range active {
@@ -418,8 +2672,27 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 			continue
 		}
 
-		// Check claimed, touched, and live sibling worktree changes.
-		if ov := findPathOverlaps(files, sib.ClaimedPaths); len(ov) > 0 {
+		checkFiles := files
+		sibTrain := myTrain
+		if selfID != "" && st != nil {
+			filtered := make([]string, 0, len(files))
+			for _, f := range files {
+				if waived, wErr := st.HasActivePairPathWaiver(canonRoot, selfID, sib.SessionID, f); wErr == nil && waived {
+					continue
+				}
+				filtered = append(filtered, f)
+			}
+			checkFiles = filtered
+			if len(checkFiles) == 0 {
+				continue
+			}
+			if len(checkFiles) != len(files) {
+				sibTrain = matchingSerialTrainPrefixes(checkFiles)
+			}
+		}
+
+		// Check claimed, live touched, Serial Merge Train prefixes, and live sibling worktree changes.
+		if ov := findPathOverlaps(checkFiles, sib.ClaimedPaths); len(ov) > 0 {
 			blocked = append(blocked, GuardConflict{
 				OtherSessionID: sib.SessionID,
 				Branch:         sib.Branch,
@@ -428,7 +2701,8 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 			})
 			continue
 		}
-		if ov := findPathOverlaps(files, sib.TouchedPaths); len(ov) > 0 {
+		activeTouched := liveTouchedPaths(ctx, sib, canonWT, cachedChanged)
+		if ov := findPathOverlaps(checkFiles, activeTouched); len(ov) > 0 {
 			blocked = append(blocked, GuardConflict{
 				OtherSessionID: sib.SessionID,
 				Branch:         sib.Branch,
@@ -437,9 +2711,25 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 			})
 			continue
 		}
+		if len(sibTrain) > 0 {
+			if ov := hasSerialTrainOverlap(sibTrain, append(append([]string(nil), sib.ClaimedPaths...), activeTouched...)); len(ov) > 0 {
+				blocked = append(blocked, GuardConflict{
+					OtherSessionID: sib.SessionID,
+					Branch:         sib.Branch,
+					OverlapPaths:   ov,
+					Source:         "serial_merge_train",
+				})
+				continue
+			}
+		}
 		if sib.WorktreePath != "" && canonicalWT(sib.WorktreePath) != canonWT {
-			sibChanged := reconcile.ListWorktreeChangedFiles(ctx, sib.WorktreePath)
-			if ov := findPathOverlaps(files, sibChanged); len(ov) > 0 {
+			key := canonicalWT(sib.WorktreePath)
+			sibChanged, ok := cachedChanged[key]
+			if !ok {
+				sibChanged = reconcile.ListWorktreeChangedFiles(ctx, sib.WorktreePath)
+				cachedChanged[key] = sibChanged
+			}
+			if ov := findPathOverlaps(checkFiles, sibChanged); len(ov) > 0 {
 				blocked = append(blocked, GuardConflict{
 					OtherSessionID: sib.SessionID,
 					Branch:         sib.Branch,
@@ -447,6 +2737,16 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 					Source:         "worktree",
 				})
 				continue
+			}
+			if len(sibTrain) > 0 {
+				if ov := hasSerialTrainOverlap(sibTrain, sibChanged); len(ov) > 0 {
+					blocked = append(blocked, GuardConflict{
+						OtherSessionID: sib.SessionID,
+						Branch:         sib.Branch,
+						OverlapPaths:   ov,
+						Source:         "serial_merge_train",
+					})
+				}
 			}
 		}
 	}
@@ -509,6 +2809,421 @@ func extractGitDirOverride(segment, fallback string) string {
 	return dir
 }
 
+// stripHeredocBodies removes heredoc body content using mvdan.cc/sh/v3/syntax so string literals
+// inside embedded python/node scripts do not falsely trigger git commit/push regexes.
+func stripHeredocBodies(src string) (string, bool) {
+	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err := parser.Parse(strings.NewReader(src), "cmd")
+	if err != nil {
+		return "", false
+	}
+	syntax.Walk(file, func(n syntax.Node) bool {
+		if r, ok := n.(*syntax.Redirect); ok && r.Hdoc != nil {
+			r.Hdoc = nil
+		}
+		return true
+	})
+	var buf bytes.Buffer
+	if err := syntax.NewPrinter().Print(&buf, file); err != nil {
+		return "", false
+	}
+	return buf.String(), true
+}
+
+type commandGuardAction struct {
+	kind       string // add | commit | push | shell_write
+	targetDir  string
+	subArgs    []string
+	writePaths []string
+}
+
+func collectCommandGuardActionsAST(src string, st *shellEvalState, policyActive bool, depth int) ([]commandGuardAction, bool) {
+	if depth > 4 || strings.TrimSpace(src) == "" {
+		return nil, true
+	}
+	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err := parser.Parse(strings.NewReader(src), "cmd")
+	if err != nil {
+		return nil, false
+	}
+	var actions []commandGuardAction
+	walkStmtsForCommandGuard(file.Stmts, st, policyActive, depth, &actions)
+	return actions, true
+}
+
+func walkStmtsForCommandGuard(stmts []*syntax.Stmt, st *shellEvalState, policyActive bool, depth int, actions *[]commandGuardAction) {
+	for _, stmt := range stmts {
+		walkStmtForCommandGuard(stmt, st, policyActive, depth, actions)
+	}
+}
+
+func walkStmtForCommandGuard(stmt *syntax.Stmt, st *shellEvalState, policyActive bool, depth int, actions *[]commandGuardAction) {
+	if stmt == nil {
+		return
+	}
+	if policyActive && len(stmt.Redirs) > 0 {
+		var redirTargets []string
+		for _, redir := range stmt.Redirs {
+			if redir != nil && isOutputRedirOp(redir.Op) && redir.Word != nil {
+				t, _ := evalWordWithVars(redir.Word, st)
+				t = strings.TrimSpace(t)
+				if t != "" && t != "/dev/null" {
+					redirTargets = append(redirTargets, t)
+				}
+			}
+		}
+		if len(redirTargets) > 0 {
+			*actions = append(*actions, commandGuardAction{
+				kind:       "shell_write",
+				targetDir:  st.cwd,
+				writePaths: redirTargets,
+			})
+		}
+	}
+	if call, ok := stmt.Cmd.(*syntax.CallExpr); ok && len(call.Args) > 0 && len(stmt.Redirs) > 0 {
+		words := make([]string, 0, len(call.Args))
+		wordUnres := make([]bool, 0, len(call.Args))
+		for _, w := range call.Args {
+			v, u := evalWordWithVars(w, st)
+			words = append(words, v)
+			wordUnres = append(wordUnres, u)
+		}
+		prefixEnv := evalPrefixAssigns(call.Assigns, st)
+		wrap := unwrapGateWrappersChecked(words, wordUnres, st)
+		if isGateShell(strings.ToLower(filepath.Base(wrap.exe))) {
+			cmdEnv := st.exportedEnvMap(prefixEnv, wrap.envOverrides)
+			for _, redir := range stmt.Redirs {
+				var body string
+				switch redir.Op {
+				case syntax.Hdoc, syntax.DashHdoc:
+					if redir.Hdoc != nil {
+						body = evalShellWordLiteral(redir.Hdoc)
+					}
+				case syntax.WordHdoc:
+					if redir.Word != nil {
+						body, _ = evalWordWithVars(redir.Word, st)
+					}
+				}
+				if body != "" {
+					if nested, ok := collectCommandGuardActionsAST(body, st.childEnvState(wrap.cwd, wrap.cwdUnres, cmdEnv), policyActive, depth+1); ok {
+						*actions = append(*actions, nested...)
+					}
+				}
+			}
+		}
+	}
+	walkCmdForCommandGuard(stmt.Cmd, st, policyActive, depth, actions)
+}
+
+func walkCmdForCommandGuard(cmd syntax.Command, st *shellEvalState, policyActive bool, depth int, actions *[]commandGuardAction) {
+	if cmd == nil {
+		return
+	}
+	switch node := cmd.(type) {
+	case *syntax.BinaryCmd:
+		if node.Op == syntax.Pipe || node.Op == syntax.PipeAll {
+			walkStmtForCommandGuard(node.X, st.clone(), policyActive, depth, actions)
+			walkStmtForCommandGuard(node.Y, st.clone(), policyActive, depth, actions)
+			return
+		}
+		walkStmtForCommandGuard(node.X, st, policyActive, depth, actions)
+		walkStmtForCommandGuard(node.Y, st, policyActive, depth, actions)
+
+	case *syntax.Subshell:
+		walkStmtsForCommandGuard(node.Stmts, st.clone(), policyActive, depth, actions)
+
+	case *syntax.Block:
+		walkStmtsForCommandGuard(node.Stmts, st, policyActive, depth, actions)
+
+	case *syntax.IfClause:
+		walkStmtsForCommandGuard(node.Cond, st, policyActive, depth, actions)
+		walkStmtsForCommandGuard(node.Then, st.clone(), policyActive, depth, actions)
+		if node.Else != nil {
+			walkCmdForCommandGuard(node.Else, st.clone(), policyActive, depth, actions)
+		}
+
+	case *syntax.WhileClause:
+		walkStmtsForCommandGuard(node.Cond, st, policyActive, depth, actions)
+		walkStmtsForCommandGuard(node.Do, st.clone(), policyActive, depth, actions)
+
+	case *syntax.ForClause:
+		walkStmtsForCommandGuard(node.Do, st.clone(), policyActive, depth, actions)
+
+	case *syntax.CaseClause:
+		for _, item := range node.Items {
+			walkStmtsForCommandGuard(item.Stmts, st.clone(), policyActive, depth, actions)
+		}
+
+	case *syntax.FuncDecl:
+		if node.Body != nil {
+			walkStmtForCommandGuard(node.Body, st.clone(), policyActive, depth, actions)
+		}
+
+	case *syntax.TimeClause:
+		walkStmtForCommandGuard(node.Stmt, st, policyActive, depth, actions)
+
+	case *syntax.CoprocClause:
+		walkStmtForCommandGuard(node.Stmt, st.clone(), policyActive, depth, actions)
+
+	case *syntax.DeclClause:
+		isExport := node.Variant != nil && node.Variant.Value == "export"
+		for _, as := range node.Args {
+			if as == nil {
+				continue
+			}
+			if as.Name == nil && as.Value != nil {
+				flagStr, _ := evalWordWithVars(as.Value, st)
+				if strings.HasPrefix(flagStr, "-") && strings.ContainsRune(flagStr[1:], 'x') {
+					isExport = true
+				}
+				continue
+			}
+			if as.Name != nil {
+				st.applyAssign(as, isExport)
+			}
+		}
+
+	case *syntax.CallExpr:
+		if len(node.Args) == 0 {
+			for _, as := range node.Assigns {
+				st.applyAssign(as, false)
+			}
+			return
+		}
+		prefixEnv := evalPrefixAssigns(node.Assigns, st)
+		words := make([]string, 0, len(node.Args))
+		wordUnres := make([]bool, 0, len(node.Args))
+		for _, w := range node.Args {
+			v, u := evalWordWithVars(w, st)
+			words = append(words, v)
+			wordUnres = append(wordUnres, u)
+		}
+		if !wordUnres[0] {
+			switch words[0] {
+			case "cd":
+				st.applyCD(words[1:], wordUnres[1:])
+				return
+			case "pushd":
+				st.applyPushd(words[1:], wordUnres[1:])
+				return
+			case "popd":
+				st.applyPopd()
+				return
+			case "unset":
+				st.applyUnset(words[1:])
+				return
+			}
+		}
+		wrap := unwrapGateWrappersChecked(words, wordUnres, st)
+		cmdEnv := st.exportedEnvMap(prefixEnv, wrap.envOverrides)
+		for _, splitSrc := range wrap.splitScripts {
+			if nested, ok := collectCommandGuardActionsAST(splitSrc, st.childEnvState(wrap.cwd, wrap.cwdUnres, cmdEnv), policyActive, depth+1); ok {
+				*actions = append(*actions, nested...)
+			}
+		}
+		if wrap.exe == "" {
+			return
+		}
+		base := strings.ToLower(filepath.Base(wrap.exe))
+		if base == "eval" && len(wrap.args) > 0 {
+			evalState := st.clone()
+			evalState.cwd, evalState.cwdUnres = wrap.cwd, wrap.cwdUnres
+			for k, v := range prefixEnv {
+				evalState.vars[k] = v
+			}
+			if nested, ok := collectCommandGuardActionsAST(strings.Join(wrap.args, " "), evalState, policyActive, depth+1); ok {
+				*actions = append(*actions, nested...)
+			}
+			return
+		}
+		if isGateShell(base) {
+			if inline, ok := extractGateShellScript(wrap.args); ok {
+				if nested, ok := collectCommandGuardActionsAST(inline, st.childEnvState(wrap.cwd, wrap.cwdUnres, cmdEnv), policyActive, depth+1); ok {
+					*actions = append(*actions, nested...)
+				}
+			}
+			return
+		}
+		if base == "git" {
+			targetDir, _, rawSub, subArgs, _, pushAliases := parseGitGlobalAndSubcommand(wrap.args, wrap.argsUnres, wrap.cwd, wrap.cwdUnres, cmdEnv)
+			sub := strings.ToLower(rawSub)
+			switch {
+			case sub == "add" || sub == "stage":
+				*actions = append(*actions, commandGuardAction{
+					kind:      "add",
+					targetDir: targetDir,
+					subArgs:   subArgs,
+				})
+			case sub == "commit":
+				*actions = append(*actions, commandGuardAction{
+					kind:      "commit",
+					targetDir: targetDir,
+					subArgs:   subArgs,
+				})
+			case sub == "push" || pushAliases[rawSub] || pushAliases[sub]:
+				*actions = append(*actions, commandGuardAction{
+					kind:      "push",
+					targetDir: targetDir,
+					subArgs:   subArgs,
+				})
+			}
+			return
+		}
+		if policyActive {
+			if writePaths := extractWriteTargetsFromArgs(base, wrap.args); len(writePaths) > 0 {
+				*actions = append(*actions, commandGuardAction{
+					kind:       "shell_write",
+					targetDir:  wrap.cwd,
+					writePaths: writePaths,
+				})
+			}
+		}
+	}
+}
+
+func extractWriteTargetsFromArgs(cmd string, args []string) []string {
+	var out []string
+	switch cmd {
+	case "tee", "rm":
+		afterDD := false
+		for _, a := range args {
+			if !afterDD && a == "--" {
+				afterDD = true
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-") {
+				continue
+			}
+			if a != "" {
+				out = append(out, a)
+			}
+		}
+	case "mv":
+		afterDD := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if !afterDD && a == "--" {
+				afterDD = true
+				continue
+			}
+			if !afterDD && (a == "-t" || a == "--target-directory") && i+1 < len(args) {
+				out = append(out, args[i+1])
+				i++
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-t") && len(a) > 2 {
+				out = append(out, a[2:])
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "--target-directory=") {
+				out = append(out, strings.TrimPrefix(a, "--target-directory="))
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-") {
+				continue
+			}
+			if a != "" {
+				out = append(out, a)
+			}
+		}
+	case "cp":
+		afterDD := false
+		var pos []string
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if !afterDD && a == "--" {
+				afterDD = true
+				continue
+			}
+			if !afterDD && (a == "-t" || a == "--target-directory") && i+1 < len(args) {
+				out = append(out, args[i+1])
+				i++
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-t") && len(a) > 2 {
+				out = append(out, a[2:])
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "--target-directory=") {
+				out = append(out, strings.TrimPrefix(a, "--target-directory="))
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-") {
+				continue
+			}
+			if a != "" {
+				pos = append(pos, a)
+			}
+		}
+		if len(pos) > 0 {
+			out = append(out, pos[len(pos)-1])
+		}
+	case "sed":
+		inPlace := false
+		afterDD := false
+		hasScriptFlag := false
+		var pos []string
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if !afterDD && a == "--" {
+				afterDD = true
+				continue
+			}
+			if !afterDD && strings.HasPrefix(a, "-") && len(a) > 1 {
+				if a == "-i" {
+					inPlace = true
+					if i+1 < len(args) && (args[i+1] == "" || strings.HasPrefix(args[i+1], ".")) {
+						i++
+					}
+					continue
+				}
+				if strings.HasPrefix(a, "--in-place") {
+					inPlace = true
+					continue
+				}
+				if !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'i') {
+					inPlace = true
+				}
+				if a == "-e" || a == "-f" || a == "--expression" || a == "--file" {
+					hasScriptFlag = true
+					if i+1 < len(args) {
+						i++
+					}
+				} else if strings.HasPrefix(a, "--expression=") || strings.HasPrefix(a, "--file=") {
+					hasScriptFlag = true
+				}
+				continue
+			}
+			if a != "" {
+				pos = append(pos, a)
+			}
+		}
+		if inPlace {
+			start := 0
+			if !hasScriptFlag && len(pos) > 0 {
+				start = 1
+			}
+			out = append(out, pos[start:]...)
+		}
+	}
+	return out
+}
+
+func hasCommitAllFlag(subArgs []string) bool {
+	for _, a := range subArgs {
+		if a == "--" {
+			break
+		}
+		if a == "--all" {
+			return true
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'a') {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckCommandGuard inspects a shell command line for `git add`/`git stage` (policy locks),
 // shell write operations (when policy locks are active), `git commit`, or `git push`
 // and validates affected files against Tier-0/Maker locks and active non-stalled sibling sessions.
@@ -517,15 +3232,171 @@ func CheckCommandGuard(ctx context.Context, st *store.Store, commandLine, cwd, e
 	if strings.TrimSpace(commandLine) == "" {
 		return GuardPreCommitResult{Allowed: true}, false, nil
 	}
-	policyActive := len(configuredProtectedPaths()) > 0
-	if !policyActive && !strings.Contains(commandLine, "git") {
-		return GuardPreCommitResult{Allowed: true}, false, nil
-	}
+	policyActive := isSwarmBotEnv() || isMakerRoleEnv() || len(configuredProtectedPaths()) > 0
 	if st == nil && !policyActive {
 		return GuardPreCommitResult{Allowed: true}, false, nil
 	}
 	if strings.TrimSpace(cwd) == "" {
 		cwd, _ = os.Getwd()
+	}
+
+	// Primary path: AST-based traversal with full variable expansion, cd/pushd/popd, subshell scoping,
+	// env -C, and GIT_DIR/GIT_WORK_TREE resolution so `WT=...; cd "$WT"; git commit/push` never fails open.
+	if actions, ok := collectCommandGuardActionsAST(commandLine, newShellEvalState(cwd), policyActive, 0); ok {
+		hasGitAdd := false
+		for _, act := range actions {
+			if act.kind == "add" {
+				hasGitAdd = true
+				break
+			}
+		}
+		var lastRes GuardPreCommitResult
+		checkedAny := false
+		for _, act := range actions {
+			switch act.kind {
+			case "add":
+				if !policyActive {
+					continue
+				}
+				repoRoot, wtPath, _, _, _, gok := reconcile.ResolveGitInfo(ctx, act.targetDir)
+				if gok && repoRoot != "" && wtPath != "" {
+					addTargets := parseGitAddTargetTokens(ctx, act.targetDir, wtPath, act.subArgs)
+					if policyBlocked := checkPolicyPaths(addTargets); len(policyBlocked) > 0 {
+						return GuardPreCommitResult{
+							Allowed:      false,
+							Action:       "add",
+							SessionID:    strings.TrimSpace(explicitSessionID),
+							RepoRoot:     repoRoot,
+							WorktreePath: wtPath,
+							StagedFiles:  addTargets,
+							Blocked:      policyBlocked,
+						}, true, nil
+					}
+					lastRes = GuardPreCommitResult{
+						Allowed:      true,
+						Action:       "add",
+						SessionID:    strings.TrimSpace(explicitSessionID),
+						RepoRoot:     repoRoot,
+						WorktreePath: wtPath,
+						StagedFiles:  addTargets,
+					}
+					checkedAny = true
+				}
+			case "commit":
+				repoRoot, wtPath, _, _, _, gok := reconcile.ResolveGitInfo(ctx, act.targetDir)
+				if !gok || repoRoot == "" || wtPath == "" {
+					continue
+				}
+				staged, err := listStagedFiles(ctx, wtPath)
+				if err != nil {
+					return GuardPreCommitResult{}, true, err
+				}
+				if hasGitAdd || hasCommitAllFlag(act.subArgs) || len(staged) == 0 {
+					if dirty, derr := reconcile.ListWorktreeDirtyFiles(ctx, wtPath); derr == nil {
+						seen := make(map[string]struct{}, len(staged)+len(dirty))
+						for _, f := range staged {
+							seen[f] = struct{}{}
+						}
+						for _, f := range dirty {
+							if _, dup := seen[f]; !dup {
+								seen[f] = struct{}{}
+								staged = append(staged, f)
+							}
+						}
+						sort.Strings(staged)
+					}
+				}
+				res, err := checkFilesAgainstSiblings(ctx, st, repoRoot, wtPath, explicitSessionID, "commit", staged)
+				if err != nil || !res.Allowed {
+					return res, true, err
+				}
+				lastRes = res
+				checkedAny = true
+			case "push":
+				repoRoot, wtPath, _, _, _, gok := reconcile.ResolveGitInfo(ctx, act.targetDir)
+				if !gok || repoRoot == "" || wtPath == "" {
+					continue
+				}
+				diffFiles := reconcile.ListWorktreeBranchDiffFiles(ctx, wtPath)
+				res, err := checkFilesAgainstSiblings(ctx, st, repoRoot, wtPath, explicitSessionID, "push", diffFiles)
+				if err != nil || !res.Allowed {
+					return res, true, err
+				}
+				lastRes = res
+				checkedAny = true
+			case "shell_write":
+				if !policyActive || len(act.writePaths) == 0 {
+					continue
+				}
+				repoRoot, wtPath, _, _, _, gok := reconcile.ResolveGitInfo(ctx, act.targetDir)
+				var relTargets []string
+				for _, rt := range act.writePaths {
+					if gok && wtPath != "" {
+						abs := rt
+						if !filepath.IsAbs(abs) {
+							abs = filepath.Join(act.targetDir, abs)
+						}
+						if rel, err := filepath.Rel(canonicalWT(wtPath), canonicalTargetPath(abs)); err == nil {
+							relSlash := filepath.ToSlash(rel)
+							if relSlash != "." && relSlash != ".." && !strings.HasPrefix(relSlash, "../") {
+								if norm := normalizeClaimPath(relSlash); norm != "" {
+									relTargets = append(relTargets, norm)
+									continue
+								}
+							}
+						}
+					}
+					if tRoot, tWT, _, _, _, tRel, tok := resolveTargetRepoRelPath(ctx, rt, act.targetDir); tok {
+						if !gok {
+							repoRoot, wtPath = tRoot, tWT
+							gok = true
+						}
+						if blocked := checkPolicyPaths([]string{tRel}); len(blocked) > 0 {
+							return GuardPreCommitResult{
+								Allowed:      false,
+								Action:       "shell_write",
+								SessionID:    strings.TrimSpace(explicitSessionID),
+								RepoRoot:     tRoot,
+								WorktreePath: tWT,
+								StagedFiles:  []string{tRel},
+								Blocked:      blocked,
+							}, true, nil
+						}
+					}
+				}
+				if len(relTargets) > 0 {
+					sort.Strings(relTargets)
+					if policyBlocked := checkPolicyPaths(relTargets); len(policyBlocked) > 0 {
+						return GuardPreCommitResult{
+							Allowed:      false,
+							Action:       "shell_write",
+							SessionID:    strings.TrimSpace(explicitSessionID),
+							RepoRoot:     repoRoot,
+							WorktreePath: wtPath,
+							StagedFiles:  relTargets,
+							Blocked:      policyBlocked,
+						}, true, nil
+					}
+				}
+			}
+		}
+		if checkedAny {
+			return lastRes, true, nil
+		}
+		return GuardPreCommitResult{Allowed: true}, false, nil
+	}
+
+	// Fallback path only when bash syntax parser fails on malformed input.
+	if !policyActive && !strings.Contains(commandLine, "git") {
+		return GuardPreCommitResult{Allowed: true}, false, nil
+	}
+	if !policyActive && strings.Contains(commandLine, "<<") {
+		if stripped, ok := stripHeredocBodies(commandLine); ok {
+			commandLine = stripped
+			if !strings.Contains(commandLine, "git") {
+				return GuardPreCommitResult{Allowed: true}, false, nil
+			}
+		}
 	}
 
 	hasGitAdd := gitAddRe.MatchString(commandLine)
@@ -994,7 +3865,10 @@ func extractShellWriteTargets(seg string) []string {
 }
 
 func parseGitAddTargets(ctx context.Context, targetDir, wtPath, rawArgs string) []string {
-	tokens := strings.Fields(rawArgs)
+	return parseGitAddTargetTokens(ctx, targetDir, wtPath, strings.Fields(rawArgs))
+}
+
+func parseGitAddTargetTokens(ctx context.Context, targetDir, wtPath string, tokens []string) []string {
 	afterDoubleDash := false
 	includeAll := false
 	var explicit []string

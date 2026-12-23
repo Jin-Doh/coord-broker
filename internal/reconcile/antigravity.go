@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -19,35 +20,14 @@ const (
 	agTotalTimeout        = 1500 * time.Millisecond
 	agCallTimeout         = 400 * time.Millisecond
 	agNotFoundStrikeLimit = 3
+	agNotFoundMinSpacing  = 30 * time.Second
+	agFetchConcurrency    = 4
 )
 
-type agNotFoundStrike struct {
-	count     int
-	firstSeen time.Time
-}
-
-var (
-	agNotFoundMu      sync.Mutex
-	agNotFoundStrikes = map[string]agNotFoundStrike{}
-)
-
-func recordNotFoundStrike(convID string, now time.Time) bool {
-	agNotFoundMu.Lock()
-	defer agNotFoundMu.Unlock()
-	st, ok := agNotFoundStrikes[convID]
-	if !ok {
-		agNotFoundStrikes[convID] = agNotFoundStrike{count: 1, firstSeen: now}
-		return false
-	}
-	st.count++
-	agNotFoundStrikes[convID] = st
-	return st.count >= agNotFoundStrikeLimit && now.Sub(st.firstSeen) >= 90*time.Second
-}
-
-func clearNotFoundStrike(convID string) {
-	agNotFoundMu.Lock()
-	defer agNotFoundMu.Unlock()
-	delete(agNotFoundStrikes, convID)
+type agFetchResult struct {
+	conv     *agGetConvResponse
+	notFound bool
+	err      error
 }
 
 type agGetConvRequest struct {
@@ -149,50 +129,91 @@ func ReconcileAntigravitySessions(ctx context.Context, st *store.Store, lsAddr, 
 		defer cancel()
 
 		active, err := st.ListActiveSessions("", false)
-		if err == nil {
+		if err == nil && len(active) > 0 {
 			locks, _ := st.ListResourceLocks("")
 			lockedOwners := make(map[string]struct{}, len(locks))
 			for _, lk := range locks {
 				lockedOwners[lk.OwnerSession] = struct{}{}
 			}
+			threads, _ := st.ListRecentThreadsReadOnly("", 100)
+			openThreadParticipants := make(map[string]struct{})
+			for _, thr := range threads {
+				if thr.Status == model.ThreadOpen {
+					openThreadParticipants[thr.InitiatorSession] = struct{}{}
+					openThreadParticipants[thr.TargetSession] = struct{}{}
+				}
+			}
 
 			client := &http.Client{Timeout: agCallTimeout}
-			now := time.Now().UTC()
+			results := make([]agFetchResult, len(active))
 
-			for _, sess := range active {
-				if rctx.Err() != nil {
-					break
-				}
-				conv, notFound, fetchErr := fetchConversation(rctx, client, baseURL, token, sess.SessionID)
-				if fetchErr != nil {
+			workers := agFetchConcurrency
+			if len(active) < workers {
+				workers = len(active)
+			}
+			jobs := make(chan int, len(active))
+			for i := range active {
+				jobs <- i
+			}
+			close(jobs)
+
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						if rctx.Err() != nil {
+							return
+						}
+						conv, notFound, fetchErr := fetchConversation(rctx, client, baseURL, token, active[idx].SessionID)
+						results[idx] = agFetchResult{conv: conv, notFound: notFound, err: fetchErr}
+					}
+				}()
+			}
+			wg.Wait()
+
+			now := time.Now().UTC()
+			localHost, _ := os.Hostname()
+
+			for i, sess := range active {
+				res := results[i]
+				if res.err != nil || (!res.notFound && res.conv == nil) {
 					continue
 				}
-				if notFound {
-					// V8 fix: never prune on a single 404 (LS restart or remote host session).
-					localHost, _ := os.Hostname()
+				if res.notFound {
+					// V8 fix: never prune on a single 404 (LS restart or remote host session); persist strikes in SQLite.
 					if sess.HostID != "" && localHost != "" && sess.HostID != localHost {
 						continue
 					}
 					if now.Sub(sess.HeartbeatAt) <= 120*time.Second {
 						continue
 					}
-					if !recordNotFoundStrike(sess.SessionID, now) {
+					shouldPrune, _, strikeErr := st.RecordNotFoundStrike(sess.SessionID, now, agNotFoundStrikeLimit, agNotFoundMinSpacing)
+					if strikeErr != nil || !shouldPrune {
 						continue
 					}
-					clearNotFoundStrike(sess.SessionID)
 					if _, doneErr := st.MarkSessionDone(sess.SessionID); doneErr == nil {
 						pruned++
 					}
 					continue
 				}
-				clearNotFoundStrike(sess.SessionID)
+
+				_ = st.ClearNotFoundStrike(sess.SessionID)
+				conv := res.conv
+
+				parentID := strings.TrimSpace(conv.Metadata.ParentConversationID)
+				if parentID != "" && parentID != sess.ParentConversationID {
+					_ = st.SetSessionParent(sess.SessionID, parentID)
+				}
+
 				if conv.Annotations.Archived {
 					if _, doneErr := st.MarkSessionDone(sess.SessionID); doneErr == nil {
 						pruned++
 					}
 					continue
 				}
-				if strings.TrimSpace(conv.Metadata.ParentConversationID) != "" && conv.State.RunState != "RUN_STATE_RUNNING" {
+				if parentID != "" && conv.State.RunState != "RUN_STATE_RUNNING" {
 					if _, doneErr := st.MarkSessionDone(sess.SessionID); doneErr == nil {
 						pruned++
 					}
@@ -200,19 +221,39 @@ func ReconcileAntigravitySessions(ctx context.Context, st *store.Store, lsAddr, 
 				}
 
 				_, holdsLock := lockedOwners[sess.SessionID]
+				_, inOpenThread := openThreadParticipants[sess.SessionID]
 				lastActive := sess.HeartbeatAt
 				if t, pErr := time.Parse(time.RFC3339Nano, conv.State.UpdateTime); pErr == nil && t.After(lastActive) {
 					lastActive = t.UTC()
 				}
+				hasPending := sess.PendingExternal != nil
+				if hasPending && staleIdleAfter > 0 {
+					pStart := sess.PendingExternal.StartedAt
+					if pStart.IsZero() {
+						pStart = sess.HeartbeatAt
+					}
+					if now.Sub(pStart) >= store.AncientPendingExternalTTL && now.Sub(lastActive) >= staleIdleAfter {
+						hasPending = false
+					}
+				}
 				if staleIdleAfter > 0 &&
 					conv.State.RunState == "RUN_STATE_IDLE" &&
-					sess.Status == model.StatusAnalyzing &&
-					len(sess.ClaimedPaths) == 0 &&
-					len(sess.TouchedPaths) == 0 &&
-					len(sess.ClaimedResources) == 0 &&
-					sess.PendingExternal == nil &&
-					!holdsLock {
-					if now.Sub(lastActive) >= staleIdleAfter {
+					!hasPending &&
+					!holdsLock &&
+					!inOpenThread {
+					isIdleAnalyzing := sess.Status == model.StatusAnalyzing &&
+						len(sess.ClaimedResources) == 0 &&
+						len(sess.ClaimedPaths) == 0 &&
+						len(sess.TouchedPaths) == 0 &&
+						now.Sub(lastActive) >= staleIdleAfter
+					// Also auto-prune idle implementing sessions whose worktree is clean and already merged into origin/main (or deleted).
+					isMergedIdleImpl := sess.Status == model.StatusImplementing &&
+						len(sess.ClaimedResources) == 0 &&
+						now.Sub(lastActive) >= 2*staleIdleAfter &&
+						isWorktreeCleanAndMerged(rctx, sess.WorktreePath)
+					isLongIdleBlocked := sess.Status == model.StatusBlocked &&
+						now.Sub(lastActive) >= 2*staleIdleAfter
+					if isIdleAnalyzing || isMergedIdleImpl || isLongIdleBlocked {
 						if _, doneErr := st.MarkSessionDone(sess.SessionID); doneErr == nil {
 							pruned++
 						}
@@ -237,6 +278,65 @@ func ReconcileAntigravitySessions(ctx context.Context, st *store.Store, lsAddr, 
 		if n, err := st.PruneStaleSessions(staleIdleAfter); err == nil {
 			pruned += n
 		}
+		// Also prune idle implementing sessions whose local worktree is clean and already merged into origin/main.
+		if active, err := st.ListActiveSessions("", false); err == nil {
+			now := time.Now().UTC()
+			locks, _ := st.ListResourceLocks("")
+			lockedOwners := make(map[string]struct{}, len(locks))
+			for _, lk := range locks {
+				lockedOwners[lk.OwnerSession] = struct{}{}
+			}
+			for _, sess := range active {
+				if sess.Status != model.StatusImplementing || sess.PendingExternal != nil || len(sess.ClaimedResources) > 0 {
+					continue
+				}
+				if _, holds := lockedOwners[sess.SessionID]; holds {
+					continue
+				}
+				lastAct := sess.HeartbeatAt
+				if sess.LastActiveAt != nil && sess.LastActiveAt.After(lastAct) {
+					lastAct = *sess.LastActiveAt
+				}
+				if now.Sub(lastAct) < 2*staleIdleAfter {
+					continue
+				}
+				pctx, pcancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				cleanMerged := isWorktreeCleanAndMerged(pctx, sess.WorktreePath)
+				pcancel()
+				if cleanMerged {
+					if _, doneErr := st.MarkSessionDone(sess.SessionID); doneErr == nil {
+						pruned++
+					}
+				}
+			}
+		}
 	}
 	return pruned, enriched
+}
+
+func isWorktreeCleanAndMerged(ctx context.Context, wtPath string) bool {
+	wt := strings.TrimSpace(wtPath)
+	if wt == "" {
+		return false
+	}
+	fi, err := os.Stat(wt)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		return false
+	}
+	if !fi.IsDir() {
+		return false
+	}
+	dirty, err := ListWorktreeDirtyFiles(ctx, wt)
+	if err != nil || len(dirty) > 0 {
+		return false
+	}
+	// Fail closed when origin/main is absent or git diff errors (never prune active unmerged sessions).
+	diff, err := ListWorktreeBranchDiffFilesStrict(ctx, wt)
+	if err != nil {
+		return false
+	}
+	return len(diff) == 0
 }

@@ -54,6 +54,18 @@ func requiresOperatorSig(card model.DecisionCard, targetStatus string) bool {
 		card.Kind == "CONSTITUTION_AMENDMENT"
 }
 
+// RequiresOperatorSignature reports whether approving card from the local Control Room UI
+// requires an out-of-band operator Ed25519 signature (e.g. signed CLI command).
+func RequiresOperatorSignature(card model.DecisionCard, hasOperatorPub bool) bool {
+	if !requiresOperatorSig(card, "approved") {
+		return false
+	}
+	if card.Kind == "CONSTITUTION_AMENDMENT" {
+		return true
+	}
+	return hasOperatorPub
+}
+
 // CreateDecision inserts a new pending DecisionCard into decision_queue.
 func (e *Engine) CreateDecision(ctx context.Context, card model.DecisionCard) (model.DecisionCard, error) {
 	if strings.TrimSpace(card.Title) == "" || strings.TrimSpace(card.Kind) == "" {
@@ -158,6 +170,126 @@ func (e *Engine) ListPending(ctx context.Context, repoUID string) ([]model.Decis
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// ListRecent returns all pending decisions (oldest-first) followed by up to resolvedLimit most recent
+// resolved decisions (approved|rejected|downgraded|consumed|expired), optionally filtered by repoUID.
+func (e *Engine) ListRecent(ctx context.Context, repoUID string, resolvedLimit int) ([]model.DecisionCard, error) {
+	pending, err := e.ListPending(ctx, repoUID)
+	if err != nil {
+		return nil, err
+	}
+	if resolvedLimit <= 0 {
+		return pending, nil
+	}
+	if resolvedLimit > 200 {
+		resolvedLimit = 200
+	}
+
+	query := `
+		SELECT decision_id, kind, tier, repo_uid, session_id, job_id,
+		       head_sha, diff_tree_hash, title, evidence_json, status, note, created_at, resolved_at
+		FROM decision_queue
+		WHERE status IN ('approved', 'rejected', 'downgraded', 'consumed', 'expired')`
+	var args []any
+	if strings.TrimSpace(repoUID) != "" {
+		query += ` AND repo_uid = ?`
+		args = append(args, repoUID)
+	}
+	query += ` ORDER BY COALESCE(NULLIF(resolved_at, ''), created_at) DESC, decision_id DESC LIMIT ?`
+	args = append(args, resolvedLimit)
+
+	rows, err := e.st.DB().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list recent resolved decisions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]model.DecisionCard, 0, len(pending)+resolvedLimit)
+	out = append(out, pending...)
+	for rows.Next() {
+		c, err := scanDecisionCard(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ExpireStaleL3Decisions expires pending L3_MUTATION_APPROVAL cards older than pendingTTL or referencing
+// non-existent/done sessions, and approved L3_MUTATION_APPROVAL cards whose resolved_at is older than
+// approvedTTL. CONSTITUTION_AMENDMENT and BUDGET_OR_LOOP_BREACH cards are exempt from short TTL expiry.
+func (e *Engine) ExpireStaleL3Decisions(ctx context.Context, pendingTTL, approvedTTL time.Duration) (int64, error) {
+	if pendingTTL <= 0 {
+		pendingTTL = 45 * time.Minute
+	}
+	if approvedTTL <= 0 {
+		approvedTTL = 10 * time.Minute
+	}
+	now := e.Now()
+	nowStr := FormatTimestamp(now)
+	pendingCutoff := FormatTimestamp(now.Add(-pendingTTL))
+	approvedCutoff := FormatTimestamp(now.Add(-approvedTTL))
+
+	var expired int64
+	err := e.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res1, err := conn.ExecContext(ctx, `
+			UPDATE decision_queue
+			SET status = 'expired',
+			    resolved_at = ?,
+			    note = CASE
+			        WHEN note = '' THEN 'expired: stale or session ended'
+			        ELSE note || '; expired: stale or session ended'
+			    END
+			WHERE kind = 'L3_MUTATION_APPROVAL'
+			  AND status = 'pending'
+			  AND (
+			      created_at < ?
+			      OR (
+			          session_id != ''
+			          AND NOT EXISTS (
+			              SELECT 1 FROM sessions s
+			              WHERE s.session_id = decision_queue.session_id
+			                AND s.status != 'done'
+			          )
+			      )
+			  )`,
+			nowStr, pendingCutoff,
+		)
+		if err != nil {
+			return fmt.Errorf("expire stale pending L3 decisions: %w", err)
+		}
+		if n, _ := res1.RowsAffected(); n > 0 {
+			expired += n
+		}
+
+		res2, err := conn.ExecContext(ctx, `
+			UPDATE decision_queue
+			SET status = 'expired',
+			    resolved_at = ?,
+			    note = CASE
+			        WHEN note = '' THEN 'expired: approval window elapsed'
+			        ELSE note || '; expired: approval window elapsed'
+			    END
+			WHERE kind = 'L3_MUTATION_APPROVAL'
+			  AND status = 'approved'
+			  AND resolved_at != ''
+			  AND resolved_at < ?`,
+			nowStr, approvedCutoff,
+		)
+		if err != nil {
+			return fmt.Errorf("expire stale approved L3 decisions: %w", err)
+		}
+		if n, _ := res2.RowsAffected(); n > 0 {
+			expired += n
+		}
+		return nil
+	})
+	return expired, err
 }
 
 // ResolveDecision transitions a pending decision atomically, checking expected_diff_tree_hash

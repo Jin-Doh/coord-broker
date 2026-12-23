@@ -105,8 +105,14 @@ func verifyKillControlSig(pub ed25519.PublicKey, req KillControlRequest) bool {
 	return crypto.VerifyCanonical(pub, unsigned, sig)
 }
 
-func formatTime(t time.Time) string {
+// FormatTimestamp formats t with the fixed 9-digit UTC timestamp layout used across SQLite tables
+// so lexicographical comparisons in SQLite are always exact.
+func FormatTimestamp(t time.Time) string {
 	return t.UTC().Format(timeLayout)
+}
+
+func formatTime(t time.Time) string {
+	return FormatTimestamp(t)
 }
 
 func parseTime(s string) (time.Time, error) {

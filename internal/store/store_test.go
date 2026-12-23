@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -508,46 +509,170 @@ func TestCoordCommitAgreedAndRejected(t *testing.T) {
 	}
 }
 
-func TestCoordGateBlocksThirdSession(t *testing.T) {
+func TestCoordAllowsMultipleDistinctPeersAndBlocksDuplicatePair(t *testing.T) {
 	st := openTestStore(t)
 
-	_, err := st.OpenOrAdvanceCoordination(CoordRequest{
+	_, _ = st.UpsertSession(model.SessionRecord{SessionID: "sess-a", RepoRoot: "/repo", Status: model.StatusImplementing})
+	_, _ = st.UpsertSession(model.SessionRecord{SessionID: "sess-b", RepoRoot: "/repo", Status: model.StatusAnalyzing})
+	_, _ = st.UpsertSession(model.SessionRecord{SessionID: "sess-c", RepoRoot: "/repo", Status: model.StatusImplementing})
+
+	ab, err := st.OpenOrAdvanceCoordination(CoordRequest{
 		RepoRoot:         "/repo",
 		InitiatorSession: "sess-a",
 		TargetSession:    "sess-b",
-		Intent:           "negotiate",
+		Intent:           "negotiate-ab",
 	})
 	if err != nil {
 		t.Fatalf("open a-b: %v", err)
 	}
 
-	if _, err := st.OpenOrAdvanceCoordination(CoordRequest{
-		RepoRoot:         "/repo",
-		InitiatorSession: "sess-c",
-		TargetSession:    "sess-a",
-		Intent:           "interrupt-a",
-	}); !errors.Is(err, ErrSessionBusy) {
-		t.Fatalf("c->a err = %v, want ErrSessionBusy", err)
-	}
-
+	// Duplicate pair in either direction MUST still return ErrSessionBusy.
 	if _, err := st.OpenOrAdvanceCoordination(CoordRequest{
 		RepoRoot:         "/repo",
 		InitiatorSession: "sess-b",
-		TargetSession:    "sess-c",
-		Intent:           "interrupt-b",
+		TargetSession:    "sess-a",
+		Intent:           "dup-ba",
 	}); !errors.Is(err, ErrSessionBusy) {
-		t.Fatalf("b->c err = %v, want ErrSessionBusy", err)
+		t.Fatalf("dup b->a err = %v, want ErrSessionBusy", err)
 	}
 
-	// Orphan coordinating status without an open thread also blocks.
+	// Distinct peers MUST be allowed concurrently without blocking on a single global open thread.
+	ca, err := st.OpenOrAdvanceCoordination(CoordRequest{
+		RepoRoot:         "/repo",
+		InitiatorSession: "sess-c",
+		TargetSession:    "sess-a",
+		Intent:           "negotiate-ca",
+	})
+	if err != nil {
+		t.Fatalf("c->a should succeed concurrently, got err = %v", err)
+	}
+	bc, err := st.OpenOrAdvanceCoordination(CoordRequest{
+		RepoRoot:         "/repo",
+		InitiatorSession: "sess-b",
+		TargetSession:    "sess-c",
+		Intent:           "negotiate-bc",
+	})
+	if err != nil {
+		t.Fatalf("b->c should succeed concurrently, got err = %v", err)
+	}
+
+	pendingA, err := st.ListPendingThreadsFor("sess-a")
+	if err != nil || len(pendingA) != 2 {
+		t.Fatalf("pendingA = (%d, %v), want 2", len(pendingA), err)
+	}
+
+	// Closing ab while ca is still open keeps sess-a in coordinating status.
+	if _, err := st.ReplyCoordination(ab.Thread.ThreadID, "sess-b", "accept", 0, json.RawMessage(`{}`), 0); err != nil {
+		t.Fatalf("reply ab: %v", err)
+	}
+	if _, err := st.CommitCoordination(CommitRequest{ThreadID: ab.Thread.ThreadID, ActorSession: "sess-a", Agreed: true}); err != nil {
+		t.Fatalf("commit ab: %v", err)
+	}
+	sa, _ := st.GetSession("sess-a")
+	if sa.Status != model.StatusCoordinating {
+		t.Fatalf("sess-a status while ca still open = %q, want coordinating", sa.Status)
+	}
+
+	// Closing ca (the last open thread for sess-a) restores sess-a to its true original status (implementing, not analyzing).
+	if _, err := st.ReplyCoordination(ca.Thread.ThreadID, "sess-a", "accept", 0, json.RawMessage(`{}`), 0); err != nil {
+		t.Fatalf("reply ca: %v", err)
+	}
+	if _, err := st.CommitCoordination(CommitRequest{ThreadID: ca.Thread.ThreadID, ActorSession: "sess-c", Agreed: true}); err != nil {
+		t.Fatalf("commit ca: %v", err)
+	}
+	sa, _ = st.GetSession("sess-a")
+	if sa.Status != model.StatusImplementing {
+		t.Fatalf("sess-a status after all threads closed = %q, want implementing", sa.Status)
+	}
+
+	// Clean up bc and verify sess-b/sess-c restore properly.
+	if _, err := st.ReplyCoordination(bc.Thread.ThreadID, "sess-c", "accept", 0, json.RawMessage(`{}`), 0); err != nil {
+		t.Fatalf("reply bc: %v", err)
+	}
+	if _, err := st.CommitCoordination(CommitRequest{ThreadID: bc.Thread.ThreadID, ActorSession: "sess-b", Agreed: true}); err != nil {
+		t.Fatalf("commit bc: %v", err)
+	}
+	sb, _ := st.GetSession("sess-b")
+	sc, _ := st.GetSession("sess-c")
+	if sb.Status != model.StatusAnalyzing || sc.Status != model.StatusImplementing {
+		t.Fatalf("restored statuses: b=%q (want analyzing), c=%q (want implementing)", sb.Status, sc.Status)
+	}
+
+	// Orphan coordinating status without any open thread no longer deadlocks new negotiations.
 	_, _ = st.UpsertSession(model.SessionRecord{SessionID: "sess-orphan", RepoRoot: "/repo", Status: model.StatusCoordinating})
 	if _, err := st.OpenOrAdvanceCoordination(CoordRequest{
 		RepoRoot:         "/repo",
 		InitiatorSession: "sess-c",
 		TargetSession:    "sess-orphan",
-		Intent:           "test-orphan",
-	}); !errors.Is(err, ErrSessionBusy) {
-		t.Fatalf("c->orphan err = %v, want ErrSessionBusy", err)
+		Intent:           "recover-orphan",
+	}); err != nil {
+		t.Fatalf("c->orphan should recover without ErrSessionBusy, got %v", err)
+	}
+}
+
+func TestCommitRejectsThirdPartyOwnershipTamperingAndPreservesCoordinating(t *testing.T) {
+	st := openTestStore(t)
+	_, _ = st.UpsertSession(model.SessionRecord{SessionID: "sess-a", RepoRoot: "/repo", Status: model.StatusAnalyzing})
+	_, _ = st.UpsertSession(model.SessionRecord{SessionID: "sess-b", RepoRoot: "/repo", Status: model.StatusAnalyzing})
+	_, _ = st.UpsertSession(model.SessionRecord{SessionID: "sess-c", RepoRoot: "/repo", Status: model.StatusImplementing, ClaimedPaths: []string{"secret/core.go"}})
+
+	ab, err := st.OpenOrAdvanceCoordination(CoordRequest{
+		RepoRoot: "/repo", InitiatorSession: "sess-a", TargetSession: "sess-b", Intent: "split",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ReplyCoordination(ab.Thread.ThreadID, "sess-b", "ok", 0, json.RawMessage(`{}`), 0); err != nil {
+		t.Fatal(err)
+	}
+	ac, err := st.OpenOrAdvanceCoordination(CoordRequest{
+		RepoRoot: "/repo", InitiatorSession: "sess-a", TargetSession: "sess-c", Intent: "split2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// P0-4: Committing ab with an ownership update targeting non-participant sess-c MUST fail.
+	if _, err := st.CommitCoordination(CommitRequest{
+		ThreadID:     ab.Thread.ThreadID,
+		ActorSession: "sess-a",
+		Agreed:       true,
+		OwnershipUpdates: []model.OwnershipUpdate{
+			{SessionID: "sess-c", ClaimedPaths: []string{}, Status: model.StatusDone},
+		},
+	}); err == nil {
+		t.Fatal("expected third-party ownership update rejected")
+	}
+	sc, _ := st.GetSession("sess-c")
+	if len(sc.ClaimedPaths) != 1 || sc.ClaimedPaths[0] != "secret/core.go" {
+		t.Fatalf("sess-c was tampered: %+v", sc)
+	}
+
+	// P2-1: Committing ab with explicit status=implementing for sess-a while ac is still open MUST keep sess-a coordinating,
+	// and restore sess-a to implementing once ac closes.
+	if _, err := st.CommitCoordination(CommitRequest{
+		ThreadID:     ab.Thread.ThreadID,
+		ActorSession: "sess-a",
+		Agreed:       true,
+		OwnershipUpdates: []model.OwnershipUpdate{
+			{SessionID: "sess-a", Status: model.StatusImplementing},
+		},
+	}); err != nil {
+		t.Fatalf("commit ab: %v", err)
+	}
+	sa, _ := st.GetSession("sess-a")
+	if sa.Status != model.StatusCoordinating {
+		t.Fatalf("sess-a status while ac still open = %q, want coordinating", sa.Status)
+	}
+	if _, err := st.ReplyCoordination(ac.Thread.ThreadID, "sess-c", "ok", 0, json.RawMessage(`{}`), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CommitCoordination(CommitRequest{ThreadID: ac.Thread.ThreadID, ActorSession: "sess-a", Agreed: true}); err != nil {
+		t.Fatal(err)
+	}
+	sa, _ = st.GetSession("sess-a")
+	if sa.Status != model.StatusImplementing {
+		t.Fatalf("sess-a status after ac closed = %q, want implementing", sa.Status)
 	}
 }
 
@@ -977,5 +1102,578 @@ func TestOverseerNotesLifecycle(t *testing.T) {
 	}
 	if err := st.AckOverseerNote("note-missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for missing note, got %v", err)
+	}
+}
+
+func TestSchemaMigrationV6AndSessionParent(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "mig.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Verify expected v6 columns and indexes exist.
+	colChecks := []struct {
+		table string
+		col   string
+	}{
+		{"session_goals", "worktree_path"},
+		{"goal_verifications", "verified_worktree_path"},
+		{"goal_verifications", "verified_branch"},
+		{"sessions", "parent_conversation_id"},
+		{"sessions", "not_found_strikes"},
+		{"sessions", "last_not_found_at"},
+		{"pair_path_waivers", "waiver_id"},
+	}
+	for _, cc := range colChecks {
+		var count int
+		if err := st.DB().QueryRow(
+			`SELECT COUNT(1) FROM pragma_table_info(?) WHERE name = ?`,
+			cc.table, cc.col,
+		).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("expected column %s.%s to exist, count=%d err=%v", cc.table, cc.col, count, err)
+		}
+	}
+	for _, idx := range []string{
+		"idx_pair_path_waivers_lookup",
+		"idx_decision_queue_status_repo_created",
+		"idx_decision_queue_l3_lookup",
+	} {
+		var count int
+		if err := st.DB().QueryRow(
+			`SELECT COUNT(1) FROM sqlite_master WHERE type = 'index' AND name = ?`, idx,
+		).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("expected index %s to exist, count=%d err=%v", idx, count, err)
+		}
+	}
+
+	// Verify SetSessionParent and UpsertSession preservation.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "sub-1",
+		RepoRoot:  "/repo/a",
+		Status:    model.StatusAnalyzing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSessionParent("sub-1", "parent-root"); err != nil {
+		t.Fatalf("SetSessionParent: %v", err)
+	}
+	got, err := st.GetSession("sub-1")
+	if err != nil || got.ParentConversationID != "parent-root" {
+		t.Fatalf("expected parent_conversation_id=parent-root, got %+v err=%v", got, err)
+	}
+	// UpsertSession with empty ParentConversationID preserves existing parent.
+	updated, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "sub-1",
+		RepoRoot:  "/repo/a",
+		Status:    model.StatusImplementing,
+	})
+	if err != nil || updated.ParentConversationID != "parent-root" {
+		t.Fatalf("UpsertSession wiped ParentConversationID: %+v err=%v", updated, err)
+	}
+
+	// Simulate older schema user_version=5 and reopen to confirm idempotent migration.
+	if _, err := st.DB().Exec(`PRAGMA user_version = 5;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen v5->v6 idempotent migration failed: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+	var ver int
+	if err := st2.DB().QueryRow(`PRAGMA user_version;`).Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("expected user_version=%d, got %d err=%v", schemaVersion, ver, err)
+	}
+}
+
+func TestTouchHeartbeatPreservesLinkedWorktreeAndTouchedPaths(t *testing.T) {
+	st := openTestStore(t)
+	tmp := t.TempDir()
+	mainRepo := filepath.Join(tmp, "repo")
+	linkedWT := filepath.Join(tmp, "wt-1")
+	linkedWT2 := filepath.Join(tmp, "wt-2")
+	otherRepo := filepath.Join(tmp, "other-repo")
+	for _, dir := range []string{mainRepo, linkedWT, linkedWT2, otherRepo} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:     "sess-wt",
+		RepoRoot:      mainRepo,
+		WorktreePath:  linkedWT,
+		Branch:        "feat/isolated",
+		BaseCommitSHA: "sha-wt-1",
+		BehindMain:    2,
+		Status:        model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordTouchedPath("sess-wt", mainRepo, linkedWT, "feat/isolated", "sha-wt-1", 2, "core/foo.go"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Heartbeat from main repo checkout must NOT clobber linked worktree, branch, sha, or touched_paths!
+	got, err := st.TouchHeartbeat("sess-wt", mainRepo, mainRepo, "main", "sha-main", 0)
+	if err != nil {
+		t.Fatalf("TouchHeartbeat(main): %v", err)
+	}
+	if got.WorktreePath != linkedWT || got.Branch != "feat/isolated" || got.BaseCommitSHA != "sha-wt-1" {
+		t.Fatalf("TouchHeartbeat clobbered linked WT: %+v", got)
+	}
+	if len(got.TouchedPaths) != 1 || got.TouchedPaths[0] != "core/foo.go" {
+		t.Fatalf("TouchHeartbeat wiped touched_paths: %+v", got.TouchedPaths)
+	}
+
+	// Heartbeat with the SAME linked worktree MUST update branch/sha.
+	got2, err := st.TouchHeartbeat("sess-wt", mainRepo, linkedWT, "feat/isolated-v2", "sha-wt-2", 1)
+	if err != nil {
+		t.Fatalf("TouchHeartbeat(same linked WT): %v", err)
+	}
+	if got2.Branch != "feat/isolated-v2" || got2.BaseCommitSHA != "sha-wt-2" || got2.BehindMain != 1 {
+		t.Fatalf("same linked WT did not update: %+v", got2)
+	}
+
+	// Switching to a different linked worktree MUST update.
+	got3, err := st.TouchHeartbeat("sess-wt", mainRepo, linkedWT2, "feat/two", "sha-wt-3", 0)
+	if err != nil {
+		t.Fatalf("TouchHeartbeat(linkedWT2): %v", err)
+	}
+	if got3.WorktreePath != linkedWT2 || got3.Branch != "feat/two" {
+		t.Fatalf("switch to linkedWT2 did not update: %+v", got3)
+	}
+
+	// Deleting linkedWT2 on disk allows TouchHeartbeat(main) to update back to main.
+	if err := os.RemoveAll(linkedWT2); err != nil {
+		t.Fatal(err)
+	}
+	got4, err := st.TouchHeartbeat("sess-wt", mainRepo, mainRepo, "main", "sha-main-2", 0)
+	if err != nil {
+		t.Fatalf("TouchHeartbeat(after deleted WT): %v", err)
+	}
+	if got4.WorktreePath != mainRepo || got4.Branch != "main" {
+		t.Fatalf("deleted linked WT did not fall back to main: %+v", got4)
+	}
+
+	// Switching to a different repo_root MUST update even if existing is a live linked WT.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sess-wt",
+		RepoRoot:     mainRepo,
+		WorktreePath: linkedWT,
+		Branch:       "feat/isolated",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got5, err := st.TouchHeartbeat("sess-wt", otherRepo, otherRepo, "main", "sha-other", 0)
+	if err != nil {
+		t.Fatalf("TouchHeartbeat(otherRepo): %v", err)
+	}
+	if got5.RepoRoot != otherRepo || got5.WorktreePath != otherRepo {
+		t.Fatalf("other repo did not update: %+v", got5)
+	}
+}
+
+func TestMarkSessionDoneAtomicCleanupAndNonResurrection(t *testing.T) {
+	st := openTestStore(t)
+
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:        "sess-a",
+		RepoRoot:         "/repo/a",
+		WorktreePath:     "/repo/a/wt-a",
+		Branch:           "feat/a",
+		Status:           model.StatusImplementing,
+		ClaimedPaths:     []string{"core/a.go"},
+		ClaimedResources: []string{"pg:mig"},
+		PendingExternal:  &model.PendingExternal{Kind: "gitlab-pipeline", Ref: "77", StartedAt: time.Now().UTC()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordTouchedPath("sess-a", "/repo/a", "/repo/a/wt-a", "feat/a", "sha1", 0, "core/a.go"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "sess-b",
+		RepoRoot:  "/repo/a",
+		Status:    model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AcquireResourceLock("/repo/a", "deploy:stg", "sess-a", "deploy", 5*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	thrRes, err := st.OpenOrAdvanceCoordination(CoordRequest{
+		RepoRoot:         "/repo/a",
+		InitiatorSession: "sess-a",
+		TargetSession:    "sess-b",
+		Intent:           "propose",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nowStr := formatTime(time.Now().UTC())
+	for _, row := range []struct {
+		id, kind, status string
+	}{
+		{"dec-l3-pend", "L3_MUTATION_APPROVAL", "pending"},
+		{"dec-l3-appr", "L3_MUTATION_APPROVAL", "approved"},
+		{"dec-const", "CONSTITUTION_AMENDMENT", "pending"},
+	} {
+		if _, err := st.DB().Exec(`
+			INSERT INTO decision_queue (decision_id, kind, tier, repo_uid, session_id, title, evidence_json, status, created_at)
+			VALUES (?, ?, 'L3', '/repo/a', 'sess-a', 'test', '{}', ?, ?)`,
+			row.id, row.kind, row.status, nowStr,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	done, err := st.MarkSessionDone("sess-a")
+	if err != nil {
+		t.Fatalf("MarkSessionDone: %v", err)
+	}
+	if done.Status != model.StatusDone || done.PendingExternal != nil ||
+		len(done.ClaimedPaths) != 0 || len(done.TouchedPaths) != 0 || len(done.ClaimedResources) != 0 {
+		t.Fatalf("MarkSessionDone did not clear session fields: %+v", done)
+	}
+
+	lock, err := st.GetResourceLock("/repo/a", "deploy:stg")
+	if err != nil || lock != nil {
+		t.Fatalf("expected resource lock deleted, got (%+v, %v)", lock, err)
+	}
+
+	thr, err := st.GetThread(thrRes.Thread.ThreadID)
+	if err != nil || thr.Status != model.ThreadExpired {
+		t.Fatalf("expected open thread expired, got (%+v, %v)", thr, err)
+	}
+	sb, err := st.GetSession("sess-b")
+	if err != nil || sb.Status != model.StatusImplementing {
+		t.Fatalf("expected peer sess-b restored to implementing, got (%+v, %v)", sb, err)
+	}
+
+	for _, id := range []string{"dec-l3-pend", "dec-l3-appr"} {
+		var status, note, resolvedAt string
+		if err := st.DB().QueryRow(
+			`SELECT status, note, resolved_at FROM decision_queue WHERE decision_id = ?`, id,
+		).Scan(&status, &note, &resolvedAt); err != nil {
+			t.Fatal(err)
+		}
+		if status != "expired" || note != "session done" || len(resolvedAt) != len(timeLayout) {
+			t.Fatalf("decision %s = (status=%q, note=%q, resolved_at=%q), want expired/'session done'/fixed-9-digit", id, status, note, resolvedAt)
+		}
+	}
+	var constStatus string
+	if err := st.DB().QueryRow(`SELECT status FROM decision_queue WHERE decision_id = 'dec-const'`).Scan(&constStatus); err != nil || constStatus != "pending" {
+		t.Fatalf("expected CONSTITUTION_AMENDMENT untouched, got %q err=%v", constStatus, err)
+	}
+
+	// RecordTouchedPath MUST NOT resurrect a done session.
+	if err := st.RecordTouchedPath("sess-a", "/repo/a", "/repo/a/wt-a", "feat/a", "sha2", 0, "core/zombie.go"); err != nil {
+		t.Fatalf("RecordTouchedPath(done): %v", err)
+	}
+	stillDone, err := st.GetSession("sess-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stillDone.Status != model.StatusDone || len(stillDone.TouchedPaths) != 0 {
+		t.Fatalf("RecordTouchedPath resurrected done session: %+v", stillDone)
+	}
+
+	// Explicit UpsertSession re-registers normally.
+	reReg, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "sess-a",
+		RepoRoot:  "/repo/a",
+		Status:    model.StatusImplementing,
+	})
+	if err != nil || reReg.Status != model.StatusImplementing {
+		t.Fatalf("explicit UpsertSession re-registration failed: %+v err=%v", reReg, err)
+	}
+}
+
+func TestPairPathWaiversAndCanonicalRepoRoot(t *testing.T) {
+	st := openTestStore(t)
+	tmp := t.TempDir()
+	realRepo := filepath.Join(tmp, "real-repo")
+	if err := os.MkdirAll(realRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkRepo := filepath.Join(tmp, "link-repo")
+	if err := os.Symlink(realRepo, linkRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open thread via symlinked repo root, verify HasAgreedCoordination matches via real repo root.
+	th, err := st.OpenOrAdvanceCoordination(CoordRequest{
+		RepoRoot:         linkRepo,
+		InitiatorSession: "s1",
+		TargetSession:    "s2",
+		Intent:           "sync",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ReplyCoordination(th.Thread.ThreadID, "s2", "ok", 0, json.RawMessage(`{}`), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CommitCoordination(CommitRequest{ThreadID: th.Thread.ThreadID, ActorSession: "s2", Agreed: true}); err != nil {
+		t.Fatal(err)
+	}
+	agreed, err := st.HasAgreedCoordination("s2", "s1", realRepo)
+	if err != nil || !agreed {
+		t.Fatalf("expected canonical HasAgreedCoordination=true across symlink, got %v err=%v", agreed, err)
+	}
+
+	// Pair path waivers: unordered pair, prefix matching, revoke, and expiry.
+	w, err := st.CreatePairPathWaiver(linkRepo, "sess-z", "sess-a", "./internal/store/", "paired refactor", "op-1", time.Hour)
+	if err != nil {
+		t.Fatalf("CreatePairPathWaiver: %v", err)
+	}
+	if w.SessionA != "sess-a" || w.SessionB != "sess-z" || w.PathPrefix != "internal/store" {
+		t.Fatalf("unexpected normalized waiver: %+v", w)
+	}
+
+	list, err := st.ListActivePairPathWaivers(realRepo)
+	if err != nil || len(list) != 1 || list[0].WaiverID != w.WaiverID {
+		t.Fatalf("ListActivePairPathWaivers = (%+v, %v)", list, err)
+	}
+
+	for _, tc := range []struct {
+		target string
+		want   bool
+	}{
+		{"internal/store", true},
+		{"internal/store/sqlite.go", true},
+		{"./internal/store/sub/a.go", true},
+		{"internal/store2/sqlite.go", false},
+		{"internal/model/types.go", false},
+	} {
+		ok, err := st.HasActivePairPathWaiver(realRepo, "sess-z", "sess-a", tc.target)
+		if err != nil || ok != tc.want {
+			t.Fatalf("HasActivePairPathWaiver(%q) = (%v, %v), want %v", tc.target, ok, err, tc.want)
+		}
+	}
+
+	// File-scoped waiver must NOT match parent directory.
+	wFile, err := st.CreatePairPathWaiver(realRepo, "sess-a", "sess-b", "core/main.go", "single file", "", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.HasActivePairPathWaiver(realRepo, "sess-b", "sess-a", "core"); err != nil || ok {
+		t.Fatalf("file waiver must not cover parent dir: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.HasActivePairPathWaiver(realRepo, "sess-b", "sess-a", "core/main.go"); err != nil || !ok {
+		t.Fatalf("file waiver should cover exact file: ok=%v err=%v", ok, err)
+	}
+	_ = wFile
+
+	if err := st.RevokePairPathWaiver(w.WaiverID); err != nil {
+		t.Fatalf("RevokePairPathWaiver: %v", err)
+	}
+	if ok, err := st.HasActivePairPathWaiver(realRepo, "sess-a", "sess-z", "internal/store/sqlite.go"); err != nil || ok {
+		t.Fatalf("revoked waiver should not match: ok=%v err=%v", ok, err)
+	}
+	if err := st.RevokePairPathWaiver("wvr-missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing waiver, got %v", err)
+	}
+
+	// Short TTL waiver expires.
+	if _, err := st.CreatePairPathWaiver(realRepo, "sess-x", "sess-y", "docs/", "short", "", 30*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if ok, err := st.HasActivePairPathWaiver(realRepo, "sess-x", "sess-y", "docs/a.md"); err != nil || ok {
+		t.Fatalf("expired waiver should not match: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestOperatorResolveThread(t *testing.T) {
+	st := openTestStore(t)
+
+	_, _ = st.UpsertSession(model.SessionRecord{SessionID: "op-a", RepoRoot: "/repo/op", Status: model.StatusImplementing, ClaimedPaths: []string{"shared.go"}})
+	_, _ = st.UpsertSession(model.SessionRecord{SessionID: "op-b", RepoRoot: "/repo/op", Status: model.StatusAnalyzing, ClaimedPaths: []string{"shared.go"}})
+
+	// Open thread with only 1 round (no peer reply): CommitCoordination rejects, OperatorResolveThread succeeds.
+	open1, err := st.OpenOrAdvanceCoordination(CoordRequest{
+		RepoRoot:         "/repo/op",
+		InitiatorSession: "op-a",
+		TargetSession:    "op-b",
+		Intent:           "propose",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Third-party ownership update must still be rejected.
+	if _, err := st.OperatorResolveThread(open1.Thread.ThreadID, model.ThreadAgreed, "bad", []model.OwnershipUpdate{
+		{SessionID: "op-intruder", ClaimedPaths: []string{}},
+	}); err == nil {
+		t.Fatal("expected third-party ownership update rejected")
+	}
+
+	resolved, err := st.OperatorResolveThread(open1.Thread.ThreadID, model.ThreadAgreed, "op-a owns shared.go", []model.OwnershipUpdate{
+		{SessionID: "op-b", ClaimedPaths: []string{}},
+	})
+	if err != nil {
+		t.Fatalf("OperatorResolveThread(open->agreed): %v", err)
+	}
+	if resolved.Status != model.ThreadAgreed || !strings.Contains(resolved.EscalationSummary, "op-a owns shared.go") {
+		t.Fatalf("unexpected resolved thread: %+v", resolved)
+	}
+	sa, _ := st.GetSession("op-a")
+	sb, _ := st.GetSession("op-b")
+	if sa.Status != model.StatusImplementing || sb.Status != model.StatusAnalyzing || len(sb.ClaimedPaths) != 0 {
+		t.Fatalf("sessions not restored/updated: a=%+v b=%+v", sa, sb)
+	}
+	if agreed, err := st.HasAgreedCoordination("op-a", "op-b", "/repo/op"); err != nil || !agreed {
+		t.Fatalf("expected HasAgreedCoordination=true after operator agree, got %v err=%v", agreed, err)
+	}
+
+	// Escalated thread can be resolved as expired or agreed by operator.
+	open2, err := st.OpenOrAdvanceCoordination(CoordRequest{
+		RepoRoot:         "/repo/op",
+		InitiatorSession: "op-a",
+		TargetSession:    "op-b",
+		Intent:           "dispute",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CommitCoordination(CommitRequest{ThreadID: open2.Thread.ThreadID, ActorSession: "op-a", Agreed: false}); err != nil {
+		t.Fatal(err)
+	}
+	expThr, err := st.OperatorResolveThread(open2.Thread.ThreadID, model.ThreadExpired, "dismissed by operator", nil)
+	if err != nil {
+		t.Fatalf("OperatorResolveThread(escalated->expired): %v", err)
+	}
+	if expThr.Status != model.ThreadExpired || !strings.Contains(expThr.EscalationSummary, "dismissed by operator") {
+		t.Fatalf("unexpected expired thread: %+v", expThr)
+	}
+}
+
+func TestNotFoundStrikesAndPruneBlockedAndAncientPending(t *testing.T) {
+	st := openTestStore(t)
+
+	if _, err := st.UpsertSession(model.SessionRecord{SessionID: "s-404", RepoRoot: "/r", Status: model.StatusAnalyzing}); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+	prune, cnt, err := st.RecordNotFoundStrike("s-404", t0, 3, 30*time.Second)
+	if err != nil || prune || cnt != 1 {
+		t.Fatalf("strike 1: prune=%v cnt=%d err=%v", prune, cnt, err)
+	}
+	// Burst call within 30s does not increment.
+	prune, cnt, err = st.RecordNotFoundStrike("s-404", t0.Add(10*time.Second), 3, 30*time.Second)
+	if err != nil || prune || cnt != 1 {
+		t.Fatalf("burst strike: prune=%v cnt=%d err=%v", prune, cnt, err)
+	}
+	prune, cnt, err = st.RecordNotFoundStrike("s-404", t0.Add(35*time.Second), 3, 30*time.Second)
+	if err != nil || prune || cnt != 2 {
+		t.Fatalf("strike 2: prune=%v cnt=%d err=%v", prune, cnt, err)
+	}
+	prune, cnt, err = st.RecordNotFoundStrike("s-404", t0.Add(70*time.Second), 3, 30*time.Second)
+	if err != nil || !prune || cnt != 3 {
+		t.Fatalf("strike 3: prune=%v cnt=%d err=%v", prune, cnt, err)
+	}
+	if err := st.ClearNotFoundStrike("s-404"); err != nil {
+		t.Fatalf("ClearNotFoundStrike: %v", err)
+	}
+	prune, cnt, err = st.RecordNotFoundStrike("s-404", t0.Add(80*time.Second), 3, 30*time.Second)
+	if err != nil || prune || cnt != 1 {
+		t.Fatalf("strike after clear: prune=%v cnt=%d err=%v", prune, cnt, err)
+	}
+
+	// PruneStaleSessions: ancient pending_external (>12h), recent pending_external (2h),
+	// long-idle blocked (>= 2*staleAfter), mid-idle blocked (1.5*staleAfter).
+	now := time.Now().UTC()
+	staleAfter := 20 * time.Minute
+
+	seed := []struct {
+		rec   model.SessionRecord
+		hbAge time.Duration
+	}{
+		{
+			rec: model.SessionRecord{
+				SessionID:       "s-ancient-pe",
+				RepoRoot:        "/r",
+				Status:          model.StatusAnalyzing,
+				PendingExternal: &model.PendingExternal{Kind: "deploy", Ref: "rollout", StartedAt: now.Add(-15 * time.Hour)},
+			},
+			hbAge: 15 * time.Hour,
+		},
+		{
+			rec: model.SessionRecord{
+				SessionID:       "s-recent-pe",
+				RepoRoot:        "/r",
+				Status:          model.StatusAnalyzing,
+				PendingExternal: &model.PendingExternal{Kind: "gitlab-pipeline", Ref: "99", StartedAt: now.Add(-2 * time.Hour)},
+			},
+			hbAge: 2 * time.Hour,
+		},
+		{
+			rec: model.SessionRecord{
+				SessionID:    "s-blocked-old",
+				RepoRoot:     "/r",
+				Status:       model.StatusBlocked,
+				ClaimedPaths: []string{"docs/old.md"},
+			},
+			hbAge: 50 * time.Minute,
+		},
+		{
+			rec: model.SessionRecord{
+				SessionID: "s-blocked-mid",
+				RepoRoot:  "/r",
+				Status:    model.StatusBlocked,
+			},
+			hbAge: 30 * time.Minute,
+		},
+	}
+	for _, s := range seed {
+		if _, err := st.UpsertSession(s.rec); err != nil {
+			t.Fatal(err)
+		}
+		hbStr := formatTime(now.Add(-s.hbAge))
+		if _, err := st.DB().Exec(`UPDATE sessions SET heartbeat_at = ?, updated_at = ? WHERE session_id = ?`, hbStr, hbStr, s.rec.SessionID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n, err := st.PruneStaleSessions(staleAfter)
+	if err != nil {
+		t.Fatalf("PruneStaleSessions: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("expected 2 pruned (s-ancient-pe + s-blocked-old), got %d", n)
+	}
+	sAncient, _ := st.GetSession("s-ancient-pe")
+	sRecent, _ := st.GetSession("s-recent-pe")
+	sBlkOld, _ := st.GetSession("s-blocked-old")
+	sBlkMid, _ := st.GetSession("s-blocked-mid")
+	if sAncient.Status != model.StatusDone || sAncient.PendingExternal != nil {
+		t.Fatalf("s-ancient-pe should be done/cleared, got %+v", sAncient)
+	}
+	if sRecent.Status != model.StatusAnalyzing || sRecent.PendingExternal == nil {
+		t.Fatalf("s-recent-pe should remain active, got %+v", sRecent)
+	}
+	if sBlkOld.Status != model.StatusDone || len(sBlkOld.ClaimedPaths) != 0 {
+		t.Fatalf("s-blocked-old should be done with cleared claims, got %+v", sBlkOld)
+	}
+	if sBlkMid.Status != model.StatusBlocked {
+		t.Fatalf("s-blocked-mid should stay blocked at 1.5x threshold, got %+v", sBlkMid)
+	}
+
+	// Explicit includeBlocked=true prunes s-blocked-mid (>= 1x staleAfter).
+	n2, err := st.PruneStaleSessionsWithOptions(staleAfter, true)
+	if err != nil || n2 != 1 {
+		t.Fatalf("PruneStaleSessionsWithOptions(includeBlocked=true) = (%d, %v), want 1", n2, err)
+	}
+	sBlkMid, _ = st.GetSession("s-blocked-mid")
+	if sBlkMid.Status != model.StatusDone {
+		t.Fatalf("s-blocked-mid should be done after includeBlocked=true, got %+v", sBlkMid)
 	}
 }

@@ -1,0 +1,7 @@
+{
+  "display_name": "Coord Broker Auto-Wake",
+  "description": "Dispatches cooldown- and loop-guarded official agentapi send-message wakes for open coord-broker coordination threads.",
+  "command": "../../bin/coord-broker",
+  "args": ["wakeup", "worker"],
+  "restart_policy": "always"
+}

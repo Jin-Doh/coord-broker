@@ -16,7 +16,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "schedule|edit_file|write_file|run_command|coord_.*",
+        "matcher": "schedule|edit_file|write_file|run_command|.*coord_.*|.*gitlab_(create|merge)_merge_request|call_mcp_tool",
         "hooks": [
           {
             "command": "./bin/coord-broker hook pre-tool-use",
@@ -28,7 +28,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "edit_file|write_file",
+        "matcher": "edit_file|write_file|run_command|call_mcp_tool|.*coord_(coordinate_session|reply_coordination)",
         "hooks": [
           {
             "command": "./bin/coord-broker hook post-tool-use",
