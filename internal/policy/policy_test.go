@@ -584,3 +584,182 @@ func TestDecisionQueueRecentExpiryAndOperatorSig(t *testing.T) {
 		t.Fatalf("expected 1 approved card for repo-b, got %+v err=%v", recentB, err)
 	}
 }
+
+func TestUpsertOrRefreshDecisionDedupeAndAuditImmutability(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	eng, err := New(st, Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "sess-1", RepoRoot: "/repo-alpha", Status: model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initial insert creates a pending decision with hit_count=1 and expires_at=now+45m.
+	c1, refreshed, err := eng.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      "/repo-alpha",
+		SessionID:    "sess-1",
+		DiffTreeHash: "ast-hash-1",
+		Title:        "Deploy migration v1",
+		Evidence:     json.RawMessage(`{"cmd":"deploy"}`),
+	}, 0)
+	if err != nil {
+		t.Fatalf("UpsertOrRefreshDecision initial: %v", err)
+	}
+	if refreshed || c1.HitCount != 1 || c1.UpdatedAt == nil || c1.ExpiresAt == nil {
+		t.Fatalf("unexpected initial card: refreshed=%v card=%+v", refreshed, c1)
+	}
+	if !c1.ExpiresAt.Equal(now.Add(45 * time.Minute)) {
+		t.Fatalf("expected default 45m TTL, got %v", c1.ExpiresAt)
+	}
+
+	// 2. Pending duplicate refreshes expires_at & updated_at, increments hit_count, keeps 1 row,
+	//    and prevents premature expiry even after original created_at > 45m ago!
+	now = now.Add(35 * time.Minute)
+	c2, refreshed, err := eng.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      "/repo-alpha",
+		SessionID:    "sess-1",
+		DiffTreeHash: "ast-hash-1",
+		Title:        "Deploy migration v1 (retry)",
+		Evidence:     json.RawMessage(`{"cmd":"deploy","attempt":2}`),
+	}, 45*time.Minute)
+	if err != nil {
+		t.Fatalf("UpsertOrRefreshDecision pending refresh: %v", err)
+	}
+	if !refreshed || c2.DecisionID != c1.DecisionID || c2.HitCount != 2 {
+		t.Fatalf("expected in-place refresh of %s with hit_count=2, got refreshed=%v id=%s hit=%d",
+			c1.DecisionID, refreshed, c2.DecisionID, c2.HitCount)
+	}
+	if c2.UpdatedAt == nil || !c2.UpdatedAt.Equal(now) || c2.ExpiresAt == nil || !c2.ExpiresAt.Equal(now.Add(45*time.Minute)) {
+		t.Fatalf("expected refreshed updated_at=%v expires_at=%v, got %+v", now, now.Add(45*time.Minute), c2)
+	}
+
+	// Advance 20m (total 55m since created_at, but only 20m since refresh < 45m expires_at): MUST NOT expire!
+	now = now.Add(20 * time.Minute)
+	nExp, err := eng.ExpireStaleL3Decisions(ctx, 45*time.Minute, 10*time.Minute)
+	if err != nil || nExp != 0 {
+		t.Fatalf("refreshed pending decision must stay alive until refreshed expires_at, expired=%d err=%v", nExp, err)
+	}
+
+	// Verify only 1 row exists in decision_queue.
+	var rowCount int
+	if err := st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM decision_queue`).Scan(&rowCount); err != nil || rowCount != 1 {
+		t.Fatalf("expected exactly 1 row after pending dedupe, got %d (err=%v)", rowCount, err)
+	}
+
+	// 3. Advance past refreshed expires_at -> expires -> duplicate reactivates SAME decision_id!
+	now = now.Add(30 * time.Minute) // 50m since refresh > 45m TTL
+	nExp, err = eng.ExpireStaleL3Decisions(ctx, 45*time.Minute, 10*time.Minute)
+	if err != nil || nExp != 1 {
+		t.Fatalf("expected 1 expired decision after refreshed expires_at elapsed, got %d (err=%v)", nExp, err)
+	}
+	expiredCard, err := eng.GetDecision(ctx, c1.DecisionID)
+	if err != nil || expiredCard.Status != "expired" {
+		t.Fatalf("expected expired status, got %+v err=%v", expiredCard, err)
+	}
+
+	now = now.Add(5 * time.Minute)
+	c3, refreshed, err := eng.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      "/repo-alpha",
+		SessionID:    "sess-1",
+		DiffTreeHash: "ast-hash-1",
+		Title:        "Deploy migration v1 (reactivated)",
+		Evidence:     json.RawMessage(`{"cmd":"deploy","attempt":3}`),
+	}, 45*time.Minute)
+	if err != nil {
+		t.Fatalf("UpsertOrRefreshDecision reactivate expired: %v", err)
+	}
+	if !refreshed || c3.DecisionID != c1.DecisionID || c3.Status != "pending" || c3.HitCount != 3 || c3.ResolvedAt != nil || c3.Note != "" {
+		t.Fatalf("expected expired card %s reactivated in place with hit_count=3, got refreshed=%v card=%+v",
+			c1.DecisionID, refreshed, c3)
+	}
+	if err := st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM decision_queue`).Scan(&rowCount); err != nil || rowCount != 1 {
+		t.Fatalf("expected still 1 row after expired reactivation, got %d (err=%v)", rowCount, err)
+	}
+
+	// 4. Immutable human audit rows (approved / consumed / rejected) MUST NEVER be mutated; retry inserts a new decision_id.
+	for _, immutableStatus := range []string{"approved", "consumed", "rejected"} {
+		hash := "ast-hash-" + immutableStatus
+		orig, _, err := eng.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+			Kind:         "L3_MUTATION_APPROVAL",
+			Tier:         "L3",
+			RepoUID:      "/repo-beta",
+			SessionID:    "sess-1",
+			DiffTreeHash: hash,
+			Title:        "Action " + immutableStatus,
+		}, 45*time.Minute)
+		if err != nil {
+			t.Fatalf("create %s: %v", immutableStatus, err)
+		}
+		if immutableStatus == "consumed" {
+			if _, err := eng.ResolveDecision(ctx, ResolveDecisionRequest{
+				DecisionID: orig.DecisionID, Status: "approved", ExpectedDiffTreeHash: hash, LocalHumanUI: true, Note: "ok",
+			}); err != nil {
+				t.Fatalf("approve before consumed: %v", err)
+			}
+			if _, err := st.DB().ExecContext(ctx, `UPDATE decision_queue SET status = 'consumed' WHERE decision_id = ?`, orig.DecisionID); err != nil {
+				t.Fatalf("mark consumed: %v", err)
+			}
+		} else {
+			if _, err := eng.ResolveDecision(ctx, ResolveDecisionRequest{
+				DecisionID: orig.DecisionID, Status: immutableStatus, ExpectedDiffTreeHash: hash, LocalHumanUI: true, Note: "human decision",
+			}); err != nil {
+				t.Fatalf("resolve %s: %v", immutableStatus, err)
+			}
+		}
+
+		now = now.Add(time.Minute)
+		retryCard, wasRefreshed, err := eng.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+			Kind:         "L3_MUTATION_APPROVAL",
+			Tier:         "L3",
+			RepoUID:      "/repo-beta",
+			SessionID:    "sess-1",
+			DiffTreeHash: hash,
+			Title:        "Action " + immutableStatus + " retry",
+		}, 45*time.Minute)
+		if err != nil {
+			t.Fatalf("retry after %s: %v", immutableStatus, err)
+		}
+		if wasRefreshed || retryCard.DecisionID == orig.DecisionID || retryCard.HitCount != 1 {
+			t.Fatalf("expected brand-new decision after %s, got refreshed=%v orig=%s new=%s hit=%d",
+				immutableStatus, wasRefreshed, orig.DecisionID, retryCard.DecisionID, retryCard.HitCount)
+		}
+		origAfter, err := eng.GetDecision(ctx, orig.DecisionID)
+		if err != nil || origAfter.Status != immutableStatus {
+			t.Fatalf("immutable audit row %s was altered! got status=%q err=%v", orig.DecisionID, origAfter.Status, err)
+		}
+	}
+
+	// 5. ListRecent orders pending cards by updated_at DESC (most recently bumped first),
+	//    and ListDecisionRepos returns distinct non-empty repo_uid values.
+	now = now.Add(2 * time.Minute)
+	c3Bumped, refreshed, err := eng.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      "/repo-alpha",
+		SessionID:    "sess-1",
+		DiffTreeHash: "ast-hash-1",
+		Title:        "Bumped to top",
+	}, 45*time.Minute)
+	if err != nil || !refreshed || c3Bumped.DecisionID != c1.DecisionID {
+		t.Fatalf("bump c1: err=%v refreshed=%v id=%s", err, refreshed, c3Bumped.DecisionID)
+	}
+	recentAll, err := eng.ListRecent(ctx, "", 10)
+	if err != nil || len(recentAll) == 0 || recentAll[0].DecisionID != c1.DecisionID {
+		t.Fatalf("expected freshly bumped %s first in ListRecent, got %+v err=%v", c1.DecisionID, recentAll, err)
+	}
+	repos, err := eng.ListDecisionRepos(ctx)
+	if err != nil || len(repos) != 2 || repos[0] != "/repo-alpha" || repos[1] != "/repo-beta" {
+		t.Fatalf("ListDecisionRepos = (%v, %v), want [/repo-alpha /repo-beta]", repos, err)
+	}
+}

@@ -22,7 +22,7 @@ import (
 
 const (
 	timeLayout    = "2006-01-02T15:04:05.000000000Z"
-	schemaVersion = 6
+	schemaVersion = 7
 )
 
 // Sentinel errors returned by Store operations.
@@ -592,6 +592,9 @@ func initSchema(db *sql.DB) error {
 			status TEXT NOT NULL DEFAULT 'pending',
 			note TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL DEFAULT '',
+			expires_at TEXT NOT NULL DEFAULT '',
+			hit_count INTEGER NOT NULL DEFAULT 1,
 			resolved_at TEXT NOT NULL DEFAULT ''
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_decision_queue_status_repo_created ON decision_queue(status, repo_uid, created_at);`,
@@ -778,6 +781,9 @@ func initSchema(db *sql.DB) error {
 		{"session_goals.worktree_path", `ALTER TABLE session_goals ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''`},
 		{"goal_verifications.verified_worktree_path", `ALTER TABLE goal_verifications ADD COLUMN verified_worktree_path TEXT NOT NULL DEFAULT ''`},
 		{"goal_verifications.verified_branch", `ALTER TABLE goal_verifications ADD COLUMN verified_branch TEXT NOT NULL DEFAULT ''`},
+		{"decision_queue.updated_at", `ALTER TABLE decision_queue ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`},
+		{"decision_queue.expires_at", `ALTER TABLE decision_queue ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''`},
+		{"decision_queue.hit_count", `ALTER TABLE decision_queue ADD COLUMN hit_count INTEGER NOT NULL DEFAULT 1`},
 	}
 	for _, m := range migrations {
 		if err := execWithBusyRetry(db, m.stmt, 20); err != nil {
@@ -2000,11 +2006,11 @@ func markSessionDoneLocked(ctx context.Context, conn *sql.Conn, sessionID string
 
 	if _, err := conn.ExecContext(ctx, `
 		UPDATE decision_queue
-		SET status = 'expired', note = 'session done', resolved_at = ?
+		SET status = 'expired', note = 'session done', updated_at = ?, resolved_at = ?
 		WHERE kind = 'L3_MUTATION_APPROVAL'
 		  AND session_id = ?
 		  AND status IN ('pending', 'approved')`,
-		nowStr, sessionID,
+		nowStr, nowStr, sessionID,
 	); err != nil {
 		return model.SessionRecord{}, fmt.Errorf("expire L3 decisions for done session %q: %w", sessionID, err)
 	}

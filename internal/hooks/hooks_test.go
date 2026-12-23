@@ -1945,3 +1945,154 @@ func TestSubagentDetectionFallbackAndEffectiveSessionID(t *testing.T) {
 		t.Fatalf("expected sub-child to consume root-sess approved L3 decision, got %s", string(retryOut))
 	}
 }
+
+func TestExecApprovalDecisionUpsertRefreshAndAuditImmutability(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempRepo(t)
+	t.Setenv("COORD_HYPERVISOR_ENFORCE", "1")
+	t.Setenv("COORD_SWARM_BOT", "")
+
+	mutCall := ToolCallInput{
+		Name: "run_command",
+		Args: json.RawMessage(`{"CommandLine":"ssh deploy@example.com \"systemctl restart app\""}`),
+	}
+	runDeny := func() decisionOutput {
+		t.Helper()
+		out, err := HandlePreToolUseWithStore(ctx, st, HookInput{
+			ConversationID: "sess-upsert",
+			Cwd:            repo,
+			ToolCall:       mutCall,
+		})
+		if err != nil {
+			t.Fatalf("HandlePreToolUseWithStore: %v", err)
+		}
+		var dec decisionOutput
+		if err := json.Unmarshal(out, &dec); err != nil || dec.Decision != "deny" {
+			t.Fatalf("expected deny, got %s err=%v", string(out), err)
+		}
+		return dec
+	}
+
+	// 1. First block creates 1 pending row with hit_count=1 and non-empty expires_at/updated_at.
+	d1 := runDeny()
+	var (
+		firstID, status1, updated1, expires1, astHash string
+		hit1, rowCount                                int
+	)
+	if err := st.DB().QueryRow(`
+		SELECT decision_id, status, updated_at, expires_at, diff_tree_hash, hit_count
+		FROM decision_queue
+		WHERE kind = 'L3_MUTATION_APPROVAL' AND session_id = 'sess-upsert'`).Scan(
+		&firstID, &status1, &updated1, &expires1, &astHash, &hit1,
+	); err != nil {
+		t.Fatalf("scan first decision: %v", err)
+	}
+	if !strings.Contains(d1.Reason, firstID) || status1 != "pending" || hit1 != 1 || updated1 == "" || expires1 == "" {
+		t.Fatalf("unexpected initial card: id=%q status=%q hit=%d updated=%q expires=%q reason=%q", firstID, status1, hit1, updated1, expires1, d1.Reason)
+	}
+
+	// 2. Repeated block while pending refreshes the SAME row, increments hit_count, and advances updated_at/expires_at.
+	time.Sleep(5 * time.Millisecond)
+	d2 := runDeny()
+	if !strings.Contains(d2.Reason, firstID) {
+		t.Fatalf("expected repeated block to reuse %q, got %q", firstID, d2.Reason)
+	}
+	var updated2, expires2 string
+	var hit2 int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM decision_queue WHERE kind = 'L3_MUTATION_APPROVAL' AND session_id = 'sess-upsert'`).Scan(&rowCount); err != nil || rowCount != 1 {
+		t.Fatalf("expected 1 deduplicated row, got count=%d err=%v", rowCount, err)
+	}
+	if err := st.DB().QueryRow(`SELECT updated_at, expires_at, hit_count FROM decision_queue WHERE decision_id = ?`, firstID).Scan(&updated2, &expires2, &hit2); err != nil {
+		t.Fatalf("scan refreshed decision: %v", err)
+	}
+	if hit2 != 2 || updated2 <= updated1 || expires2 <= expires1 {
+		t.Fatalf("expected hit_count=2 and refreshed timestamps, got hit=%d updated=%q(prev %q) expires=%q(prev %q)", hit2, updated2, updated1, expires2, expires1)
+	}
+
+	// 3. Retrying after expired reactivates the SAME decision_id back to pending with hit_count=3 and 0 duplicate rows.
+	pastExp := policy.FormatTimestamp(time.Now().UTC().Add(-time.Minute))
+	if _, err := st.DB().Exec(`UPDATE decision_queue SET status = 'expired', expires_at = ?, resolved_at = ?, note = 'ttl expired' WHERE decision_id = ?`, pastExp, pastExp, firstID); err != nil {
+		t.Fatal(err)
+	}
+	d3 := runDeny()
+	if !strings.Contains(d3.Reason, firstID) {
+		t.Fatalf("expected retry after expiry to reactivate %q, got %q", firstID, d3.Reason)
+	}
+	var status3, expires3, resolved3, note3 string
+	var hit3 int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM decision_queue WHERE kind = 'L3_MUTATION_APPROVAL' AND session_id = 'sess-upsert'`).Scan(&rowCount); err != nil || rowCount != 1 {
+		t.Fatalf("expected 1 row after expired reactivation, got count=%d err=%v", rowCount, err)
+	}
+	if err := st.DB().QueryRow(`SELECT status, expires_at, resolved_at, note, hit_count FROM decision_queue WHERE decision_id = ?`, firstID).Scan(&status3, &expires3, &resolved3, &note3, &hit3); err != nil {
+		t.Fatalf("scan reactivated decision: %v", err)
+	}
+	if status3 != "pending" || hit3 != 3 || expires3 <= pastExp || resolved3 != "" || note3 != "" {
+		t.Fatalf("unexpected reactivated state: status=%q hit=%d expires=%q resolved=%q note=%q", status3, hit3, expires3, resolved3, note3)
+	}
+
+	// 4. Approve + consume firstID, then retry -> consumed audit row stays immutable and a fresh decision_id is created.
+	pol, err := policy.New(st, policy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pol.ResolveDecision(ctx, policy.ResolveDecisionRequest{
+		DecisionID:           firstID,
+		Status:               "approved",
+		ExpectedDiffTreeHash: astHash,
+		Note:                 "approved once",
+		LocalHumanUI:         true,
+	}); err != nil {
+		t.Fatalf("ResolveDecision approve: %v", err)
+	}
+	allowOut, err := HandlePreToolUseWithStore(ctx, st, HookInput{
+		ConversationID: "sess-upsert",
+		Cwd:            repo,
+		ToolCall:       mutCall,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allowDec decisionOutput
+	if err := json.Unmarshal(allowOut, &allowDec); err != nil || allowDec.Decision != "allow" {
+		t.Fatalf("expected approved retry allowed, got %s err=%v", string(allowOut), err)
+	}
+
+	dAfterConsumed := runDeny()
+	if strings.Contains(dAfterConsumed.Reason, firstID) {
+		t.Fatalf("expected fresh decision_id after consumed, got reused %q in %q", firstID, dAfterConsumed.Reason)
+	}
+	var firstStatusAfter string
+	var secondID string
+	if err := st.DB().QueryRow(`SELECT status FROM decision_queue WHERE decision_id = ?`, firstID).Scan(&firstStatusAfter); err != nil || firstStatusAfter != "consumed" {
+		t.Fatalf("expected consumed row %q immutable, got %q err=%v", firstID, firstStatusAfter, err)
+	}
+	if err := st.DB().QueryRow(`SELECT decision_id FROM decision_queue WHERE kind = 'L3_MUTATION_APPROVAL' AND session_id = 'sess-upsert' AND status = 'pending'`).Scan(&secondID); err != nil || secondID == "" || secondID == firstID {
+		t.Fatalf("expected distinct new pending decision_id, got %q err=%v", secondID, err)
+	}
+
+	// 5. Reject secondID, then retry -> rejected audit row stays immutable and a third fresh decision_id is created.
+	if _, err := pol.ResolveDecision(ctx, policy.ResolveDecisionRequest{
+		DecisionID:           secondID,
+		Status:               "rejected",
+		ExpectedDiffTreeHash: astHash,
+		Note:                 "operator denied",
+		LocalHumanUI:         true,
+	}); err != nil {
+		t.Fatalf("ResolveDecision reject: %v", err)
+	}
+	dAfterRejected := runDeny()
+	if strings.Contains(dAfterRejected.Reason, firstID) || strings.Contains(dAfterRejected.Reason, secondID) {
+		t.Fatalf("expected fresh decision_id after rejected, got %q", dAfterRejected.Reason)
+	}
+	var secondStatusAfter, thirdID string
+	if err := st.DB().QueryRow(`SELECT status FROM decision_queue WHERE decision_id = ?`, secondID).Scan(&secondStatusAfter); err != nil || secondStatusAfter != "rejected" {
+		t.Fatalf("expected rejected row %q immutable, got %q err=%v", secondID, secondStatusAfter, err)
+	}
+	if err := st.DB().QueryRow(`SELECT decision_id FROM decision_queue WHERE kind = 'L3_MUTATION_APPROVAL' AND session_id = 'sess-upsert' AND status = 'pending'`).Scan(&thirdID); err != nil || thirdID == "" || thirdID == firstID || thirdID == secondID {
+		t.Fatalf("expected distinct third pending decision_id, got %q err=%v", thirdID, err)
+	}
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM decision_queue WHERE kind = 'L3_MUTATION_APPROVAL' AND session_id = 'sess-upsert'`).Scan(&rowCount); err != nil || rowCount != 3 {
+		t.Fatalf("expected 3 total rows (1 consumed, 1 rejected, 1 pending), got %d err=%v", rowCount, err)
+	}
+}

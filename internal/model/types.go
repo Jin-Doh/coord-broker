@@ -395,7 +395,10 @@ type DecisionCard struct {
 	Evidence     json.RawMessage `json:"evidence"`
 	Status       string          `json:"status"` // pending | approved | rejected | downgraded | expired
 	Note         string          `json:"note,omitempty"`
+	HitCount     int             `json:"hit_count,omitempty"`
 	CreatedAt    time.Time       `json:"created_at"`
+	UpdatedAt    *time.Time      `json:"updated_at,omitempty"`
+	ExpiresAt    *time.Time      `json:"expires_at,omitempty"`
 	ResolvedAt   *time.Time      `json:"resolved_at,omitempty"`
 }
 

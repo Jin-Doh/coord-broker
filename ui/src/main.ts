@@ -130,6 +130,8 @@ export interface BoardSummary {
   active_locks: number;
   behind_sessions: number;
   pending_handoffs: number;
+  global_pending_decisions?: number;
+  other_repos_pending_decisions?: number;
 }
 export type DecisionSource = "policy" | "traceknot_obligation" | "traceknot_defect" | "coord_thread";
 export interface DecisionCard {
@@ -158,6 +160,11 @@ export interface BoardDecisionCard extends DecisionCard {
   snapshot_id?: string;
   contract_hash?: string;
   worktree_path?: string;
+  hit_count?: number;
+  updated_at?: string;
+  expires_at?: string;
+  session_label?: string;
+  repo_name?: string;
 }
 export interface PairPathWaiver {
   waiver_id: string;
@@ -484,7 +491,7 @@ export interface CoordClient {
 }
 
 function createDefaultClient(): CoordClient {
-  const realApp = new App({ name: "Coord Broker", version: "0.3.0" }, {});
+  const realApp = new App({ name: "Coord Broker", version: "0.3.1" }, {});
   return {
     connect: () => realApp.connect(),
     getHostContext: () => realApp.getHostContext(),
@@ -528,12 +535,14 @@ export interface BoardController {
     pollSeq: number;
     mutationSeq: number;
     drawerSessionId: string;
+    selectedRepo: string;
     locale: Locale;
     drafts: Map<string, string>;
   };
 }
 
 type NarrowTab = "sessions" | "conflicts" | "threads" | "locks" | "kernel";
+type DecisionFilter = "all" | "policy" | "traceknot" | "thread";
 
 const STATUS_TONE: Record<string, string> = {
   analyzing: "sky",
@@ -565,10 +574,13 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 function readCompactPref(): boolean {
   try {
-    return window.localStorage.getItem(HERO_COMPACT_KEY) === "1";
+    const stored = window.localStorage.getItem(HERO_COMPACT_KEY);
+    if (stored === "1") return true;
+    if (stored === "0") return false;
   } catch {
-    return false;
+    // Ignore storage denial inside sandboxed iframes.
   }
+  return typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth <= 480;
 }
 function saveCompactPref(v: boolean): void {
   try {
@@ -619,6 +631,101 @@ function fmtCompact(n: number): string {
 function shortHash(h?: string): string {
   if (!h) return "";
   return h.length > 10 ? h.slice(0, 10) : h;
+}
+function repoBaseName(repoPath?: string): string {
+  if (!repoPath) return "";
+  const trimmed = repoPath.replace(/\/+$/, "");
+  const idx = trimmed.lastIndexOf("/");
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+function formatRepoDisplayName(repoPath: string, allRepos: string[]): string {
+  if (!repoPath) return "";
+  const trimmed = repoPath.replace(/\/+$/, "");
+  const base = repoBaseName(trimmed);
+  if (!base) return trimmed;
+  const uniquePaths = Array.from(new Set(allRepos.map((r) => r.replace(/\/+$/, "")).filter(Boolean)));
+  const colliding = uniquePaths.some((p) => p !== trimmed && repoBaseName(p) === base);
+  if (!colliding) return base;
+  const parts = trimmed.split("/").filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+  }
+  return trimmed;
+}
+function classifyDecisionFilter(d: BoardDecisionCard): Exclude<DecisionFilter, "all"> {
+  const src = String(d.source ?? "");
+  const kind = String(d.kind ?? "");
+  if (
+    src === "traceknot_obligation" ||
+    src === "traceknot_defect" ||
+    src === "traceknot" ||
+    kind === "TRACEKNOT_OBLIGATION_APPROVAL" ||
+    kind === "TRACEKNOT_DEFECT_RISK" ||
+    kind === "TRACEKNOT_OBLIGATION" ||
+    kind === "TRACEKNOT_DEFECT"
+  ) {
+    return "traceknot";
+  }
+  if (
+    src === "coord_thread" ||
+    src === "thread" ||
+    kind === "ESCALATED_CONFLICT_OR_BISECT" ||
+    kind === "COORD_THREAD_ESCALATED" ||
+    kind === "CONFLICT_THREAD_ESCALATION"
+  ) {
+    return "thread";
+  }
+  return "policy";
+}
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return false;
+}
+function decisionActivityMs(d: BoardDecisionCard): number {
+  const raw = d.updated_at || d.resolved_at || d.created_at;
+  const ms = new Date(raw).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+function decisionDisplayTitle(d: BoardDecisionCard, msg: Messages): string {
+  if (
+    (d.source === "traceknot_obligation" || d.kind === "TRACEKNOT_OBLIGATION_APPROVAL") &&
+    d.obligation_id
+  ) {
+    const oblSummary =
+      isRecord(d.evidence) && typeof d.evidence.obligation_summary === "string" && d.evidence.obligation_summary.trim()
+        ? d.evidence.obligation_summary.trim()
+        : "";
+    if (oblSummary) {
+      return `${d.obligation_id} · ${oblSummary}`;
+    }
+    if (d.title && !/^approve obligation\b/i.test(d.title.trim())) {
+      return d.title;
+    }
+    return `${d.obligation_id} · ${msg.decKindLabels.TRACEKNOT_OBLIGATION_APPROVAL}`;
+  }
+  return d.title || d.decision_id;
+}
+function dedupeResolvedDecisions(
+  resolved: BoardDecisionCard[],
+): Array<{ card: BoardDecisionCard; priorCount: number }> {
+  const groups = new Map<string, BoardDecisionCard[]>();
+  for (const d of resolved) {
+    const target = d.diff_tree_hash || d.obligation_id || d.defect_id || d.thread_id || d.decision_id;
+    const key = `${d.kind}|${d.session_id ?? ""}|${target}`;
+    const arr = groups.get(key) ?? [];
+    arr.push(d);
+    groups.set(key, arr);
+  }
+  const out: Array<{ card: BoardDecisionCard; priorCount: number }> = [];
+  for (const arr of groups.values()) {
+    arr.sort((a, b) => decisionActivityMs(b) - decisionActivityMs(a));
+    out.push({ card: arr[0], priorCount: arr.length - 1 });
+  }
+  out.sort((a, b) => decisionActivityMs(b.card) - decisionActivityMs(a.card));
+  return out;
 }
 function isTrainAttention(it: ShipItem): boolean {
   if (it.ejection_count > 0) return true;
@@ -816,6 +923,8 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
   let currentLocale: Locale = options.initialLocale ?? detectLocale();
   let snapshot: BoardSnapshot | null = null;
   let lastError = "";
+  let selectedRepo = "";
+  let repoFilterInitialized = false;
   let includeDone = false;
   let includeBlocked = false;
   let autoRefresh = true;
@@ -823,6 +932,10 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
   let heroCompact = readCompactPref();
   let showAllSessions = false;
   let showResolvedDecisions = false;
+  let decisionFilter: DecisionFilter = "all";
+  let focusedDecisionIndex = -1;
+  let armedActionKey = "";
+  let armedActionTimer: number | undefined;
   let noteComposerSession = "";
   let openInlineFormKey = "";
   let telemetryUserToggled: boolean | null = null;
@@ -918,6 +1031,74 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     toastTimer = window.setTimeout(() => node?.classList.remove("show"), 2600);
   }
 
+  function clearToast(): void {
+    if (toastTimer) {
+      window.clearTimeout(toastTimer);
+      toastTimer = undefined;
+    }
+    const node = document.getElementById("coord-toast");
+    if (node) {
+      node.classList.remove("show");
+      node.textContent = "";
+    }
+  }
+
+  function disarmAction(shouldRender = true): void {
+    if (armedActionTimer) {
+      window.clearTimeout(armedActionTimer);
+      armedActionTimer = undefined;
+    }
+    if (!armedActionKey) return;
+    armedActionKey = "";
+    if (shouldRender) {
+      render();
+      if (drawerSessionId) renderDrawer();
+    }
+  }
+
+  function applyArmedButton(
+    btn: HTMLButtonElement,
+    actionKey: string,
+    normalLabel: string,
+    onExecute: () => void,
+    extraTitle?: string,
+  ): void {
+    const isArmed = armedActionKey === actionKey;
+    if (isArmed) {
+      btn.textContent = t().confirmArmed;
+      btn.classList.add("is-armed");
+      btn.setAttribute("data-armed", "true");
+      btn.setAttribute("aria-pressed", "true");
+      btn.title = `${normalLabel} — ${t().confirmArmed}`;
+    } else {
+      btn.textContent = normalLabel;
+      btn.setAttribute("aria-pressed", "false");
+      if (extraTitle) btn.title = extraTitle;
+    }
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (armedActionKey === actionKey) {
+        disarmAction(false);
+        onExecute();
+        return;
+      }
+      if (armedActionTimer) window.clearTimeout(armedActionTimer);
+      armedActionKey = actionKey;
+      armedActionTimer = window.setTimeout(() => disarmAction(true), 4000);
+      render();
+      if (drawerSessionId) renderDrawer();
+    });
+  }
+
+  function handleDocumentClick(ev: MouseEvent): void {
+    if (!armedActionKey) return;
+    const target = ev.target;
+    if (target instanceof Element && target.closest('[data-armed="true"]')) {
+      return;
+    }
+    disarmAction(true);
+  }
+
   function spawnSparkles(container: HTMLElement): void {
     if (motionPaused) return;
     const colors = ["#38bdf8", "#14b8a6", "#fb7185", "#a78bfa", "#fbbf24"];
@@ -1003,6 +1184,15 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     }
   }
 
+  function applySnapshot(next: BoardSnapshot): void {
+    snapshot = next;
+    if (!repoFilterInitialized) {
+      selectedRepo = next.filter_repo ?? "";
+      repoFilterInitialized = true;
+    }
+    syncActiveVerifiesFromSnapshot(next);
+  }
+
   async function pollOnce(): Promise<void> {
     if (isPolling) return;
     isPolling = true;
@@ -1011,7 +1201,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     try {
       const res = await client.callServerTool({
         name: "coord_app_snapshot",
-        arguments: { include_done: includeDone },
+        arguments: { repo_root: selectedRepo, include_done: includeDone },
       });
       if (seq !== pollSeq || mutationSeq !== mutAtStart) {
         return;
@@ -1021,8 +1211,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       } else {
         const next = extractSnapshot(res);
         if (next) {
-          snapshot = next;
-          syncActiveVerifiesFromSnapshot(next);
+          applySnapshot(next);
           lastError = "";
         }
       }
@@ -1058,8 +1247,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       } else {
         const next = extractSnapshot(res);
         if (next) {
-          snapshot = next;
-          syncActiveVerifiesFromSnapshot(next);
+          applySnapshot(next);
         }
         lastError = "";
         ok = true;
@@ -1175,32 +1363,103 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     }
   }
 
-  function handleDocumentKeydown(ev: KeyboardEvent): void {
-    if (!drawerSessionId) return;
-    const host = document.getElementById("session-drawer");
-    if (!host || host.hidden) return;
-    if (ev.key === "Escape") {
-      ev.preventDefault();
-      closeDrawer(true);
+  function focusDecisionCardByIndex(nextIdx: number): void {
+    const cards = Array.from(document.querySelectorAll<HTMLElement>("#section-decisions .decision-card"));
+    if (cards.length === 0) {
+      focusedDecisionIndex = -1;
       return;
     }
-    if (ev.key === "Tab") {
-      const panel = host.querySelector<HTMLElement>(".drawer-panel");
-      if (!panel) return;
-      const focusables = getFocusableElements(panel);
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement;
-      if (ev.shiftKey) {
-        if (active === first || !panel.contains(active)) {
-          ev.preventDefault();
-          last.focus();
-        }
-      } else if (active === last || !panel.contains(active)) {
-        ev.preventDefault();
-        first.focus();
+    const clamped = Math.max(0, Math.min(nextIdx, cards.length - 1));
+    focusedDecisionIndex = clamped;
+    cards.forEach((c, idx) => {
+      if (idx === clamped) {
+        c.classList.add("kb-focused");
+        c.tabIndex = -1;
+        c.focus();
+        c.scrollIntoView({ block: "nearest", behavior: motionPaused ? "auto" : "smooth" });
+      } else {
+        c.classList.remove("kb-focused");
       }
+    });
+  }
+
+  function handleDocumentKeydown(ev: KeyboardEvent): void {
+    if (drawerSessionId) {
+      const host = document.getElementById("session-drawer");
+      if (!host || host.hidden) return;
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        if (armedActionKey) disarmAction(false);
+        closeDrawer(true);
+        return;
+      }
+      if (ev.key === "Tab") {
+        const panel = host.querySelector<HTMLElement>(".drawer-panel");
+        if (!panel) return;
+        const focusables = getFocusableElements(panel);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (ev.shiftKey) {
+          if (active === first || !panel.contains(active)) {
+            ev.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !panel.contains(active)) {
+          ev.preventDefault();
+          first.focus();
+        }
+      }
+      return;
+    }
+
+    if (ev.key === "Escape") {
+      if (armedActionKey) {
+        ev.preventDefault();
+        disarmAction(true);
+        return;
+      }
+      if (focusedDecisionIndex >= 0) {
+        focusedDecisionIndex = -1;
+        document.querySelectorAll("#section-decisions .decision-card.kb-focused").forEach((c) => {
+          c.classList.remove("kb-focused");
+        });
+      }
+      return;
+    }
+
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || isEditableTarget(ev.target)) {
+      return;
+    }
+
+    const key = ev.key.toLowerCase();
+    if (key === "r") {
+      ev.preventDefault();
+      void callMutationTool(
+        "coord_app_snapshot",
+        { repo_root: selectedRepo, include_done: includeDone },
+        { refreshDrawer: false },
+      );
+      return;
+    }
+    if (key === "g") {
+      ev.preventDefault();
+      document.getElementById("section-decisions")?.scrollIntoView({
+        block: "start",
+        behavior: motionPaused ? "auto" : "smooth",
+      });
+      focusDecisionCardByIndex(0);
+      return;
+    }
+    if (key === "j") {
+      ev.preventDefault();
+      focusDecisionCardByIndex(focusedDecisionIndex < 0 ? 0 : focusedDecisionIndex + 1);
+      return;
+    }
+    if (key === "k") {
+      ev.preventDefault();
+      focusDecisionCardByIndex(focusedDecisionIndex <= 0 ? 0 : focusedDecisionIndex - 1);
     }
   }
 
@@ -1233,7 +1492,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     try {
       const res = await client.callServerTool({
         name: "coord_app_set_kill_switch",
-        arguments: { level, reason, include_done: includeDone },
+        arguments: { level, reason, repo_root: selectedRepo, include_done: includeDone },
       });
       mutationSeq += 1;
       pollSeq += 1;
@@ -1243,8 +1502,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       } else {
         const next = extractSnapshot(res);
         if (next) {
-          snapshot = next;
-          syncActiveVerifiesFromSnapshot(next);
+          applySnapshot(next);
         } else if (snapshot && isRecord(res.structuredContent)) {
           const sc = res.structuredContent;
           if (isRecord(sc.kill_switch) && typeof sc.kill_switch.level === "number") {
@@ -1323,6 +1581,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     const args: Record<string, unknown> = {
       decision_id: d.decision_id,
       verdict,
+      repo_root: selectedRepo,
       include_done: includeDone,
     };
     if (d.diff_tree_hash) args.expected_diff_tree_hash = d.diff_tree_hash;
@@ -1340,8 +1599,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       } else {
         const next = extractSnapshot(res);
         if (next) {
-          snapshot = next;
-          syncActiveVerifiesFromSnapshot(next);
+          applySnapshot(next);
         } else {
           d.status = verdict;
           if (note) d.note = note;
@@ -1387,6 +1645,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         goal_id: params.goalId,
         obligation_id: params.obligationId,
         expected_snapshot_id: params.expectedSnapshotId,
+        repo_root: selectedRepo,
         include_done: includeDone,
       };
       if (params.expectedContractHash) args.expected_contract_hash = params.expectedContractHash;
@@ -1403,8 +1662,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       } else {
         const next = extractSnapshot(res);
         if (next) {
-          snapshot = next;
-          syncActiveVerifiesFromSnapshot(next);
+          applySnapshot(next);
         }
         if (params.draftKey) drafts.delete(params.draftKey);
         openInlineFormKey = "";
@@ -1450,6 +1708,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         target_id: params.targetId,
         reason: params.reason.trim(),
         mitigation: params.mitigation.trim(),
+        repo_root: selectedRepo,
         include_done: includeDone,
       };
       if (params.ttlHours && Number.isFinite(params.ttlHours) && params.ttlHours > 0) {
@@ -1467,8 +1726,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       } else {
         const next = extractSnapshot(res);
         if (next) {
-          snapshot = next;
-          syncActiveVerifiesFromSnapshot(next);
+          applySnapshot(next);
         }
         for (const k of params.draftKeys ?? []) drafts.delete(k);
         openInlineFormKey = "";
@@ -1500,6 +1758,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     try {
       const args: Record<string, unknown> = {
         goal_id: goalId,
+        repo_root: selectedRepo,
         include_done: includeDone,
       };
       if (worktreePath) args.worktree_path = worktreePath;
@@ -1550,6 +1809,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       const args: Record<string, unknown> = {
         thread_id: threadId,
         resolution,
+        repo_root: selectedRepo,
         include_done: includeDone,
       };
       if (note.trim()) args.note = note.trim();
@@ -1565,8 +1825,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       } else {
         const next = extractSnapshot(res);
         if (next) {
-          snapshot = next;
-          syncActiveVerifiesFromSnapshot(next);
+          applySnapshot(next);
         }
         if (draftKey) drafts.delete(draftKey);
         lastError = "";
@@ -2005,6 +2264,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     d: BoardDecisionCard,
     msg: Messages,
     inDrawer: boolean,
+    priorCount = 0,
   ): HTMLElement {
     const source: DecisionSource = d.source ?? "policy";
     const isPending = d.status === "pending";
@@ -2053,26 +2313,55 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       isL3 ? "coral" : "sky";
     tg.appendChild(el("span", `badge ${kindTone}`, kindLabel));
 
+    const allKnownRepos = snapshot?.repos ?? [];
+    const repoShort = d.repo_uid
+      ? formatRepoDisplayName(d.repo_uid, allKnownRepos)
+      : d.repo_name || "";
+    if (repoShort) {
+      const rBadge = el("span", "badge neutral repo-badge", repoShort);
+      if (d.repo_uid) rBadge.title = d.repo_uid;
+      tg.appendChild(rBadge);
+    }
+
+    if (d.hit_count && d.hit_count > 1) {
+      tg.appendChild(el("span", "badge amber hit-count-badge", msg.decHitCount(d.hit_count)));
+    }
+
     if (!isPending) {
       const sTone =
         d.status === "approved" || d.status === "consumed" ? "mint" :
         d.status === "rejected" ? "coral" : "amber";
       tg.appendChild(el("span", `badge ${sTone}`, msg.decStatusLabels[d.status] ?? d.status));
+      if (priorCount > 0) {
+        tg.appendChild(el("span", "meta-tag prior-count-badge", msg.decPriorCount(priorCount)));
+      }
     }
     top.appendChild(tg);
-    top.appendChild(el("span", "brand-sub", formatRelative(d.created_at)));
+
+    const topRight = el("div", "controls");
+    if (isPending && d.expires_at) {
+      const cd = el("span", "meta-tag is-wait countdown", formatCountdown(d.expires_at));
+      cd.setAttribute("data-expires-at", d.expires_at);
+      topRight.appendChild(cd);
+    }
+    topRight.appendChild(el("span", "brand-sub", formatRelative(d.updated_at || d.created_at)));
+    top.appendChild(topRight);
     card.appendChild(top);
 
-    card.appendChild(el("h3", "decision-title", d.title || d.decision_id));
+    card.appendChild(el("h3", "decision-title", decisionDisplayTitle(d, msg)));
 
     const meta = el("div", "meta-row");
-    if (d.repo_uid) meta.appendChild(el("span", "meta-tag", d.repo_uid));
     if (d.session_id) {
       const sBtn = el("button", "hash-chip", `sess:${shortID(d.session_id)}`);
       sBtn.type = "button";
       sBtn.title = msg.copyLinkTitle(d.session_id);
       sBtn.addEventListener("click", () => void copyConversationLink(d.session_id!));
       meta.appendChild(sBtn);
+    }
+    if (d.session_label) {
+      const sl = el("span", "meta-tag session-label-tag", d.session_label);
+      sl.title = d.session_label;
+      meta.appendChild(sl);
     }
     if (d.goal_id) meta.appendChild(el("span", "meta-tag", `goal:${shortID(d.goal_id)}`));
     if (d.obligation_id) meta.appendChild(el("span", "meta-tag", d.obligation_id));
@@ -2353,14 +2642,18 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       hRight.appendChild(edBtn);
     }
     if (sessionRec && sessionRec.status !== "done") {
-      const doneBtn = el("button", "btn-link", msg.doneBtn);
+      const doneBtn = el("button", "btn-link");
       doneBtn.type = "button";
-      doneBtn.addEventListener("click", () => {
-        void callMutationTool("coord_app_mark_session_done", {
-          session_id: sessionRec.session_id,
-          repo_root: sessionRec.repo_root,
-          include_done: includeDone,
-        });
+      applyArmedButton(doneBtn, `drawer-done:${sessionRec.session_id}`, msg.doneBtn, () => {
+        void callMutationTool(
+          "coord_app_mark_session_done",
+          {
+            session_id: sessionRec.session_id,
+            repo_root: selectedRepo,
+            include_done: includeDone,
+          },
+          { toast: msg.markDoneToast(shortID(sessionRec.session_id)) },
+        );
       });
       hRight.appendChild(doneBtn);
     }
@@ -2552,6 +2845,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
             void callMutationTool("coord_app_unlock_goal", {
               goal_id: g.goal_id,
               reason,
+              repo_root: selectedRepo,
               include_done: includeDone,
             });
           });
@@ -2865,7 +3159,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         revBtn.addEventListener("click", () => {
           void callMutationTool(
             "coord_app_revoke_waiver",
-            { waiver_id: w.waiver_id, include_done: includeDone },
+            { waiver_id: w.waiver_id, repo_root: selectedRepo, include_done: includeDone },
             { toast: msg.waiverRevokedToast },
           );
         });
@@ -2882,7 +3176,11 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     body.scrollTop = prevScrollTop;
 
     if (focusInitial) {
-      backBtn.focus();
+      if (typeof window !== "undefined" && window.innerWidth >= 720) {
+        closeBtn.focus();
+      } else {
+        backBtn.focus();
+      }
     }
   }
 
@@ -2905,7 +3203,9 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       if (lastError) {
         const retry = el("button", "btn-primary", msg.retry);
         retry.type = "button";
-        retry.addEventListener("click", () => void callMutationTool("coord_app_snapshot", { include_done: includeDone }));
+        retry.addEventListener("click", () =>
+          void callMutationTool("coord_app_snapshot", { repo_root: selectedRepo, include_done: includeDone }),
+        );
         box.appendChild(retry);
       }
       root.appendChild(box);
@@ -2998,7 +3298,63 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
 
     const controls = el("div", "controls");
 
+    const repoList = Array.from(
+      new Set([
+        ...(snap.repos ?? []).filter(Boolean),
+        ...(selectedRepo ? [selectedRepo] : []),
+      ]),
+    );
+    if (repoList.length > 0) {
+      const repoSel = document.createElement("select");
+      repoSel.id = "repo-select";
+      repoSel.className = "repo-select";
+      repoSel.setAttribute("aria-label", msg.repoFilterAria);
+      repoSel.title = selectedRepo || msg.repoAll;
+
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = msg.repoAll;
+      allOpt.selected = selectedRepo === "";
+      repoSel.appendChild(allOpt);
+
+      for (const r of repoList) {
+        const o = document.createElement("option");
+        o.value = r;
+        o.textContent = formatRepoDisplayName(r, repoList);
+        o.title = r;
+        o.selected = r === selectedRepo;
+        repoSel.appendChild(o);
+      }
+      repoSel.addEventListener("change", () => {
+        selectedRepo = repoSel.value;
+        void callMutationTool(
+          "coord_app_snapshot",
+          { repo_root: selectedRepo, include_done: includeDone },
+          { refreshDrawer: false },
+        );
+      });
+      controls.appendChild(repoSel);
+
+      const otherPending = snap.summary.other_repos_pending_decisions ?? 0;
+      if (selectedRepo !== "" && otherPending > 0) {
+        const otherBtn = el("button", "other-repos-pill", msg.otherReposPending(otherPending));
+        otherBtn.id = "other-repos-pending-btn";
+        otherBtn.type = "button";
+        otherBtn.title = msg.otherReposPendingTitle(otherPending);
+        otherBtn.addEventListener("click", () => {
+          selectedRepo = "";
+          void callMutationTool(
+            "coord_app_snapshot",
+            { repo_root: "", include_done: includeDone },
+            { refreshDrawer: false },
+          );
+        });
+        controls.appendChild(otherBtn);
+      }
+    }
+
     const langSel = document.createElement("select");
+    langSel.id = "lang-select";
     langSel.className = "lang-select";
     langSel.setAttribute("aria-label", msg.langAria);
     for (const opt of LOCALE_OPTIONS) {
@@ -3013,6 +3369,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       if (!next) return;
       currentLocale = next;
       quipOverride = "";
+      clearToast();
       saveLocale(next);
       render();
       if (drawerSessionId) renderDrawer();
@@ -3025,7 +3382,11 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     doneChk.checked = includeDone;
     doneChk.addEventListener("change", () => {
       includeDone = doneChk.checked;
-      void callMutationTool("coord_app_snapshot", { include_done: includeDone }, { refreshDrawer: false });
+      void callMutationTool(
+        "coord_app_snapshot",
+        { repo_root: selectedRepo, include_done: includeDone },
+        { refreshDrawer: false },
+      );
     });
     doneLabel.appendChild(doneChk);
     doneLabel.appendChild(document.createTextNode(msg.includeDone));
@@ -3064,11 +3425,16 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     pruneBtn.type = "button";
     pruneBtn.title = msg.pruneTitle;
     pruneBtn.addEventListener("click", () => {
-      void callMutationTool("coord_app_prune_stale", {
-        stale_minutes: 20,
-        include_blocked: includeBlocked,
-        include_done: includeDone,
-      });
+      void callMutationTool(
+        "coord_app_prune_stale",
+        {
+          stale_minutes: 20,
+          include_blocked: includeBlocked,
+          repo_root: selectedRepo,
+          include_done: includeDone,
+        },
+        { toast: msg.pruneDoneToast },
+      );
     });
     controls.appendChild(pruneBtn);
 
@@ -3077,7 +3443,11 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     refreshBtn.type = "button";
     refreshBtn.disabled = isMutating;
     refreshBtn.addEventListener("click", () => {
-      void callMutationTool("coord_app_snapshot", { include_done: includeDone }, { refreshDrawer: false });
+      void callMutationTool(
+        "coord_app_snapshot",
+        { repo_root: selectedRepo, include_done: includeDone },
+        { refreshDrawer: false },
+      );
     });
     controls.appendChild(refreshBtn);
 
@@ -3156,18 +3526,28 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       });
       ksActs.appendChild(resumeBtn);
     }
-    const freezeBtn = el("button", "btn-amber", msg.ksBtnFreeze);
+    const freezeBtn = el("button", "btn-amber");
     freezeBtn.type = "button";
     freezeBtn.disabled = isMutating || ksSafeHalt || ksLevel === 1;
-    if (ksSafeHalt) freezeBtn.title = msg.ksSafeHaltHint;
-    freezeBtn.addEventListener("click", () => void setKillSwitch(1, msg.ksReasonFreeze));
+    applyArmedButton(
+      freezeBtn,
+      "ks:l1",
+      msg.ksBtnFreeze,
+      () => void setKillSwitch(1, msg.ksReasonFreeze),
+      ksSafeHalt ? msg.ksSafeHaltHint : undefined,
+    );
     ksActs.appendChild(freezeBtn);
 
-    const stopBtn = el("button", "btn-danger", msg.ksBtnHardStop);
+    const stopBtn = el("button", "btn-danger");
     stopBtn.type = "button";
     stopBtn.disabled = isMutating || ksLevel >= 3;
-    if (ksSafeHalt) stopBtn.title = msg.ksSafeHaltHint;
-    stopBtn.addEventListener("click", () => void setKillSwitch(3, msg.ksReasonHardStop));
+    applyArmedButton(
+      stopBtn,
+      "ks:l3",
+      msg.ksBtnHardStop,
+      () => void setKillSwitch(3, msg.ksReasonHardStop),
+      ksSafeHalt ? msg.ksSafeHaltHint : undefined,
+    );
     ksActs.appendChild(stopBtn);
 
     ksBar.appendChild(ksActs);
@@ -3262,13 +3642,15 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     decTitleGrp.appendChild(el("h2", undefined, msg.secDecisions));
     decHead.appendChild(decTitleGrp);
     const decHeadRight = el("div", "decision-head-right");
+    const dedupedResolved = dedupeResolvedDecisions(resolvedDecisions);
+    const totalDedupedCount = pendingDecisions.length + dedupedResolved.length;
     if (resolvedDecisions.length > 0 || showResolvedDecisions) {
       const filterBtn = el(
         "button",
         "btn-link",
         showResolvedDecisions
           ? `${msg.decPendingOnly} (${pendingDecisions.length})`
-          : `${msg.decShowAll} (${allDecisions.length})`,
+          : `${msg.decShowAll} (${totalDedupedCount})`,
       );
       filterBtn.type = "button";
       filterBtn.addEventListener("click", () => {
@@ -3281,17 +3663,70 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     decHead.appendChild(decHeadRight);
     decSec.appendChild(decHead);
 
-    const visibleDecisions = showResolvedDecisions ? allDecisions : pendingDecisions;
-    if (visibleDecisions.length === 0) {
+    const baseEntries: Array<{ card: BoardDecisionCard; priorCount: number }> = showResolvedDecisions
+      ? [...pendingDecisions.map((card) => ({ card, priorCount: 0 })), ...dedupedResolved]
+      : pendingDecisions.map((card) => ({ card, priorCount: 0 }));
+
+    if (pendingDecisions.length >= 4 || decisionFilter !== "all") {
+      const fBar = el("div", "decision-filter-bar");
+      fBar.setAttribute("role", "group");
+      fBar.setAttribute("aria-label", msg.decFilterAria);
+      const countByCat = { policy: 0, traceknot: 0, thread: 0 };
+      for (const e of baseEntries) {
+        countByCat[classifyDecisionFilter(e.card)] += 1;
+      }
+      const chips: Array<{ id: DecisionFilter; label: string; count: number }> = [
+        { id: "all", label: msg.decFilterAll, count: baseEntries.length },
+        { id: "policy", label: msg.decFilterPolicy, count: countByCat.policy },
+        { id: "traceknot", label: msg.decFilterTraceknot, count: countByCat.traceknot },
+        { id: "thread", label: msg.decFilterThreads, count: countByCat.thread },
+      ];
+      for (const ch of chips) {
+        const active = decisionFilter === ch.id;
+        const btn = el("button", `filter-chip${active ? " is-active" : ""}`, `${ch.label} (${ch.count})`);
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", String(active));
+        btn.setAttribute("data-filter-chip", ch.id);
+        btn.addEventListener("click", () => {
+          decisionFilter = ch.id;
+          focusedDecisionIndex = -1;
+          render();
+        });
+        fBar.appendChild(btn);
+      }
+      decSec.appendChild(fBar);
+    }
+
+    const visibleEntries =
+      decisionFilter === "all"
+        ? baseEntries
+        : baseEntries.filter((e) => classifyDecisionFilter(e.card) === decisionFilter);
+
+    if (baseEntries.length === 0) {
       const calm = el("div", "empty-state is-calm");
       calm.appendChild(el("span", "calm-dot"));
       calm.appendChild(document.createTextNode(msg.emptyDecisions));
       decSec.appendChild(calm);
+    } else if (visibleEntries.length === 0) {
+      const emptyBox = el("div", "empty-state filter-empty-box");
+      emptyBox.appendChild(el("span", undefined, msg.decFilterEmpty));
+      const resetBtn = el("button", "btn-link", msg.decFilterReset);
+      resetBtn.type = "button";
+      resetBtn.addEventListener("click", () => {
+        decisionFilter = "all";
+        render();
+      });
+      emptyBox.appendChild(resetBtn);
+      decSec.appendChild(emptyBox);
     } else {
       const dList = el("div", "decision-list");
-      for (const d of visibleDecisions) {
-        dList.appendChild(renderDecisionCard(d, msg, false));
-      }
+      visibleEntries.forEach((entry, idx) => {
+        const cardEl = renderDecisionCard(entry.card, msg, false, entry.priorCount);
+        if (idx === focusedDecisionIndex) {
+          cardEl.classList.add("kb-focused");
+        }
+        dList.appendChild(cardEl);
+      });
       decSec.appendChild(dList);
     }
     inner.appendChild(decSec);
@@ -3424,16 +3859,25 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         });
         acts.appendChild(waiveBtn);
 
-        const markPeerBtn = el("button", "btn-danger", msg.conflictMarkPeerDone(shortID(c.bId)));
+        const markPeerBtn = el("button", "btn-danger");
         markPeerBtn.type = "button";
-        markPeerBtn.title = c.bId;
-        markPeerBtn.addEventListener("click", () => {
-          void callMutationTool("coord_app_mark_session_done", {
-            session_id: c.bId,
-            repo_root: c.a.session.repo_root,
-            include_done: includeDone,
-          });
-        });
+        applyArmedButton(
+          markPeerBtn,
+          `peer-done:${c.key}`,
+          msg.conflictMarkPeerDone(shortID(c.bId)),
+          () => {
+            void callMutationTool(
+              "coord_app_mark_session_done",
+              {
+                session_id: c.bId,
+                repo_root: selectedRepo,
+                include_done: includeDone,
+              },
+              { toast: msg.markDoneToast(shortID(c.bId)) },
+            );
+          },
+          c.bId,
+        );
         acts.appendChild(markPeerBtn);
 
         if (canMessage) {
@@ -3538,6 +3982,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
               "coord_app_waive_conflict",
               {
                 repo_root: c.a.session.repo_root,
+                filter_repo: selectedRepo,
                 session_a: c.a.session.session_id,
                 session_b: c.bId,
                 path_prefix: prefix,
@@ -3573,7 +4018,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         revBtn.addEventListener("click", () => {
           void callMutationTool(
             "coord_app_revoke_waiver",
-            { waiver_id: w.waiver_id, include_done: includeDone },
+            { waiver_id: w.waiver_id, repo_root: selectedRepo, include_done: includeDone },
             { toast: msg.waiverRevokedToast },
           );
         });
@@ -3682,27 +4127,32 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
           });
           rightActs.appendChild(memoBtn);
 
-          const doneBtn = el("button", "btn-link", msg.doneBtn);
+          const doneBtn = el("button", "btn-link");
           doneBtn.type = "button";
-          doneBtn.addEventListener("click", () => {
-            void callMutationTool("coord_app_mark_session_done", {
-              session_id: s.session_id,
-              repo_root: s.repo_root,
-              include_done: includeDone,
-            });
+          applyArmedButton(doneBtn, `done:${s.session_id}`, msg.doneBtn, () => {
+            void callMutationTool(
+              "coord_app_mark_session_done",
+              {
+                session_id: s.session_id,
+                repo_root: selectedRepo,
+                include_done: includeDone,
+              },
+              { toast: msg.markDoneToast(shortID(s.session_id)) },
+            );
           });
           rightActs.appendChild(doneBtn);
         }
         row.appendChild(rightActs);
         card.appendChild(row);
 
-        if (s.title) {
-          const titleBtn = el("button", "session-title-btn", s.title);
-          titleBtn.type = "button";
-          titleBtn.setAttribute("data-trigger-key", `sess-title-${s.session_id}`);
-          titleBtn.addEventListener("click", () => void openDrawer(s.session_id, primaryGoal?.goal_id ?? "", titleBtn));
-          card.appendChild(titleBtn);
-        }
+        const displayTitle =
+          s.title?.trim() || primaryGoal?.summary?.trim() || s.branch?.trim() || shortID(s.session_id);
+        const titleBtn = el("button", "session-title-btn", displayTitle);
+        titleBtn.type = "button";
+        titleBtn.title = displayTitle;
+        titleBtn.setAttribute("data-trigger-key", `sess-title-${s.session_id}`);
+        titleBtn.addEventListener("click", () => void openDrawer(s.session_id, primaryGoal?.goal_id ?? "", titleBtn));
+        card.appendChild(titleBtn);
 
         const metaRow = el("div", "meta-row");
         metaRow.appendChild(el("span", "branch-text", s.branch || s.worktree_path || s.repo_root || msg.noPath));
@@ -3734,7 +4184,13 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
             nRow.appendChild(el("span", "overseer-state", n.delivered_at ? msg.noteDelivered : msg.noteQueued));
             const dis = el("button", "btn-link", msg.dismissBtn);
             dis.type = "button";
-            dis.addEventListener("click", () => void callMutationTool("coord_app_dismiss_note", { id: n.id, include_done: includeDone }));
+            dis.addEventListener("click", () =>
+              void callMutationTool("coord_app_dismiss_note", {
+                id: n.id,
+                repo_root: selectedRepo,
+                include_done: includeDone,
+              }),
+            );
             nRow.appendChild(dis);
             nList.appendChild(nRow);
           }
@@ -3761,7 +4217,12 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
             if (!val) return;
             noteComposerSession = "";
             drafts.delete(noteId);
-            void callMutationTool("coord_app_add_note", { session_id: s.session_id, note: val, include_done: includeDone });
+            void callMutationTool("coord_app_add_note", {
+              session_id: s.session_id,
+              note: val,
+              repo_root: selectedRepo,
+              include_done: includeDone,
+            });
           });
           card.appendChild(form);
         }
@@ -3923,6 +4384,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         relBtn.addEventListener("click", () => {
           void callMutationTool("coord_app_release_lock", {
             repo_root: lk.repo_root,
+            filter_repo: selectedRepo,
             resource: lk.resource,
             include_done: includeDone,
           });
@@ -4043,6 +4505,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
             void callMutationTool("coord_app_unlock_goal", {
               goal_id: g.goal_id,
               reason,
+              repo_root: selectedRepo,
               include_done: includeDone,
             });
           });
@@ -4160,6 +4623,9 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     telemetryDrawer.appendChild(telemetryBody);
     inner.appendChild(telemetryDrawer);
 
+    const footerHint = el("footer", "board-footer", msg.shortcutHint);
+    inner.appendChild(footerHint);
+
     const activeEl = document.activeElement;
     const activeInApp =
       activeEl instanceof HTMLInputElement && root.contains(activeEl) && activeEl.id
@@ -4226,8 +4692,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
   client.setToolResultHandler?.((result) => {
     const next = extractSnapshot(result);
     if (next) {
-      snapshot = next;
-      syncActiveVerifiesFromSnapshot(next);
+      applySnapshot(next);
       lastError = "";
       render();
     }
@@ -4238,6 +4703,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
 
   async function boot(): Promise<void> {
     document.addEventListener("keydown", handleDocumentKeydown);
+    document.addEventListener("click", handleDocumentClick);
     try {
       await client.connect();
       applyHostContext(client.getHostContext());
@@ -4257,11 +4723,15 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
 
   function destroy(): void {
     document.removeEventListener("keydown", handleDocumentKeydown);
+    document.removeEventListener("click", handleDocumentClick);
+    if (armedActionTimer) window.clearTimeout(armedActionTimer);
     if (refreshTimer) window.clearInterval(refreshTimer);
     if (tickTimer) window.clearInterval(tickTimer);
     if (quipTimer) window.clearTimeout(quipTimer);
     if (toastTimer) window.clearTimeout(toastTimer);
     if (highlightTimer) window.clearTimeout(highlightTimer);
+    armedActionTimer = undefined;
+    armedActionKey = "";
     refreshTimer = undefined;
     tickTimer = undefined;
     quipTimer = undefined;
@@ -4285,6 +4755,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       pollSeq,
       mutationSeq,
       drawerSessionId,
+      selectedRepo,
       locale: currentLocale,
       drafts,
     }),

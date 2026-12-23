@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -97,20 +98,23 @@ type appMarkDoneArgs struct {
 }
 
 type appReleaseLockArgs struct {
-	RepoRoot    string `json:"repo_root"`
-	Resource    string `json:"resource"`
-	IncludeDone bool   `json:"include_done"`
+	RepoRoot    string  `json:"repo_root"`
+	Resource    string  `json:"resource"`
+	IncludeDone bool    `json:"include_done"`
+	FilterRepo  *string `json:"filter_repo,omitempty"`
 }
 
 type appAddNoteArgs struct {
 	SessionID   string `json:"session_id"`
 	Note        string `json:"note"`
 	IncludeDone bool   `json:"include_done"`
+	RepoRoot    string `json:"repo_root"`
 }
 
 type appDismissNoteArgs struct {
 	ID          string `json:"id"`
 	IncludeDone bool   `json:"include_done"`
+	RepoRoot    string `json:"repo_root"`
 }
 
 type appOpenEditorArgs struct {
@@ -127,9 +131,10 @@ type appOpenEditorOutput struct {
 }
 
 type appPruneStaleArgs struct {
-	StaleMinutes   int  `json:"stale_minutes"`
-	IncludeBlocked bool `json:"include_blocked"`
-	IncludeDone    bool `json:"include_done"`
+	StaleMinutes   int    `json:"stale_minutes"`
+	IncludeBlocked bool   `json:"include_blocked"`
+	IncludeDone    bool   `json:"include_done"`
+	RepoRoot       string `json:"repo_root"`
 }
 
 type appSessionDetailArgs struct {
@@ -147,13 +152,14 @@ type appSessionDetailOutput struct {
 }
 
 type appWaiveConflictArgs struct {
-	RepoRoot    string `json:"repo_root"`
-	SessionA    string `json:"session_a"`
-	SessionB    string `json:"session_b"`
-	PathPrefix  string `json:"path_prefix"`
-	Reason      string `json:"reason"`
-	TTLMinutes  int    `json:"ttl_minutes"`
-	IncludeDone bool   `json:"include_done"`
+	RepoRoot    string  `json:"repo_root"`
+	SessionA    string  `json:"session_a"`
+	SessionB    string  `json:"session_b"`
+	PathPrefix  string  `json:"path_prefix"`
+	Reason      string  `json:"reason"`
+	TTLMinutes  int     `json:"ttl_minutes"`
+	IncludeDone bool    `json:"include_done"`
+	FilterRepo  *string `json:"filter_repo,omitempty"`
 }
 
 type appRevokeWaiverArgs struct {
@@ -175,6 +181,8 @@ type boardDecisionCard struct {
 	model.DecisionCard
 	Source              string `json:"source,omitempty"`
 	OperatorSigRequired bool   `json:"operator_sig_required,omitempty"`
+	SessionLabel        string `json:"session_label,omitempty"`
+	RepoName            string `json:"repo_name,omitempty"`
 	GoalID              string `json:"goal_id,omitempty"`
 	ObligationID        string `json:"obligation_id,omitempty"`
 	DefectID            string `json:"defect_id,omitempty"`
@@ -216,12 +224,14 @@ type appResolveDecisionArgs struct {
 	ExpectedDiffTreeHash string `json:"expected_diff_tree_hash"`
 	Note                 string `json:"note"`
 	IncludeDone          bool   `json:"include_done"`
+	RepoRoot             string `json:"repo_root"`
 }
 
 type appSetKillSwitchArgs struct {
 	Level       int    `json:"level"`
 	Reason      string `json:"reason"`
 	IncludeDone bool   `json:"include_done"`
+	RepoRoot    string `json:"repo_root"`
 }
 
 type appBudgetStatusArgs struct{}
@@ -249,16 +259,19 @@ type appDiffTimelineOutput struct {
 }
 
 type boardSummary struct {
-	ActiveSessions  int `json:"active_sessions"`
-	TotalSessions   int `json:"total_sessions"`
-	StalledSessions int `json:"stalled_sessions"`
-	ConflictPairs   int `json:"conflict_pairs"`
-	MergeConflicts  int `json:"merge_conflicts"`
-	OpenThreads     int `json:"open_threads"`
-	AgreedThreads   int `json:"agreed_threads"`
-	ActiveLocks     int `json:"active_locks"`
-	BehindSessions  int `json:"behind_sessions"`
-	PendingHandoff  int `json:"pending_handoffs"`
+	ActiveSessions             int `json:"active_sessions"`
+	TotalSessions              int `json:"total_sessions"`
+	StalledSessions            int `json:"stalled_sessions"`
+	ConflictPairs              int `json:"conflict_pairs"`
+	MergeConflicts             int `json:"merge_conflicts"`
+	OpenThreads                int `json:"open_threads"`
+	AgreedThreads              int `json:"agreed_threads"`
+	ActiveLocks                int `json:"active_locks"`
+	BehindSessions             int `json:"behind_sessions"`
+	PendingHandoff             int `json:"pending_handoffs"`
+	PendingDecisions           int `json:"pending_decisions"`
+	GlobalPendingDecisions     int `json:"global_pending_decisions"`
+	OtherReposPendingDecisions int `json:"other_repos_pending_decisions"`
 }
 
 type boardSnapshot struct {
@@ -398,6 +411,7 @@ func boardToolDefinitions() []toolDef {
 					"repo_root":    {Type: "string", Description: "Repository root owning the lock."},
 					"resource":     {Type: "string", Description: "Resource lock name."},
 					"include_done": {Type: "boolean", Description: "Include sessions marked done in refreshed snapshot."},
+					"filter_repo":  {Type: "string", Description: "Optional snapshot repository filter (empty string preserves All Repos view; defaults to repo_root if omitted)."},
 				},
 				Required:             []string{"repo_root", "resource"},
 				AdditionalProperties: false,
@@ -414,6 +428,7 @@ func boardToolDefinitions() []toolDef {
 					"session_id":   {Type: "string", Description: "Target session ID."},
 					"note":         {Type: "string", Description: "One-line directive (max 300 characters)."},
 					"include_done": {Type: "boolean", Description: "Include sessions marked done in refreshed snapshot."},
+					"repo_root":    {Type: "string", Description: "Optional repository root filter for refreshed snapshot."},
 				},
 				Required:             []string{"session_id", "note"},
 				AdditionalProperties: false,
@@ -429,6 +444,7 @@ func boardToolDefinitions() []toolDef {
 				Properties: map[string]schemaProperty{
 					"id":           {Type: "string", Description: "Overseer note ID."},
 					"include_done": {Type: "boolean", Description: "Include sessions marked done in refreshed snapshot."},
+					"repo_root":    {Type: "string", Description: "Optional repository root filter for refreshed snapshot."},
 				},
 				Required:             []string{"id"},
 				AdditionalProperties: false,
@@ -461,6 +477,7 @@ func boardToolDefinitions() []toolDef {
 					"stale_minutes":   {Type: "integer", Description: "Idle threshold in minutes (default 20)."},
 					"include_blocked": {Type: "boolean", Description: "Also prune stale blocked sessions at the stale_minutes threshold."},
 					"include_done":    {Type: "boolean", Description: "Include sessions marked done in refreshed snapshot."},
+					"repo_root":       {Type: "string", Description: "Optional repository root filter for refreshed snapshot."},
 				},
 				AdditionalProperties: false,
 			},
@@ -478,6 +495,7 @@ func boardToolDefinitions() []toolDef {
 					"expected_diff_tree_hash": {Type: "string", Description: "Optional expected diff_tree_hash binding."},
 					"note":                    {Type: "string", Description: "Optional operator note."},
 					"include_done":            {Type: "boolean", Description: "Include sessions marked done in refreshed snapshot."},
+					"repo_root":               {Type: "string", Description: "Optional repository root filter for refreshed snapshot."},
 				},
 				Required:             []string{"decision_id", "verdict"},
 				AdditionalProperties: false,
@@ -494,6 +512,7 @@ func boardToolDefinitions() []toolDef {
 					"level":        {Type: "integer", Description: "Kill switch level: 0 (requires signed CLI unkill), 1, 2, or 3."},
 					"reason":       {Type: "string", Description: "Reason for kill switch change."},
 					"include_done": {Type: "boolean", Description: "Include sessions marked done in refreshed snapshot."},
+					"repo_root":    {Type: "string", Description: "Optional repository root filter for refreshed snapshot."},
 				},
 				Required:             []string{"level", "reason"},
 				AdditionalProperties: false,
@@ -629,6 +648,7 @@ func boardToolDefinitions() []toolDef {
 					"reason":       {Type: "string", Description: "Operator reason for the waiver."},
 					"ttl_minutes":  {Type: "integer", Description: "Optional waiver TTL in minutes."},
 					"include_done": {Type: "boolean", Description: "Include sessions marked done in refreshed snapshot."},
+					"filter_repo":  {Type: "string", Description: "Optional snapshot repository filter (empty string preserves All Repos view; defaults to repo_root if omitted)."},
 				},
 				Required:             []string{"repo_root", "session_a", "session_b", "path_prefix", "reason"},
 				AdditionalProperties: false,
@@ -744,6 +764,83 @@ func (s *server) enqueueControlRoomInjection(ctx context.Context, sessionID, bod
 	if _, err := daemon.EnqueueInjection(ctx, s.store, sessionID, "control-room", "urgent", body); err != nil {
 		s.logger.Printf("enqueue control-room injection for session %s failed: %v", sessionID, err)
 	}
+}
+
+func repoShortName(repoUID string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(repoUID), "/")
+	if trimmed == "" {
+		return ""
+	}
+	base := filepath.Base(trimmed)
+	if base == "." || base == "/" {
+		return trimmed
+	}
+	return base
+}
+
+func truncateLabel(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxRunes <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+}
+
+func resolveSessionLabel(sessionID string, sessByID map[string]model.SessionRecord, goalSummaryBySess map[string]string) string {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return ""
+	}
+	if sess, ok := sessByID[sid]; ok {
+		if t := strings.TrimSpace(sess.Title); t != "" {
+			return truncateLabel(t, 64)
+		}
+	}
+	if gs := strings.TrimSpace(goalSummaryBySess[sid]); gs != "" {
+		return truncateLabel(gs, 64)
+	}
+	if sess, ok := sessByID[sid]; ok {
+		if br := strings.TrimSpace(sess.Branch); br != "" {
+			return truncateLabel(br, 64)
+		}
+	}
+	if len(sid) > 8 {
+		return sid[:8]
+	}
+	return sid
+}
+
+func enrichDecisionCards(cards []boardDecisionCard, sessByID map[string]model.SessionRecord, goalSummaryBySess map[string]string) {
+	for i := range cards {
+		if cards[i].RepoName == "" {
+			cards[i].RepoName = repoShortName(cards[i].RepoUID)
+		}
+		if cards[i].SessionLabel == "" {
+			cards[i].SessionLabel = resolveSessionLabel(cards[i].SessionID, sessByID, goalSummaryBySess)
+		}
+	}
+}
+
+func decisionActivityTime(c boardDecisionCard) time.Time {
+	if c.UpdatedAt != nil && !c.UpdatedAt.IsZero() {
+		return *c.UpdatedAt
+	}
+	return c.CreatedAt
+}
+
+func sortPendingDecisionsByRecency(cards []boardDecisionCard) {
+	sort.SliceStable(cards, func(i, j int) bool {
+		ti := decisionActivityTime(cards[i])
+		tj := decisionActivityTime(cards[j])
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return cards[i].DecisionID < cards[j].DecisionID
+	})
 }
 
 func containsString(list []string, target string) bool {
@@ -938,6 +1035,51 @@ func projectEscalatedThreadDecisions(threads []model.CoordThread) []boardDecisio
 	return out
 }
 
+func (s *server) projectGoalsPendingDecisions(
+	ctx context.Context,
+	gs []traceknot.GoalBoardSummary,
+	skipGoalIDs map[string]struct{},
+	addWarning func(string),
+) []boardDecisionCard {
+	var out []boardDecisionCard
+	for _, g := range gs {
+		if skipGoalIDs != nil {
+			if _, skip := skipGoalIDs[g.GoalID]; skip {
+				continue
+			}
+		}
+		if g.State != traceknot.GoalStateLocked {
+			continue
+		}
+		needsOblCheck := len(g.UnmetIDs) > 0 || len(g.Obligations) == 0
+		needsDefCheck := g.OpenDefectCount > 0
+		if !needsOblCheck && !needsDefCheck {
+			continue
+		}
+		fullGoal, fgErr := traceknot.GetGoalByID(ctx, s.store, g.GoalID)
+		if fgErr != nil {
+			addWarning(fmt.Sprintf("load goal %s for decision projection: %v", g.GoalID, fgErr))
+			continue
+		}
+		var (
+			defects     []traceknot.DefectRecord
+			acceptances []traceknot.RiskAcceptance
+		)
+		if needsDefCheck {
+			var dErr error
+			if defects, dErr = traceknot.ListDefects(ctx, s.store, g.GoalID); dErr != nil {
+				addWarning(fmt.Sprintf("list defects for goal %s: %v", g.GoalID, dErr))
+			}
+			var aErr error
+			if acceptances, aErr = traceknot.ListRiskAcceptances(ctx, s.store, g.GoalID); aErr != nil {
+				addWarning(fmt.Sprintf("list risk acceptances for goal %s: %v", g.GoalID, aErr))
+			}
+		}
+		out = append(out, projectGoalDecisions(*fullGoal, g.Obligations, defects, acceptances)...)
+	}
+	return out
+}
+
 func (s *server) inspectRepoCached(ctx context.Context, repo string, includeDone bool) ([]model.ReconciledSession, []model.WorktreeSnapshot, error) {
 	key := fmt.Sprintf("%s|%t", repo, includeDone)
 	now := time.Now()
@@ -996,10 +1138,51 @@ func (s *server) buildBoardSnapshot(ctx context.Context, filterRepo, cwd string,
 		return boardSnapshot{}, err
 	}
 
+	var warnings []string
+	addWarning := func(msg string) {
+		if strings.TrimSpace(msg) != "" {
+			warnings = append(warnings, msg)
+		}
+	}
+
+	pol, polErr := policy.New(s.store, policy.Config{})
+	if polErr != nil {
+		addWarning(fmt.Sprintf("policy init: %v", polErr))
+	}
+
+	allGoals, allGoalsErr := traceknot.ListBoardGoals(ctx, s.store, "", 30)
+	if allGoalsErr != nil {
+		addWarning(fmt.Sprintf("list all board goals: %v", allGoalsErr))
+	}
+
 	repoSet := make(map[string]struct{})
+	sessByID := make(map[string]model.SessionRecord, len(rawSessions))
 	for _, sess := range rawSessions {
+		sessByID[sess.SessionID] = sess
 		if r := strings.TrimSpace(sess.RepoRoot); r != "" {
 			repoSet[r] = struct{}{}
+		}
+	}
+	goalSummaryBySess := make(map[string]string, len(allGoals))
+	for _, g := range allGoals {
+		if r := strings.TrimSpace(g.RepoRoot); r != "" {
+			repoSet[r] = struct{}{}
+		}
+		if sid := strings.TrimSpace(g.SessionID); sid != "" && strings.TrimSpace(g.Summary) != "" {
+			if _, exists := goalSummaryBySess[sid]; !exists {
+				goalSummaryBySess[sid] = strings.TrimSpace(g.Summary)
+			}
+		}
+	}
+	if pol != nil {
+		if decRepos, drErr := pol.ListDecisionRepos(ctx); drErr != nil {
+			addWarning(fmt.Sprintf("list decision repos: %v", drErr))
+		} else {
+			for _, r := range decRepos {
+				if trimmed := strings.TrimSpace(r); trimmed != "" {
+					repoSet[trimmed] = struct{}{}
+				}
+			}
 		}
 	}
 	if resolvedRepo != "" {
@@ -1177,18 +1360,10 @@ func (s *server) buildBoardSnapshot(ctx context.Context, filterRepo, cwd string,
 		healingJobs    []model.HealingJob
 		goals          []traceknot.GoalBoardSummary
 		waivers        []model.PairPathWaiver
-		warnings       []string
 	)
-	addWarning := func(msg string) {
-		if strings.TrimSpace(msg) != "" {
-			warnings = append(warnings, msg)
-		}
-	}
 
 	hasOperatorPub := strings.TrimSpace(os.Getenv("COORD_OPERATOR_PUB")) != ""
-	if pol, pErr := policy.New(s.store, policy.Config{}); pErr != nil {
-		addWarning(fmt.Sprintf("policy init: %v", pErr))
-	} else {
+	if pol != nil {
 		if ks, kErr := pol.GetKillState(ctx); kErr != nil {
 			addWarning(fmt.Sprintf("read kill switch: %v", kErr))
 		} else {
@@ -1238,50 +1413,91 @@ func (s *server) buildBoardSnapshot(ctx context.Context, filterRepo, cwd string,
 		healingJobs = hj
 	}
 
-	if gs, gErr := traceknot.ListBoardGoals(ctx, s.store, resolvedRepo, 30); gErr != nil {
-		addWarning(fmt.Sprintf("list board goals: %v", gErr))
+	var (
+		gs   []traceknot.GoalBoardSummary
+		gErr error
+	)
+	if resolvedRepo == "" {
+		gs, gErr = allGoals, allGoalsErr
 	} else {
+		gs, gErr = traceknot.ListBoardGoals(ctx, s.store, resolvedRepo, 30)
+		if gErr != nil {
+			addWarning(fmt.Sprintf("list board goals: %v", gErr))
+		}
+	}
+	seenFilteredGoalIDs := make(map[string]struct{}, len(gs))
+	if gErr == nil {
 		goals = gs
 		for _, g := range gs {
-			if g.State != traceknot.GoalStateLocked {
-				continue
-			}
-			needsOblCheck := len(g.UnmetIDs) > 0 || len(g.Obligations) == 0
-			needsDefCheck := g.OpenDefectCount > 0
-			if !needsOblCheck && !needsDefCheck {
-				continue
-			}
-			fullGoal, fgErr := traceknot.GetGoalByID(ctx, s.store, g.GoalID)
-			if fgErr != nil {
-				addWarning(fmt.Sprintf("load goal %s for decision projection: %v", g.GoalID, fgErr))
-				continue
-			}
-			var (
-				defects     []traceknot.DefectRecord
-				acceptances []traceknot.RiskAcceptance
-			)
-			if needsDefCheck {
-				var dErr error
-				if defects, dErr = traceknot.ListDefects(ctx, s.store, g.GoalID); dErr != nil {
-					addWarning(fmt.Sprintf("list defects for goal %s: %v", g.GoalID, dErr))
-				}
-				var aErr error
-				if acceptances, aErr = traceknot.ListRiskAcceptances(ctx, s.store, g.GoalID); aErr != nil {
-					addWarning(fmt.Sprintf("list risk acceptances for goal %s: %v", g.GoalID, aErr))
-				}
-			}
-			dynamicPending = append(dynamicPending, projectGoalDecisions(*fullGoal, g.Obligations, defects, acceptances)...)
+			seenFilteredGoalIDs[g.GoalID] = struct{}{}
 		}
+		dynamicPending = append(dynamicPending, s.projectGoalsPendingDecisions(ctx, gs, nil, addWarning)...)
 	}
 
 	dynamicPending = append(dynamicPending, projectEscalatedThreadDecisions(threads)...)
 
+	pendingCombined := make([]boardDecisionCard, 0, len(policyPending)+len(dynamicPending))
+	pendingCombined = append(pendingCombined, policyPending...)
+	pendingCombined = append(pendingCombined, dynamicPending...)
+	sortPendingDecisionsByRecency(pendingCombined)
+
+	summary.PendingDecisions = len(pendingCombined)
+	if resolvedRepo == "" {
+		summary.GlobalPendingDecisions = summary.PendingDecisions
+		summary.OtherReposPendingDecisions = 0
+	} else {
+		otherPending := 0
+
+		// 1. Native pending policy decisions in other repos (deduped by DecisionID).
+		if pol != nil {
+			if allPolPending, apErr := pol.ListPending(ctx, ""); apErr != nil {
+				addWarning(fmt.Sprintf("list global pending decisions: %v", apErr))
+			} else {
+				seenPolIDs := make(map[string]struct{}, len(policyPending))
+				for _, c := range policyPending {
+					seenPolIDs[c.DecisionID] = struct{}{}
+				}
+				for _, c := range allPolPending {
+					if _, seen := seenPolIDs[c.DecisionID]; !seen {
+						otherPending++
+					}
+				}
+			}
+		}
+
+		// 2. Traceknot pending obligation approvals & open defect risks in other repos.
+		if allGoalsErr == nil {
+			otherGoalCards := s.projectGoalsPendingDecisions(ctx, allGoals, seenFilteredGoalIDs, addWarning)
+			otherPending += len(otherGoalCards)
+		}
+
+		// 3. Escalated coordination threads in other repos (deduped by ThreadID).
+		if allThreads, atErr := s.store.ListRecentThreadsReadOnly("", 40); atErr != nil {
+			addWarning(fmt.Sprintf("list global threads: %v", atErr))
+		} else {
+			seenThreadIDs := make(map[string]struct{}, len(threads))
+			for _, th := range threads {
+				seenThreadIDs[th.ThreadID] = struct{}{}
+			}
+			var otherThreads []model.CoordThread
+			for _, th := range allThreads {
+				if _, seen := seenThreadIDs[th.ThreadID]; !seen {
+					otherThreads = append(otherThreads, th)
+				}
+			}
+			otherPending += len(projectEscalatedThreadDecisions(otherThreads))
+		}
+
+		summary.OtherReposPendingDecisions = otherPending
+		summary.GlobalPendingDecisions = summary.PendingDecisions + otherPending
+	}
+
 	var decisions []boardDecisionCard
-	if total := len(policyPending) + len(dynamicPending) + len(policyResolved); total > 0 {
+	if total := len(pendingCombined) + len(policyResolved); total > 0 {
 		decisions = make([]boardDecisionCard, 0, total)
-		decisions = append(decisions, policyPending...)
-		decisions = append(decisions, dynamicPending...)
+		decisions = append(decisions, pendingCombined...)
 		decisions = append(decisions, policyResolved...)
+		enrichDecisionCards(decisions, sessByID, goalSummaryBySess)
 	}
 
 	if ws, wErr := s.store.ListActivePairPathWaivers(resolvedRepo); wErr != nil {
@@ -1381,7 +1597,11 @@ func (s *server) toolAppReleaseLock(ctx context.Context, args appReleaseLockArgs
 		return errResult(fmt.Errorf("release lock failed: %w", err))
 	}
 	s.invalidateInspectCache()
-	snap, err := s.buildBoardSnapshot(ctx, "", "", args.IncludeDone)
+	snapshotRepo := args.RepoRoot
+	if args.FilterRepo != nil {
+		snapshotRepo = *args.FilterRepo
+	}
+	snap, err := s.buildBoardSnapshot(ctx, snapshotRepo, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
@@ -1393,7 +1613,7 @@ func (s *server) toolAppAddNote(ctx context.Context, args appAddNoteArgs) callTo
 		return errResult(fmt.Errorf("add note failed: %w", err))
 	}
 	s.invalidateInspectCache()
-	snap, err := s.buildBoardSnapshot(ctx, "", "", args.IncludeDone)
+	snap, err := s.buildBoardSnapshot(ctx, args.RepoRoot, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
@@ -1405,7 +1625,7 @@ func (s *server) toolAppDismissNote(ctx context.Context, args appDismissNoteArgs
 		return errResult(fmt.Errorf("dismiss note failed: %w", err))
 	}
 	s.invalidateInspectCache()
-	snap, err := s.buildBoardSnapshot(ctx, "", "", args.IncludeDone)
+	snap, err := s.buildBoardSnapshot(ctx, args.RepoRoot, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
@@ -1445,7 +1665,7 @@ func (s *server) toolAppPruneStale(ctx context.Context, args appPruneStaleArgs) 
 		s.logger.Printf("prune stale sessions failed: %v", err)
 	}
 	s.invalidateInspectCache()
-	snap, err := s.buildBoardSnapshot(ctx, "", "", args.IncludeDone)
+	snap, err := s.buildBoardSnapshot(ctx, args.RepoRoot, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
@@ -1490,7 +1710,7 @@ func (s *server) toolAppResolveDecision(ctx context.Context, args appResolveDeci
 		s.enqueueControlRoomInjection(ctx, card.SessionID, body)
 	}
 	s.invalidateInspectCache()
-	snap, err := s.buildBoardSnapshot(ctx, "", "", args.IncludeDone)
+	snap, err := s.buildBoardSnapshot(ctx, args.RepoRoot, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
@@ -1628,10 +1848,28 @@ func (s *server) toolAppSessionDetail(ctx context.Context, args appSessionDetail
 		}
 	}
 
-	decisions := make([]boardDecisionCard, 0, len(policyPending)+len(dynamicDecisions)+len(policyResolved))
-	decisions = append(decisions, policyPending...)
-	decisions = append(decisions, dynamicDecisions...)
+	pendingCombined := make([]boardDecisionCard, 0, len(policyPending)+len(dynamicDecisions))
+	pendingCombined = append(pendingCombined, policyPending...)
+	pendingCombined = append(pendingCombined, dynamicDecisions...)
+	sortPendingDecisionsByRecency(pendingCombined)
+
+	decisions := make([]boardDecisionCard, 0, len(pendingCombined)+len(policyResolved))
+	decisions = append(decisions, pendingCombined...)
 	decisions = append(decisions, policyResolved...)
+
+	detailSessByID := make(map[string]model.SessionRecord, 1)
+	if reconciledSess != nil {
+		detailSessByID[reconciledSess.Session.SessionID] = reconciledSess.Session
+	}
+	detailGoalSummary := make(map[string]string, len(goals))
+	for _, g := range goals {
+		if gsid := strings.TrimSpace(g.Goal.SessionID); gsid != "" && strings.TrimSpace(g.Goal.Summary) != "" {
+			if _, exists := detailGoalSummary[gsid]; !exists {
+				detailGoalSummary[gsid] = strings.TrimSpace(g.Goal.Summary)
+			}
+		}
+	}
+	enrichDecisionCards(decisions, detailSessByID, detailGoalSummary)
 
 	detailGoalIDs := make([]string, 0, len(goals))
 	for _, g := range goals {
@@ -1664,7 +1902,11 @@ func (s *server) toolAppWaiveConflict(ctx context.Context, args appWaiveConflict
 	s.enqueueControlRoomInjection(ctx, w.SessionA, notice)
 	s.enqueueControlRoomInjection(ctx, w.SessionB, notice)
 	s.invalidateInspectCache()
-	snap, err := s.buildBoardSnapshot(ctx, "", "", args.IncludeDone)
+	snapshotRepo := args.RepoRoot
+	if args.FilterRepo != nil {
+		snapshotRepo = *args.FilterRepo
+	}
+	snap, err := s.buildBoardSnapshot(ctx, snapshotRepo, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
@@ -1729,7 +1971,7 @@ func (s *server) toolAppSetKillSwitch(ctx context.Context, args appSetKillSwitch
 		return errResult(fmt.Errorf("trigger kill switch failed: %w", err))
 	}
 	s.invalidateInspectCache()
-	snap, err := s.buildBoardSnapshot(ctx, "", "", args.IncludeDone)
+	snap, err := s.buildBoardSnapshot(ctx, args.RepoRoot, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}

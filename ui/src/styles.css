@@ -425,12 +425,14 @@ html, body {
 .path-chip:focus-visible,
 .note-input:focus-visible,
 .session-title-btn:focus-visible,
-.lang-select:focus-visible {
+.lang-select:focus-visible,
+.repo-select:focus-visible {
   outline: 2px solid var(--cta-bg);
   outline-offset: 2px;
 }
 
-.lang-select {
+.lang-select,
+.repo-select {
   appearance: none;
   border: none;
   background: transparent;
@@ -444,7 +446,14 @@ html, body {
   box-shadow: inset 0 0 0 1px var(--inner-line);
   transition: background-color 0.14s var(--snap), color 0.14s var(--snap);
 }
-.lang-select:hover {
+.repo-select {
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lang-select:hover,
+.repo-select:hover {
   background: var(--surface-2);
   color: var(--ink-1);
 }
@@ -1183,7 +1192,7 @@ details.disclosure[open] summary::before { transform: rotate(90deg); }
 @container board (max-width: 520px) {
   .topbar { padding: 8px 10px; gap: 6px; }
   .controls { gap: 3px; }
-  .btn-ghost, .toggle-ghost, .lang-select { padding: 3px 6px; font-size: 10.5px; }
+  .btn-ghost, .toggle-ghost, .lang-select, .repo-select { padding: 3px 6px; font-size: 10.5px; }
   .btn-primary { padding: 4px 9px; font-size: 11px; }
   .hero-card:not(.is-compact) .hero-toggle {
     top: 15px;
@@ -1837,6 +1846,96 @@ details.disclosure[open] summary::before { transform: rotate(90deg); }
 .decision-card.is-highlighted {
   box-shadow: inset 0 0 0 2px var(--cta-bg), var(--shadow-elev);
 }
+.decision-card.kb-focused {
+  box-shadow: inset 0 0 0 2px var(--cta-bg), 0 0 0 3px light-dark(rgba(2, 132, 199, 0.22), rgba(56, 189, 248, 0.25));
+  outline: none;
+}
+
+.other-repos-pill {
+  appearance: none;
+  border: none;
+  background: var(--amber-bg);
+  color: var(--amber-ink);
+  box-shadow: inset 0 0 0 1px var(--amber-line);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 4px 8px;
+  border-radius: 99px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s var(--snap), box-shadow 0.14s var(--snap);
+}
+.other-repos-pill:hover {
+  background: light-dark(#fdecc8, rgba(251, 191, 36, 0.22));
+}
+.other-repos-pill:focus-visible,
+.filter-chip:focus-visible {
+  outline: 2px solid var(--cta-bg);
+  outline-offset: 2px;
+}
+
+.is-armed {
+  background: var(--coral-bg) !important;
+  color: var(--coral-ink) !important;
+  box-shadow: inset 0 0 0 1.5px var(--coral-ink) !important;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .is-armed {
+    animation: arm-pulse 0.9s ease-in-out infinite;
+  }
+}
+@keyframes arm-pulse {
+  0%, 100% { box-shadow: inset 0 0 0 1.5px var(--coral-ink); }
+  50% { box-shadow: inset 0 0 0 2px var(--coral-ink), 0 0 0 3px var(--coral-line); }
+}
+
+.decision-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.filter-chip {
+  appearance: none;
+  border: none;
+  background: var(--surface-1);
+  color: var(--ink-2);
+  box-shadow: inset 0 0 0 1px var(--inner-line);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 99px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s var(--snap), color 0.14s var(--snap);
+}
+.filter-chip:hover {
+  background: var(--surface-2);
+  color: var(--ink-1);
+}
+.filter-chip.is-active {
+  background: var(--sky-bg);
+  color: var(--sky-ink);
+  box-shadow: inset 0 0 0 1px var(--sky-line);
+}
+.filter-empty-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.board-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 0 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-3);
+}
 
 .badge-strip {
   display: flex;
@@ -2103,6 +2202,52 @@ details.disclosure[open] summary::before { transform: rotate(90deg); }
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--ink-3);
+}
+
+.session-label-tag {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.repo-badge {
+  font-family: var(--font-mono);
+}
+
+@media (min-width: 720px) {
+  .drawer-back-btn {
+    display: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .board-shell {
+    padding: 8px;
+  }
+  .board-inner {
+    gap: 8px;
+  }
+  .topbar {
+    padding: 6px 8px;
+    gap: 5px;
+  }
+  .ks-bar {
+    padding: 5px 8px;
+    gap: 5px 7px;
+  }
+  .hero-card.is-compact {
+    padding: 5px 8px;
+  }
+  .btn-primary,
+  .btn-ghost,
+  .btn-amber,
+  .btn-danger,
+  .btn-mint,
+  .repo-select,
+  .lang-select,
+  .other-repos-pill {
+    min-height: 28px;
+  }
 }
 
 @media (max-width: 719px) {

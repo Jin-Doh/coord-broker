@@ -1536,3 +1536,467 @@ func TestAwaitingApprovalSnapshotDetailAndRecordEvidenceRefresh(t *testing.T) {
 		t.Fatalf("expected canonical last_verdict=INCOMPLETE, got %q", persisted.LastVerdict)
 	}
 }
+
+func TestV031ReposDiscoveryCardEnrichmentRecencyAndFilterPreservation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "v031.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
+	t.Setenv("COORD_OPERATOR_PUB", "")
+
+	repoActive := initTestGitRepo(t)
+	repoGoalOnly := "/tmp/nonexistent-oss-goal-only-repo"
+	repoDecisionOnly := "/tmp/nonexistent-oss-decision-only-repo"
+
+	// Seed 3 sessions in repoActive testing session_label priority:
+	// 1. titled session -> Title wins
+	// 2. untitled session with goal -> truncated goal summary wins
+	// 3. untitled session without goal, with branch -> Branch wins
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sess-titled-1111",
+		RepoRoot:     repoActive,
+		WorktreePath: repoActive,
+		Branch:       "feat/titled",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateSessionRuntimeState("sess-titled-1111", "Release Checklist Session", "RUN_STATE_IDLE", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sess-branch-2222",
+		RepoRoot:     repoActive,
+		WorktreePath: repoActive,
+		Branch:       "feat/branch-fallback",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Lock a goal ONLY in repoGoalOnly (no session in repoGoalOnly!) with a long summary (>64 chars) to verify truncation + repo discovery.
+	longSummary := "Implement comprehensive multi-repository decision queue filtering and enrichment across control room snapshots"
+	if _, err := traceknot.LockGoal(ctx, st, traceknot.GoalContract{
+		GoalID:    "goal-only-repo-1",
+		SessionID: "sess-goal-only-3333",
+		RepoRoot:  repoGoalOnly,
+		Branch:    "main",
+		Summary:   longSummary,
+		Assurance: traceknot.AssuranceLocal,
+		Basis:     []traceknot.BasisItem{{ID: "B01", Kind: "requirement", Origin: "explicit", Text: "review required"}},
+		Obligations: []traceknot.Obligation{
+			{
+				ID:              "OBL-R",
+				BasisIDs:        []string{"B01"},
+				Summary:         "Independent sign-off",
+				ExpectedResult:  "Operator approves",
+				RiskLevel:       traceknot.RiskR2,
+				Mandatory:       true,
+				ExecKind:        traceknot.ExecKindReview,
+				MinIndependence: traceknot.IndIndependentProduce,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also lock a goal in repoActive so we can test filter preservation on coord_app_unlock_goal and recency ordering.
+	if _, err := traceknot.LockGoal(ctx, st, traceknot.GoalContract{
+		GoalID:       "goal-active-1",
+		SessionID:    "sess-titled-1111",
+		RepoRoot:     repoActive,
+		WorktreePath: repoActive,
+		Branch:       "feat/titled",
+		Summary:      "Active repo goal",
+		Assurance:    traceknot.AssuranceLocal,
+		Basis:        []traceknot.BasisItem{{ID: "B01", Kind: "requirement", Origin: "explicit", Text: "review"}},
+		Obligations: []traceknot.Obligation{
+			{
+				ID:              "OBL-ACT",
+				BasisIDs:        []string{"B01"},
+				Summary:         "Approve active change",
+				ExpectedResult:  "Approved",
+				RiskLevel:       traceknot.RiskR2,
+				Mandatory:       true,
+				ExecKind:        traceknot.ExecKindReview,
+				MinIndependence: traceknot.IndIndependentProduce,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pol, err := policy.New(st, policy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a decision ONLY in repoDecisionOnly (no session or goal there!) to verify snap.Repos includes it.
+	if _, _, err := pol.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      repoDecisionOnly,
+		SessionID:    "sess-dec-only-44445555",
+		DiffTreeHash: "hash-dec-only",
+		Title:        "Deploy decision-only repo",
+	}, 45*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a policy decision in repoActive for sess-branch-2222, then sleep briefly and bump it via UpsertOrRefreshDecision
+	// so hit_count=2 and updated_at is strictly newer than goal-active-1's updated_at.
+	c1, _, err := pol.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      repoActive,
+		SessionID:    "sess-branch-2222",
+		DiffTreeHash: "hash-bump-1",
+		Title:        "Force push branch",
+	}, 45*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	bumped, refreshed, err := pol.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      repoActive,
+		SessionID:    "sess-branch-2222",
+		DiffTreeHash: "hash-bump-1",
+		Title:        "Force push branch",
+	}, 45*time.Minute)
+	if err != nil || !refreshed || bumped.DecisionID != c1.DecisionID || bumped.HitCount != 2 {
+		t.Fatalf("expected bumped decision with hit_count=2, got card=%+v refreshed=%v err=%v", bumped, refreshed, err)
+	}
+
+	// 1. Unfiltered snapshot: snap.Repos must include all 3 repos (session, goal-only, decision-only).
+	unfilteredResp := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"coord_app_snapshot","arguments":{}}}`,
+	})
+	var snapAll boardSnapshot
+	rawAll, _ := json.Marshal(decodeToolResult(t, unfilteredResp[0]).StructuredContent)
+	if err := json.Unmarshal(rawAll, &snapAll); err != nil {
+		t.Fatal(err)
+	}
+	for _, wantRepo := range []string{repoActive, repoGoalOnly, repoDecisionOnly} {
+		if !containsString(snapAll.Repos, wantRepo) {
+			t.Fatalf("expected snap.Repos to include %q, got %+v", wantRepo, snapAll.Repos)
+		}
+	}
+
+	// Check enrichment fields across all 4 cards (repo_name, session_label, hit_count, expires_at) & recency ordering.
+	if len(snapAll.Decisions) < 4 {
+		t.Fatalf("expected at least 4 pending decisions, got %d: %+v", len(snapAll.Decisions), snapAll.Decisions)
+	}
+	// The most recently bumped decision (bumped.DecisionID) MUST be first!
+	if snapAll.Decisions[0].DecisionID != bumped.DecisionID {
+		t.Fatalf("expected bumped decision %q at index 0 by recency, got %q", bumped.DecisionID, snapAll.Decisions[0].DecisionID)
+	}
+	if snapAll.Decisions[0].HitCount != 2 || snapAll.Decisions[0].ExpiresAt == nil || snapAll.Decisions[0].ExpiresAt.IsZero() {
+		t.Fatalf("expected hit_count=2 and non-zero expires_at on bumped decision, got %+v", snapAll.Decisions[0])
+	}
+	if snapAll.Decisions[0].RepoName != filepath.Base(repoActive) || snapAll.Decisions[0].SessionLabel != "feat/branch-fallback" {
+		t.Fatalf("expected repo_name=%q and branch session_label, got repo_name=%q session_label=%q",
+			filepath.Base(repoActive), snapAll.Decisions[0].RepoName, snapAll.Decisions[0].SessionLabel)
+	}
+
+	cardsByID := make(map[string]boardDecisionCard, len(snapAll.Decisions))
+	for _, dc := range snapAll.Decisions {
+		cardsByID[dc.DecisionID] = dc
+	}
+	if actObl, ok := cardsByID["tk-obl:goal-active-1:OBL-ACT"]; !ok || actObl.SessionLabel != "Release Checklist Session" || actObl.RepoName != filepath.Base(repoActive) {
+		t.Fatalf("expected titled session_label on active goal obligation card, got %+v", actObl)
+	}
+	if goObl, ok := cardsByID["tk-obl:goal-only-repo-1:OBL-R"]; !ok || goObl.RepoName != "nonexistent-oss-goal-only-repo" || !strings.HasSuffix(goObl.SessionLabel, "…") || len([]rune(goObl.SessionLabel)) > 64 {
+		t.Fatalf("expected truncated goal summary session_label and repo_name on goal-only card, got %+v", goObl)
+	}
+	foundDecOnly := false
+	for _, dc := range snapAll.Decisions {
+		if dc.RepoUID == repoDecisionOnly {
+			foundDecOnly = true
+			if dc.RepoName != "nonexistent-oss-decision-only-repo" || dc.SessionLabel != "sess-dec" {
+				t.Fatalf("expected short session_id fallback and repo_name on decision-only card, got %+v", dc)
+			}
+		}
+	}
+	if !foundDecOnly {
+		t.Fatalf("missing decision-only repo card in unfiltered snapshot")
+	}
+
+	// 2. Mutating decision, goal, note, kill-switch, and prune with repo_root MUST preserve FilterRepo and complete snap.Repos!
+	resolveArgs, _ := json.Marshal(map[string]any{
+		"decision_id":             bumped.DecisionID,
+		"verdict":                 "rejected",
+		"expected_diff_tree_hash": "hash-bump-1",
+		"note":                    "blocked in test",
+		"repo_root":               repoActive,
+	})
+	unlockArgs, _ := json.Marshal(map[string]any{
+		"goal_id":   "goal-active-1",
+		"reason":    "done testing",
+		"repo_root": repoActive,
+	})
+	addNoteArgs, _ := json.Marshal(map[string]any{
+		"session_id": "sess-titled-1111",
+		"note":       "filtered note",
+		"repo_root":  repoActive,
+	})
+	ksArgs, _ := json.Marshal(map[string]any{
+		"level":     1,
+		"reason":    "filtered ks",
+		"repo_root": repoActive,
+	})
+	pruneArgs, _ := json.Marshal(map[string]any{
+		"stale_minutes": 20,
+		"repo_root":     repoActive,
+	})
+	mutResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coord_app_resolve_decision","arguments":` + string(resolveArgs) + `}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"coord_app_unlock_goal","arguments":` + string(unlockArgs) + `}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"coord_app_add_note","arguments":` + string(addNoteArgs) + `}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"coord_app_set_kill_switch","arguments":` + string(ksArgs) + `}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"coord_app_prune_stale","arguments":` + string(pruneArgs) + `}}`,
+	})
+	for i, r := range mutResps {
+		tr := decodeToolResult(t, r)
+		if tr.IsError {
+			t.Fatalf("mutation %d failed: %+v", i, tr)
+		}
+		var sp boardSnapshot
+		rawSP, _ := json.Marshal(tr.StructuredContent)
+		if err := json.Unmarshal(rawSP, &sp); err != nil {
+			t.Fatal(err)
+		}
+		if sp.FilterRepo != repoActive {
+			t.Fatalf("mutation %d lost FilterRepo: got %q want %q", i, sp.FilterRepo, repoActive)
+		}
+		for _, wantRepo := range []string{repoActive, repoGoalOnly, repoDecisionOnly} {
+			if !containsString(sp.Repos, wantRepo) {
+				t.Fatalf("mutation %d missing %q in snap.Repos: %+v", i, wantRepo, sp.Repos)
+			}
+		}
+	}
+
+	// 3. coord_app_waive_conflict and coord_app_release_lock with explicit filter_repo:"" MUST preserve All Repos view
+	// (not clobber FilterRepo to the target lock/waiver's repo_root), while omitting filter_repo falls back to repo_root.
+	if _, err := st.AcquireResourceLock(repoActive, "deploy:test", "sess-titled-1111", "lock test", 60*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	waiveAllReposArgs, _ := json.Marshal(map[string]any{
+		"repo_root":   repoActive,
+		"session_a":   "sess-titled-1111",
+		"session_b":   "sess-branch-2222",
+		"path_prefix": "README.md",
+		"reason":      "all-repos view test",
+		"filter_repo": "",
+	})
+	releaseAllReposArgs, _ := json.Marshal(map[string]any{
+		"repo_root":   repoActive,
+		"resource":    "deploy:test",
+		"filter_repo": "",
+	})
+	filterResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"coord_app_waive_conflict","arguments":` + string(waiveAllReposArgs) + `}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"coord_app_release_lock","arguments":` + string(releaseAllReposArgs) + `}}`,
+	})
+	for i, r := range filterResps {
+		tr := decodeToolResult(t, r)
+		if tr.IsError {
+			t.Fatalf("all-repos filter_repo call %d failed: %+v", i, tr)
+		}
+		var sp boardSnapshot
+		rawSP, _ := json.Marshal(tr.StructuredContent)
+		if err := json.Unmarshal(rawSP, &sp); err != nil {
+			t.Fatal(err)
+		}
+		if sp.FilterRepo != "" {
+			t.Fatalf("call %d clobbered All Repos view: got FilterRepo=%q, want empty", i, sp.FilterRepo)
+		}
+		// Must still include decisions from repoDecisionOnly (other repo did NOT vanish!).
+		hasOtherRepoDecision := false
+		for _, dc := range sp.Decisions {
+			if dc.RepoUID == repoDecisionOnly {
+				hasOtherRepoDecision = true
+				break
+			}
+		}
+		if !hasOtherRepoDecision {
+			t.Fatalf("call %d dropped other-repo decision under filter_repo:\"\": %+v", i, sp.Decisions)
+		}
+	}
+}
+
+func TestV031CrossRepoPendingDecisionCounts(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "cross-repo-counts.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
+	t.Setenv("COORD_OPERATOR_PUB", "")
+
+	repoA := "/tmp/nonexistent-oss-repo-a"
+	repoB := "/tmp/nonexistent-oss-repo-b"
+	repoC := "/tmp/nonexistent-oss-repo-c-empty"
+
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "sess-a-1",
+		RepoRoot:  repoA,
+		Branch:    "feat/a",
+		Status:    model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "sess-b-1",
+		RepoRoot:  repoB,
+		Branch:    "feat/b",
+		Status:    model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "sess-b-2",
+		RepoRoot:  repoB,
+		Branch:    "feat/b2",
+		Status:    model.StatusAnalyzing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pol, err := policy.New(st, policy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Repo A: 1 pending native L3 decision + 1 already-rejected decision (must NOT be counted as pending).
+	if _, _, err := pol.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      repoA,
+		SessionID:    "sess-a-1",
+		DiffTreeHash: "hash-a-pending",
+		Title:        "Repo A pending L3",
+	}, 45*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	resolvedA, _, err := pol.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      repoA,
+		SessionID:    "sess-a-1",
+		DiffTreeHash: "hash-a-rejected",
+		Title:        "Repo A already rejected",
+	}, 45*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pol.ResolveDecision(ctx, policy.ResolveDecisionRequest{
+		DecisionID:           resolvedA.DecisionID,
+		Status:               "rejected",
+		ExpectedDiffTreeHash: "hash-a-rejected",
+		LocalHumanUI:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Repo B: 1 pending native L3 decision + 1 Traceknot pending obligation + 1 escalated thread = 3?
+	// Let's seed exactly 2 pending in Repo B (1 native L3 + 1 Traceknot obligation) -> total 3 across A+B,
+	// plus test adding an escalated thread in Repo B -> total 4 across A+B!
+	if _, _, err := pol.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      repoB,
+		SessionID:    "sess-b-1",
+		DiffTreeHash: "hash-b-pending",
+		Title:        "Repo B pending L3",
+	}, 45*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := traceknot.LockGoal(ctx, st, traceknot.GoalContract{
+		GoalID:    "goal-b-1",
+		SessionID: "sess-b-1",
+		RepoRoot:  repoB,
+		Branch:    "feat/b",
+		Summary:   "Repo B goal requiring review",
+		Assurance: traceknot.AssuranceLocal,
+		Basis:     []traceknot.BasisItem{{ID: "B01", Kind: "requirement", Origin: "explicit", Text: "review"}},
+		Obligations: []traceknot.Obligation{
+			{
+				ID:              "OBL-B1",
+				BasisIDs:        []string{"B01"},
+				Summary:         "Repo B independent approval",
+				ExpectedResult:  "Approved",
+				RiskLevel:       traceknot.RiskR2,
+				Mandatory:       true,
+				ExecKind:        traceknot.ExecKindReview,
+				MinIndependence: traceknot.IndIndependentProduce,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkSnapshotCounts := func(id int, filterRepo string, wantPending, wantGlobal, wantOther int) {
+		t.Helper()
+		args, _ := json.Marshal(map[string]any{"repo_root": filterRepo})
+		resps := runRPC(t, st, []string{
+			`{"jsonrpc":"2.0","id":` + strconv.Itoa(id) + `,"method":"tools/call","params":{"name":"coord_app_snapshot","arguments":` + string(args) + `}}`,
+		})
+		tr := decodeToolResult(t, resps[0])
+		if tr.IsError {
+			t.Fatalf("snapshot(%q) failed: %+v", filterRepo, tr)
+		}
+		var snap boardSnapshot
+		raw, _ := json.Marshal(tr.StructuredContent)
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			t.Fatal(err)
+		}
+		if snap.Summary.PendingDecisions != wantPending ||
+			snap.Summary.GlobalPendingDecisions != wantGlobal ||
+			snap.Summary.OtherReposPendingDecisions != wantOther {
+			t.Fatalf("snapshot(%q) counts = (pending=%d, global=%d, other=%d), want (%d, %d, %d)",
+				filterRepo,
+				snap.Summary.PendingDecisions, snap.Summary.GlobalPendingDecisions, snap.Summary.OtherReposPendingDecisions,
+				wantPending, wantGlobal, wantOther,
+			)
+		}
+	}
+
+	// Case 1: Filtered to Repo A -> 1 in A, 3 global, 2 in other repos (B).
+	checkSnapshotCounts(1, repoA, 1, 3, 2)
+	// Case 2: Filtered to empty Repo C (0 sessions, 0 decisions) -> 0 in C, 3 global, 3 in other repos.
+	checkSnapshotCounts(2, repoC, 0, 3, 3)
+	// Case 3: Unfiltered All Repos ("") -> 3 pending, 3 global, 0 in other repos.
+	checkSnapshotCounts(3, "", 3, 3, 0)
+
+	// Case 4: Add an escalated thread in Repo B -> Repo A sees (1, 4, 3), empty Repo C sees (0, 4, 4), All Repos sees (4, 4, 0).
+	openRes, err := st.OpenOrAdvanceCoordination(store.CoordRequest{
+		RepoRoot:         repoB,
+		InitiatorSession: "sess-b-1",
+		TargetSession:    "sess-b-2",
+		Intent:           "split",
+		Payload:          json.RawMessage(`{"paths":["pkg/x.go"]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CommitCoordination(store.CommitRequest{
+		ThreadID:          openRes.Thread.ThreadID,
+		ActorSession:      "sess-b-1",
+		Agreed:            false,
+		EscalationSummary: "Conflict escalation in repo B",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkSnapshotCounts(4, repoA, 1, 4, 3)
+	checkSnapshotCounts(5, repoC, 0, 4, 4)
+	checkSnapshotCounts(6, "", 4, 4, 0)
+}

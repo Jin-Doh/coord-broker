@@ -68,6 +68,7 @@ function buildHostHarnessHtml() {
 
     const state = {
       calls: [],
+      filterRepo: "",
       oblApproved: false,
       riskAccepted: false,
       waivers: [
@@ -86,46 +87,58 @@ function buildHostHarnessHtml() {
     };
     window.__E2E_STATE__ = state;
 
-    function buildSnapshot() {
-      const decisions = [
+    function buildSnapshot(repoFilter = state.filterRepo) {
+      const allDecisions = [
         {
           decision_id: "dec-l3-open",
           source: "policy",
           kind: "L3_MUTATION_APPROVAL",
           tier: "L3",
-          repo_uid: "coord-broker",
+          repo_uid: "/repo/coord-broker",
+          repo_name: "coord-broker",
           session_id: "sess-alpha-1111",
+          session_label: "Control Room Unified Queue & Drawer",
           diff_tree_hash: "ast9876543210",
           title: "Approve production migration",
           evidence: { command: "coord-broker migrate --apply" },
           status: "pending",
+          hit_count: 3,
+          expires_at: future,
           created_at: now,
+          updated_at: now,
         },
         {
           decision_id: "dec-l3-sig",
           source: "policy",
           kind: "L3_MUTATION_APPROVAL",
           tier: "L3",
-          repo_uid: "coord-broker",
+          repo_uid: "/repo/service-api",
+          repo_name: "service-api",
           session_id: "sess-alpha-1111",
+          session_label: "Control Room Unified Queue & Drawer",
           operator_sig_required: true,
           diff_tree_hash: "ast5555666677",
           title: "Signed L3 prod release",
           status: "pending",
+          expires_at: future,
           created_at: now,
+          updated_at: now,
         },
         {
           decision_id: "tk-obl:goal-alpha-01:OBL-02",
           source: "traceknot_obligation",
           kind: "TRACEKNOT_OBLIGATION_APPROVAL",
           tier: "L2",
-          repo_uid: "coord-broker",
+          repo_uid: "/repo/coord-broker",
+          repo_name: "coord-broker",
           session_id: "sess-alpha-1111",
+          session_label: "Control Room Unified Queue & Drawer",
           goal_id: "goal-alpha-01",
           obligation_id: "OBL-02",
           snapshot_id: "snap-9999",
           contract_hash: "chash-1234567890",
-          title: "Approve external UI review obligation",
+          title: "Approve obligation OBL-02",
+          evidence: { obligation_summary: "Independent operator review" },
           status: state.oblApproved ? "approved" : "pending",
           created_at: now,
           resolved_at: state.oblApproved ? now : undefined,
@@ -135,8 +148,10 @@ function buildHostHarnessHtml() {
           source: "traceknot_defect",
           kind: "TRACEKNOT_DEFECT_RISK",
           tier: "L2",
-          repo_uid: "coord-broker",
+          repo_uid: "/repo/coord-broker",
+          repo_name: "coord-broker",
           session_id: "sess-alpha-1111",
+          session_label: "Control Room Unified Queue & Drawer",
           goal_id: "goal-alpha-01",
           defect_id: "DEF-01",
           title: "Accept minor flicker defect risk",
@@ -149,8 +164,10 @@ function buildHostHarnessHtml() {
           source: "coord_thread",
           kind: "ESCALATED_CONFLICT_OR_BISECT",
           tier: "L2",
-          repo_uid: "coord-broker",
+          repo_uid: "/repo/coord-broker",
+          repo_name: "coord-broker",
           session_id: "sess-alpha-1111",
+          session_label: "Control Room Unified Queue & Drawer",
           thread_id: "thr-esc-001",
           title: "Resolve escalated conflict thread",
           status: "pending",
@@ -161,24 +178,46 @@ function buildHostHarnessHtml() {
           source: "policy",
           kind: "L3_MUTATION_APPROVAL",
           tier: "L3",
-          repo_uid: "coord-broker",
+          repo_uid: "/repo/coord-broker",
+          repo_name: "coord-broker",
+          diff_tree_hash: "ast-consumed-1",
           title: "Earlier consumed approval",
           status: "consumed",
           created_at: now,
           resolved_at: now,
         },
         {
+          decision_id: "dec-hist-expired-old",
+          source: "policy",
+          kind: "L3_MUTATION_APPROVAL",
+          tier: "L3",
+          repo_uid: "/repo/coord-broker",
+          repo_name: "coord-broker",
+          session_id: "sess-alpha-1111",
+          diff_tree_hash: "ast-expired-dup",
+          title: "Older stale expired approval",
+          status: "expired",
+          created_at: new Date(Date.now() - 3600 * 1000).toISOString(),
+          resolved_at: new Date(Date.now() - 3600 * 1000).toISOString(),
+        },
+        {
           decision_id: "dec-hist-expired",
           source: "policy",
           kind: "L3_MUTATION_APPROVAL",
           tier: "L3",
-          repo_uid: "coord-broker",
+          repo_uid: "/repo/coord-broker",
+          repo_name: "coord-broker",
+          session_id: "sess-alpha-1111",
+          diff_tree_hash: "ast-expired-dup",
           title: "Stale expired approval",
           status: "expired",
           created_at: now,
           resolved_at: now,
         },
       ];
+      const decisions = repoFilter
+        ? allDecisions.filter((d) => d.repo_uid === repoFilter)
+        : allDecisions;
 
       const passedCount = state.oblApproved ? 9 : 8;
       const openDefects = state.riskAccepted ? 0 : 1;
@@ -191,9 +230,14 @@ function buildHostHarnessHtml() {
           ? "INCOMPLETE"
           : "BLOCKED";
 
+      const pendingAll = allDecisions.filter((d) => d.status === "pending").length;
+      const pendingFiltered = decisions.filter((d) => d.status === "pending").length;
+      const otherReposPending = repoFilter ? Math.max(0, pendingAll - pendingFiltered) : 0;
+
       return {
         generated_at: new Date().toISOString(),
-        repos: ["/repo/coord-broker"],
+        filter_repo: repoFilter,
+        repos: ["/repo/coord-broker", "/repo/service-api"],
         warnings: ["Snapshot telemetry: 1 stale blocked worktree detected"],
         kill_switch: {
           level: 0,
@@ -317,6 +361,8 @@ function buildHostHarnessHtml() {
           active_locks: 0,
           behind_sessions: 1,
           pending_handoffs: 0,
+          global_pending_decisions: pendingAll,
+          other_repos_pending_decisions: otherReposPending,
         },
       };
     }
@@ -505,6 +551,9 @@ function buildHostHarnessHtml() {
 
     function handleToolCall(name, args) {
       state.calls.push({ name, args });
+      if (typeof args?.repo_root === "string" && name === "coord_app_snapshot") {
+        state.filterRepo = args.repo_root;
+      }
       if (name === "coord_app_session_detail") {
         return { content: [{ type: "text", text: "ok" }], structuredContent: buildSessionDetail(args?.session_id) };
       }
@@ -615,10 +664,37 @@ async function runWideSuite(browser, baseUrl, screenshotDir) {
   // Wait for initial board snapshot to render
   await frame.getByRole("heading", { name: "Decision Queue" }).waitFor({ timeout: 10_000 });
   await frame.getByText("ast:ast9876543").waitFor({ timeout: 5000 });
+  await frame.getByText("×3", { exact: true }).waitFor({ timeout: 5000 });
+  await frame.getByText("OBL-02 · Independent operator review").waitFor({ timeout: 5000 });
 
-  // Verify operator_sig_required card disables Approve
+  // Verify operator_sig_required card disables Approve and shows multi-repo badge
   const sigCard = frame.locator("#decision-card-dec-l3-sig");
   assert.equal(await sigCard.getByRole("button", { name: "Approve" }).isDisabled(), true);
+  await sigCard.getByText("service-api", { exact: true }).first().waitFor({ timeout: 5000 });
+
+  // Exercise Topbar Repo Filter dropdown: filter to coord-broker -> P2-1 other-repos-pending pill appears -> click switches back to All Repos
+  const repoSelect = frame.locator("#repo-select");
+  await repoSelect.selectOption("/repo/coord-broker");
+  await sigCard.waitFor({ state: "hidden", timeout: 5000 });
+  const otherReposBtn = frame.locator("#other-repos-pending-btn");
+  await otherReposBtn.waitFor({ state: "visible", timeout: 5000 });
+  assert.match((await otherReposBtn.textContent()) ?? "", /Other repos \+1/);
+  await otherReposBtn.click();
+  await sigCard.waitFor({ state: "visible", timeout: 5000 });
+
+  // P2-3: Decision Queue filter chips (>=4 pending)
+  const filterBar = frame.locator(".decision-filter-bar");
+  await filterBar.waitFor({ state: "visible", timeout: 5000 });
+  await filterBar.locator('[data-filter-chip="traceknot"]').click();
+  assert.equal(await frame.locator("#section-decisions .decision-card").count(), 2);
+  await filterBar.locator('[data-filter-chip="all"]').click();
+  assert.equal(await frame.locator("#section-decisions .decision-card").count(), 5);
+
+  // P2-2: Destructive 2-step arming on L3 Hard Stop (1st click arms, Escape disarms with 0 kill-switch calls)
+  await frame.getByRole("button", { name: "L3 Hard Stop" }).click();
+  await frame.getByRole("button", { name: "Confirm?" }).waitFor({ state: "visible", timeout: 5000 });
+  await page.keyboard.press("Escape");
+  await frame.getByRole("button", { name: "L3 Hard Stop" }).waitFor({ state: "visible", timeout: 5000 });
 
   const wideBoardShot = path.join(screenshotDir, "board-wide-1440x900.png");
   await page.screenshot({ path: wideBoardShot, fullPage: true });
@@ -632,6 +708,8 @@ async function runWideSuite(browser, baseUrl, screenshotDir) {
   await dialog.getByText("B01").waitFor({ timeout: 5000 });
   await dialog.getByText(/INDEPENDENCE_NOT_MET/).waitFor({ timeout: 5000 });
 
+  // Assert wide drawer hides ← Back button cleanly (P2-7)
+  assert.equal(await dialog.locator(".drawer-back-btn").isVisible(), false);
   const wideDrawerShot = path.join(screenshotDir, "board-wide-drawer-1440x900.png");
   await page.screenshot({ path: wideDrawerShot, fullPage: true });
 
@@ -679,16 +757,19 @@ async function runWideSuite(browser, baseUrl, screenshotDir) {
   await conflictSec.getByRole("button", { name: "Confirm Waiver" }).click();
   await conflictSec.getByText(/E2E coordinated waiver/).waitFor({ timeout: 5000 });
 
-  // Toggle Show All on Decision Queue
+  // Toggle Show All on Decision Queue (verifies resolved dedup "+1 prior")
   const decSec = frame.locator("#section-decisions");
   await decSec.getByRole("button", { name: /All \(/ }).click();
   await decSec.getByText("Consumed", { exact: true }).waitFor({ timeout: 5000 });
   await decSec.getByText("Expired", { exact: true }).waitFor({ timeout: 5000 });
+  await decSec.getByText("+1 prior", { exact: true }).waitFor({ timeout: 5000 });
 
   // Switch locale to Korean ("ko")
   await frame.locator("select.lang-select").selectOption("ko");
   await frame.getByRole("heading", { name: "결정 큐 (Decision Queue)" }).waitFor({ timeout: 5000 });
   await decSec.getByText("소비됨", { exact: true }).waitFor({ timeout: 5000 });
+  await decSec.getByText("재요청 3회", { exact: true }).waitFor({ timeout: 5000 });
+  await decSec.getByText("+1건 이전 이력", { exact: true }).waitFor({ timeout: 5000 });
 
   const wideKoShot = path.join(screenshotDir, "board-wide-ko-1440x900.png");
   await page.screenshot({ path: wideKoShot, fullPage: true });
@@ -716,6 +797,17 @@ async function runNarrowSuite(browser, baseUrl, screenshotDir) {
   await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
   const frame = page.frameLocator("#board-frame");
   await frame.getByRole("heading", { name: "Decision Queue" }).waitFor({ timeout: 10_000 });
+
+  // P2-5: Narrow 390x844 defaults hero to compact, zero horizontal overflow, first decision card actions above the fold
+  assert.equal(await frame.locator(".hero-card.is-compact").isVisible(), true);
+  const hasOverflow = await frame.locator("body").evaluate((b) => b.scrollWidth > window.innerWidth + 1);
+  assert.equal(hasOverflow, false, "Expected 0 horizontal overflow at 390px");
+  const firstDecActions = frame.locator("#section-decisions .decision-card").first().locator(".decision-footer");
+  const firstDecBox = await firstDecActions.boundingBox();
+  assert(
+    firstDecBox && firstDecBox.y + firstDecBox.height <= 844,
+    `Expected first decision card actions above the fold (<=844px), got bottom=${firstDecBox ? firstDecBox.y + firstDecBox.height : "null"}`,
+  );
 
   const narrowBoardShot = path.join(screenshotDir, "board-narrow-390x844.png");
   await page.screenshot({ path: narrowBoardShot, fullPage: true });

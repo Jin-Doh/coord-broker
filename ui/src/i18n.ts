@@ -16,6 +16,21 @@ export interface Messages {
   live: string;
   paused: string;
   langAria: string;
+  repoFilterAria: string;
+  repoAll: string;
+  otherReposPending: (count: number) => string;
+  otherReposPendingTitle: (count: number) => string;
+  confirmArmed: string;
+  pruneDoneToast: string;
+  markDoneToast: (id: string) => string;
+  decFilterAria: string;
+  decFilterAll: string;
+  decFilterPolicy: string;
+  decFilterTraceknot: string;
+  decFilterThreads: string;
+  decFilterEmpty: string;
+  decFilterReset: string;
+  shortcutHint: string;
   includeDone: string;
   includeBlocked: string;
   includeBlockedTitle: string;
@@ -116,6 +131,8 @@ export interface Messages {
   decExpireThread: string;
   decJumpToQueue: string;
   decLinkedBadge: (decisionId: string) => string;
+  decHitCount: (count: number) => string;
+  decPriorCount: (count: number) => string;
   decSourceLabels: Record<string, string>;
   decKindLabels: Record<string, string>;
   decStatusLabels: Record<string, string>;
@@ -286,6 +303,21 @@ const EN: Messages = {
   live: "LIVE",
   paused: "PAUSED",
   langAria: "Language",
+  repoFilterAria: "Repository filter",
+  repoAll: "All Repos",
+  otherReposPending: (n) => `Other repos +${n}`,
+  otherReposPendingTitle: (n) => `${n} pending decision(s) in other repositories — click to view All Repos`,
+  confirmArmed: "Confirm?",
+  pruneDoneToast: "Stale sessions pruned",
+  markDoneToast: (id) => `Marked ${id} done`,
+  decFilterAria: "Filter decisions by category",
+  decFilterAll: "All",
+  decFilterPolicy: "L3 Policy",
+  decFilterTraceknot: "Traceknot",
+  decFilterThreads: "Threads",
+  decFilterEmpty: "No decisions match this filter.",
+  decFilterReset: "Show All",
+  shortcutHint: "r refresh · g queue · j/k nav · Esc close",
   includeDone: "Done",
   includeBlocked: "+Blocked",
   includeBlockedTitle: "Include stalled blocked sessions when pruning",
@@ -390,6 +422,8 @@ const EN: Messages = {
   decExpireThread: "Expire",
   decJumpToQueue: "Jump to Decision Queue",
   decLinkedBadge: (id) => `Decision ${id}`,
+  decHitCount: (n) => `×${n}`,
+  decPriorCount: (n) => `+${n} prior`,
   decSourceLabels: {
     policy: "Policy",
     traceknot_obligation: "Traceknot Obligation",
@@ -589,6 +623,21 @@ const KO: Messages = {
   live: "LIVE",
   paused: "PAUSED",
   langAria: "언어",
+  repoFilterAria: "저장소 필터",
+  repoAll: "전체 저장소",
+  otherReposPending: (n) => `타 저장소 +${n}`,
+  otherReposPendingTitle: (n) => `다른 저장소에 대기 중인 결정 ${n}건 — 클릭하여 전체 저장소 보기`,
+  confirmArmed: "다시 클릭 확인",
+  pruneDoneToast: "비활성 세션을 정리했습니다",
+  markDoneToast: (id) => `${id} 완료 처리됨`,
+  decFilterAria: "결정 카테고리 필터",
+  decFilterAll: "전체",
+  decFilterPolicy: "L3 정책",
+  decFilterTraceknot: "Traceknot",
+  decFilterThreads: "조율 스레드",
+  decFilterEmpty: "선택한 필터에 해당하는 결정이 없습니다.",
+  decFilterReset: "전체 보기",
+  shortcutHint: "r 새로고침 · g 결정 큐 · j/k 이동 · Esc 닫기",
   includeDone: "완료 포함",
   includeBlocked: "+차단 포함",
   includeBlockedTitle: "정리 시 비활성 blocked 세션도 포함",
@@ -693,6 +742,8 @@ const KO: Messages = {
   decExpireThread: "만료 처리",
   decJumpToQueue: "결정 큐로 이동",
   decLinkedBadge: (id) => `결정 ${id}`,
+  decHitCount: (n) => `재요청 ${n}회`,
+  decPriorCount: (n) => `+${n}건 이전 이력`,
   decSourceLabels: {
     policy: "정책",
     traceknot_obligation: "Traceknot 의무",
@@ -892,6 +943,21 @@ const ZH: Messages = {
   live: "LIVE",
   paused: "PAUSED",
   langAria: "语言",
+  repoFilterAria: "仓库筛选",
+  repoAll: "全部仓库",
+  otherReposPending: (n) => `其他仓库 +${n}`,
+  otherReposPendingTitle: (n) => `其他仓库有 ${n} 项待处理决策 — 点击查看全部仓库`,
+  confirmArmed: "再次点击确认",
+  pruneDoneToast: "已清理闲置会话",
+  markDoneToast: (id) => `已标记 ${id} 完成`,
+  decFilterAria: "按类别筛选决策",
+  decFilterAll: "全部",
+  decFilterPolicy: "L3 策略",
+  decFilterTraceknot: "Traceknot",
+  decFilterThreads: "协调线程",
+  decFilterEmpty: "当前筛选条件下没有决策项。",
+  decFilterReset: "显示全部",
+  shortcutHint: "r 刷新 · g 决策队列 · j/k 导航 · Esc 关闭",
   includeDone: "含已完成",
   includeBlocked: "+含阻塞",
   includeBlockedTitle: "清理时包含闲置的 blocked 会话",
@@ -996,6 +1062,8 @@ const ZH: Messages = {
   decExpireThread: "设为过期",
   decJumpToQueue: "跳转到决策队列",
   decLinkedBadge: (id) => `决策 ${id}`,
+  decHitCount: (n) => `重试 ${n}次`,
+  decPriorCount: (n) => `+${n} 条历史`,
   decSourceLabels: {
     policy: "策略",
     traceknot_obligation: "Traceknot 义务",
@@ -1195,6 +1263,21 @@ const JA: Messages = {
   live: "LIVE",
   paused: "PAUSED",
   langAria: "言語",
+  repoFilterAria: "リポジトリ絞り込み",
+  repoAll: "すべてのリポジトリ",
+  otherReposPending: (n) => `他リポ +${n}`,
+  otherReposPendingTitle: (n) => `他のリポジトリに承認待ちの決定が ${n}件 あります — クリックしてすべて表示`,
+  confirmArmed: "再クリックで確定",
+  pruneDoneToast: "待機セッションを整理しました",
+  markDoneToast: (id) => `${id} を完了にしました`,
+  decFilterAria: "決定カテゴリで絞り込み",
+  decFilterAll: "すべて",
+  decFilterPolicy: "L3 ポリシー",
+  decFilterTraceknot: "Traceknot",
+  decFilterThreads: "スレッド",
+  decFilterEmpty: "このフィルタに一致する決定はありません。",
+  decFilterReset: "すべて表示",
+  shortcutHint: "r 更新 · g 決定キュー · j/k 移動 · Esc 閉じる",
   includeDone: "完了含む",
   includeBlocked: "+停止含む",
   includeBlockedTitle: "整理時に停止中の blocked セッションも含める",
@@ -1299,6 +1382,8 @@ const JA: Messages = {
   decExpireThread: "期限切れにする",
   decJumpToQueue: "決定キューへ移動",
   decLinkedBadge: (id) => `決定 ${id}`,
+  decHitCount: (n) => `再要求 ${n}回`,
+  decPriorCount: (n) => `+${n}件 過去履歴`,
   decSourceLabels: {
     policy: "ポリシー",
     traceknot_obligation: "Traceknot 義務",

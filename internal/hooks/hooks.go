@@ -1021,9 +1021,10 @@ func consumeApprovedExecDecision(ctx context.Context, st *store.Store, sessionID
 	if err != nil || decID == "" {
 		return false
 	}
+	nowStr := policy.FormatTimestamp(time.Now().UTC())
 	res, err := st.DB().ExecContext(ctx, `
-		UPDATE decision_queue SET status = 'consumed'
-		WHERE decision_id = ? AND status = 'approved'`, decID)
+		UPDATE decision_queue SET status = 'consumed', updated_at = ?
+		WHERE decision_id = ? AND status = 'approved'`, nowStr, decID)
 	if err != nil {
 		return false
 	}
@@ -1036,19 +1037,6 @@ func enqueueExecApprovalDecision(ctx context.Context, st *store.Store, sessionID
 		return ""
 	}
 	sid := strings.TrimSpace(sessionID)
-	if st.DB() != nil && cls.CanonicalASTHash != "" {
-		var existingID string
-		if err := st.DB().QueryRowContext(ctx, `
-			SELECT decision_id FROM decision_queue
-			WHERE kind = 'L3_MUTATION_APPROVAL'
-			  AND status = 'pending'
-			  AND session_id = ?
-			  AND diff_tree_hash = ?
-			ORDER BY created_at DESC
-			LIMIT 1`, sid, cls.CanonicalASTHash).Scan(&existingID); err == nil && existingID != "" {
-			return existingID
-		}
-	}
 	pol, err := policy.New(st, policy.Config{})
 	if err != nil {
 		return ""
@@ -1072,7 +1060,7 @@ func enqueueExecApprovalDecision(ctx context.Context, st *store.Store, sessionID
 		"ast_hash":  cls.CanonicalASTHash,
 		"risk_tier": cls.RiskTier,
 	})
-	card, err := pol.CreateDecision(ctx, model.DecisionCard{
+	card, _, err := pol.UpsertOrRefreshDecision(ctx, model.DecisionCard{
 		Kind:         "L3_MUTATION_APPROVAL",
 		Tier:         "L3",
 		RepoUID:      repoUID,
@@ -1080,7 +1068,7 @@ func enqueueExecApprovalDecision(ctx context.Context, st *store.Store, sessionID
 		DiffTreeHash: cls.CanonicalASTHash,
 		Title:        "Approve Tier 3 command: " + title,
 		Evidence:     ev,
-	})
+	}, 45*time.Minute)
 	if err != nil {
 		return ""
 	}

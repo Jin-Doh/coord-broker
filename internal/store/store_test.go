@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1675,5 +1676,112 @@ func TestNotFoundStrikesAndPruneBlockedAndAncientPending(t *testing.T) {
 	sBlkMid, _ = st.GetSession("s-blocked-mid")
 	if sBlkMid.Status != model.StatusDone {
 		t.Fatalf("s-blocked-mid should be done after includeBlocked=true, got %+v", sBlkMid)
+	}
+}
+
+func TestSchemaMigrationV7DecisionQueue(t *testing.T) {
+	// 1. Verify fresh v7 schema has updated_at, expires_at, and hit_count on decision_queue.
+	freshPath := filepath.Join(t.TempDir(), "fresh-v7.db")
+	stFresh, err := Open(freshPath)
+	if err != nil {
+		t.Fatalf("Open(fresh): %v", err)
+	}
+	defer func() { _ = stFresh.Close() }()
+
+	for _, col := range []string{"updated_at", "expires_at", "hit_count"} {
+		var count int
+		if err := stFresh.DB().QueryRow(
+			`SELECT COUNT(1) FROM pragma_table_info('decision_queue') WHERE name = ?`, col,
+		).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("expected decision_queue.%s on fresh DB, count=%d err=%v", col, count, err)
+		}
+	}
+
+	// 2. Build a pre-v7 SQLite DB (user_version=6) with legacy decision_queue lacking v7 columns and an existing row.
+	legacyPath := filepath.Join(t.TempDir(), "legacy-v6.db")
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatalf("sql.Open(legacy): %v", err)
+	}
+	legacyDDL := []string{
+		`CREATE TABLE decision_queue (
+			decision_id TEXT PRIMARY KEY,
+			kind TEXT NOT NULL,
+			tier TEXT NOT NULL,
+			repo_uid TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			job_id TEXT NOT NULL DEFAULT '',
+			head_sha TEXT NOT NULL DEFAULT '',
+			diff_tree_hash TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL,
+			evidence_json TEXT NOT NULL DEFAULT '{}',
+			status TEXT NOT NULL DEFAULT 'pending',
+			note TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			resolved_at TEXT NOT NULL DEFAULT ''
+		);`,
+		`INSERT INTO decision_queue (decision_id, kind, tier, repo_uid, session_id, diff_tree_hash, title, status, created_at)
+		 VALUES ('dec-legacy-1', 'L3_MUTATION_APPROVAL', 'L3', '/repo/demo', 'sess-1', 'hash-1', 'legacy card', 'pending', '2026-01-01T00:00:00.000000000Z');`,
+		`PRAGMA user_version = 6;`,
+	}
+	for _, stmt := range legacyDDL {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("legacy DDL %q: %v", stmt, err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw legacy DB: %v", err)
+	}
+
+	// Reopen via Open() -> must migrate v6 -> v7 and preserve existing row with defaults.
+	stMigrated, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("Open(legacy->v7): %v", err)
+	}
+	defer func() { _ = stMigrated.Close() }()
+
+	var ver int
+	if err := stMigrated.DB().QueryRow(`PRAGMA user_version;`).Scan(&ver); err != nil || ver != 7 {
+		t.Fatalf("expected user_version=7 after migration, got %d err=%v", ver, err)
+	}
+	var (
+		title     string
+		updatedAt string
+		expiresAt string
+		hitCount  int
+	)
+	if err := stMigrated.DB().QueryRow(
+		`SELECT title, updated_at, expires_at, hit_count FROM decision_queue WHERE decision_id = 'dec-legacy-1'`,
+	).Scan(&title, &updatedAt, &expiresAt, &hitCount); err != nil {
+		t.Fatalf("query migrated row: %v", err)
+	}
+	if title != "legacy card" || updatedAt != "" || expiresAt != "" || hitCount != 1 {
+		t.Fatalf("unexpected migrated row: title=%q updated_at=%q expires_at=%q hit_count=%d", title, updatedAt, expiresAt, hitCount)
+	}
+
+	// Verify model.DecisionCard JSON serialization for new fields.
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	exp := now.Add(45 * time.Minute)
+	card := model.DecisionCard{
+		DecisionID: "dec-json-1",
+		Kind:       "L3_MUTATION_APPROVAL",
+		Tier:       "L3",
+		Title:      "deploy check",
+		Status:     "pending",
+		HitCount:   3,
+		CreatedAt:  now,
+		UpdatedAt:  &now,
+		ExpiresAt:  &exp,
+	}
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("marshal DecisionCard: %v", err)
+	}
+	s := string(raw)
+	for _, want := range []string{`"hit_count":3`, `"updated_at":`, `"expires_at":`} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("DecisionCard JSON missing %s: %s", want, s)
+		}
 	}
 }

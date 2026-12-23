@@ -761,10 +761,13 @@ describe("Coord Broker Control Room UI", () => {
     const slowPollPromise = activeController.pollOnce();
     expect(activeController.getState().isPolling).toBe(true);
 
-    // While poll is in-flight, user clicks Done on Beta session — MUST NOT be dropped!
+    // While poll is in-flight, user clicks Done (2-step arm -> confirm) on Beta session — MUST NOT be dropped!
     const betaCard = document.querySelector<HTMLElement>('[data-session-id="sess-beta-2222"]')!;
     const user = userEvent.setup({ document: domWindow.document });
     await user.click(within(betaCard).getByRole("button", { name: "Done" }));
+    expect(calls.some((c) => c.name === "coord_app_mark_session_done")).toBe(false);
+    const betaCardArmed = document.querySelector<HTMLElement>('[data-session-id="sess-beta-2222"]')!;
+    await user.click(within(betaCardArmed).getByRole("button", { name: "Confirm?" }));
 
     expect(calls.some((c) => c.name === "coord_app_mark_session_done" && c.arguments?.session_id === "sess-beta-2222")).toBe(true);
     expect(activeController.getState().snapshot?.sessions[1].session.status).toBe("done");
@@ -913,6 +916,7 @@ describe("Coord Broker Control Room UI", () => {
     const waiveCall = calls.find((c) => c.name === "coord_app_waive_conflict");
     expect(waiveCall?.arguments).toMatchObject({
       repo_root: "/repo/coord-broker",
+      filter_repo: "",
       session_a: "sess-alpha-1111",
       session_b: "sess-beta-2222",
       path_prefix: "ui/src/main.ts",
@@ -924,9 +928,12 @@ describe("Coord Broker Control Room UI", () => {
     await user.click(within(document.getElementById("section-conflicts")!).getByRole("button", { name: "Revoke" }));
     expect(calls.some((c) => c.name === "coord_app_revoke_waiver" && c.arguments?.waiver_id === "waiv-existing-1")).toBe(true);
 
-    // Mark Peer Done (includes peer short ID)
+    // Mark Peer Done (2-step arm -> confirm; 0 RPC on 1st click, RPC + toast on 2nd click)
     await user.click(within(document.getElementById("section-conflicts")!).getByRole("button", { name: "Mark sess-bet Done" }));
+    expect(calls.some((c) => c.name === "coord_app_mark_session_done")).toBe(false);
+    await user.click(within(document.getElementById("section-conflicts")!).getByRole("button", { name: "Confirm?" }));
     expect(calls.some((c) => c.name === "coord_app_mark_session_done" && c.arguments?.session_id === "sess-beta-2222")).toBe(true);
+    expect(document.getElementById("coord-toast")?.textContent).toContain("Marked sess-bet done");
 
     // Thread Force Agree and Expire
     await user.type(within(document.getElementById("section-threads")!).getByLabelText("Optional operator resolution note…"), "Alpha owns main.ts");
@@ -1228,5 +1235,448 @@ describe("Coord Broker Control Room UI", () => {
       const liveDialog = within(document.body).getByRole("dialog");
       expect(within(liveDialog).getByText(m.drawerGateAwaitingApproval(1, "OBL-09-UX"))).toBeTruthy();
     }
+  });
+
+  test("Repo Filter dropdown switches repos and preserves repo_root across polls and mutations", async () => {
+    const snapAll = makeBaseSnapshot({
+      filter_repo: "",
+      repos: ["/repo/coord-broker", "/repo/other-service"],
+    });
+    const snapFiltered = makeBaseSnapshot({
+      filter_repo: "/repo/coord-broker",
+      repos: ["/repo/coord-broker", "/repo/other-service"],
+    });
+
+    const { client, calls } = createMockClient((name, args) => {
+      if (args?.repo_root === "/repo/coord-broker") {
+        return { structuredContent: snapFiltered };
+      }
+      return { structuredContent: snapAll };
+    });
+
+    activeController = createBoardController({ client, initialLocale: "en", pollIntervalMs: 60_000 });
+    await activeController.boot();
+
+    const repoSel = within(document.getElementById("app")!).getByLabelText("Repository filter") as HTMLSelectElement;
+    expect(repoSel.value).toBe("");
+    const optionTexts = Array.from(repoSel.options).map((o) => o.textContent);
+    expect(optionTexts).toEqual(["All Repos", "coord-broker", "other-service"]);
+
+    const user = userEvent.setup({ document: domWindow.document });
+    await user.selectOptions(repoSel, "/repo/coord-broker");
+
+    expect(activeController.getState().selectedRepo).toBe("/repo/coord-broker");
+    expect(
+      calls.some((c) => c.name === "coord_app_snapshot" && c.arguments?.repo_root === "/repo/coord-broker"),
+    ).toBe(true);
+
+    // 12s poll MUST preserve selected repo_root
+    calls.length = 0;
+    await activeController.pollOnce();
+    expect(
+      calls.some((c) => c.name === "coord_app_snapshot" && c.arguments?.repo_root === "/repo/coord-broker"),
+    ).toBe(true);
+
+    // Mutation (Resolve decision, Mark Done, Prune) MUST preserve selected repo_root
+    calls.length = 0;
+    const decCard = document.getElementById("decision-card-dec-l3-open")!;
+    await user.click(within(decCard).getByRole("button", { name: "Approve" }));
+    expect(
+      calls.some((c) => c.name === "coord_app_resolve_decision" && c.arguments?.repo_root === "/repo/coord-broker"),
+    ).toBe(true);
+
+    calls.length = 0;
+    await user.click(within(document.getElementById("app")!).getByRole("button", { name: "Prune" }));
+    expect(
+      calls.some((c) => c.name === "coord_app_prune_stale" && c.arguments?.repo_root === "/repo/coord-broker"),
+    ).toBe(true);
+
+    // Switch back to All Repos ("") and verify waive_conflict & release_lock keep entity repo_root while passing filter_repo: ""
+    const snapWithLock = makeBaseSnapshot({
+      filter_repo: "",
+      repos: ["/repo/coord-broker", "/repo/other-service"],
+      locks: [
+        {
+          resource: "deploy:prod",
+          repo_root: "/repo/other-service",
+          owner_session: "sess-alpha-1111",
+          reason: "Release window",
+          acquired_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+        },
+      ],
+    });
+    const repoSelAfter = within(document.getElementById("app")!).getByLabelText("Repository filter") as HTMLSelectElement;
+    await user.selectOptions(repoSelAfter, "");
+    expect(activeController.getState().selectedRepo).toBe("");
+    expect(calls.some((c) => c.name === "coord_app_snapshot" && c.arguments?.repo_root === "")).toBe(true);
+
+    // Mount a second controller with a lock while in All Repos mode and verify release_lock sends filter_repo: ""
+    activeController.destroy();
+    const { client: lockClient, calls: lockCalls } = createMockClient(() => ({ structuredContent: snapWithLock }));
+    activeController = createBoardController({ client: lockClient, initialLocale: "en", pollIntervalMs: 60_000 });
+    await activeController.boot();
+    await user.click(within(document.getElementById("app")!).getByRole("button", { name: "Release" }));
+    expect(lockCalls.find((c) => c.name === "coord_app_release_lock")?.arguments).toMatchObject({
+      repo_root: "/repo/other-service",
+      filter_repo: "",
+      resource: "deploy:prod",
+    });
+  });
+
+  test("Decision card renders repo_name, session_label, hit_count, expires_at countdown, localized obligation title & Show All resolved dedup", async () => {
+    const now = new Date().toISOString();
+    const tOld = new Date(Date.now() - 3600_000).toISOString();
+    const tMid = new Date(Date.now() - 1800_000).toISOString();
+    const tNew = new Date(Date.now() - 60_000).toISOString();
+    const future = new Date(Date.now() + 25 * 60_000).toISOString();
+
+    const snap = makeBaseSnapshot({
+      repos: ["/repo/coord-broker", "/repo/other-service"],
+      decisions: [
+        {
+          decision_id: "dec-bumped",
+          source: "policy",
+          kind: "L3_MUTATION_APPROVAL",
+          tier: "L3",
+          repo_uid: "/repo/other-service",
+          repo_name: "other-service",
+          session_id: "sess-alpha-1111",
+          session_label: "Alpha Feature Implementation",
+          diff_tree_hash: "ast-dup-111",
+          title: "Run production db migration",
+          status: "pending",
+          hit_count: 3,
+          expires_at: future,
+          created_at: tOld,
+          updated_at: tNew,
+        },
+        {
+          decision_id: "tk-obl:goal-alpha-01:OBL-09",
+          source: "traceknot_obligation",
+          kind: "TRACEKNOT_OBLIGATION_APPROVAL",
+          tier: "L2",
+          repo_uid: "/repo/coord-broker",
+          repo_name: "coord-broker",
+          session_id: "sess-alpha-1111",
+          session_label: "Alpha Feature Implementation",
+          goal_id: "goal-alpha-01",
+          obligation_id: "OBL-09",
+          snapshot_id: "snap-9999",
+          title: "Approve obligation OBL-09 (raw english prefix)",
+          evidence: { obligation_summary: "UX usability sign-off" },
+          status: "pending",
+          created_at: now,
+        },
+        // 3 duplicate expired rows for same (kind, session_id, diff_tree_hash) -> should collapse to 1 with "+2 prior"
+        {
+          decision_id: "dec-exp-1",
+          source: "policy",
+          kind: "L3_MUTATION_APPROVAL",
+          tier: "L3",
+          repo_uid: "/repo/coord-broker",
+          repo_name: "coord-broker",
+          session_id: "sess-alpha-1111",
+          diff_tree_hash: "ast-expired-same",
+          title: "Older expired attempt 1",
+          status: "expired",
+          created_at: tOld,
+          resolved_at: tOld,
+        },
+        {
+          decision_id: "dec-exp-2",
+          source: "policy",
+          kind: "L3_MUTATION_APPROVAL",
+          tier: "L3",
+          repo_uid: "/repo/coord-broker",
+          repo_name: "coord-broker",
+          session_id: "sess-alpha-1111",
+          diff_tree_hash: "ast-expired-same",
+          title: "Older expired attempt 2",
+          status: "expired",
+          created_at: tMid,
+          resolved_at: tMid,
+        },
+        {
+          decision_id: "dec-exp-3",
+          source: "policy",
+          kind: "L3_MUTATION_APPROVAL",
+          tier: "L3",
+          repo_uid: "/repo/coord-broker",
+          repo_name: "coord-broker",
+          session_id: "sess-alpha-1111",
+          diff_tree_hash: "ast-expired-same",
+          title: "Latest expired attempt 3",
+          status: "expired",
+          created_at: tNew,
+          resolved_at: tNew,
+        },
+      ],
+    });
+
+    const { client } = createMockClient(() => ({ structuredContent: snap }));
+    activeController = createBoardController({ client, initialLocale: "en", pollIntervalMs: 60_000 });
+    await activeController.boot();
+
+    const bumpedCard = document.getElementById("decision-card-dec-bumped")!;
+    expect(within(bumpedCard).getByText("other-service")).toBeTruthy();
+    expect(within(bumpedCard).getByText("Alpha Feature Implementation")).toBeTruthy();
+    expect(within(bumpedCard).getByText("×3")).toBeTruthy();
+    const cd = bumpedCard.querySelector<HTMLElement>(".countdown[data-expires-at]");
+    expect(cd).toBeTruthy();
+    expect(cd?.getAttribute("data-expires-at")).toBe(future);
+
+    // Localized Traceknot obligation title uses obligation_id + obligation_summary (no raw "Approve obligation" prefix)
+    const oblCard = document.getElementById("decision-card-tk-obl:goal-alpha-01:OBL-09")!;
+    expect(within(oblCard).getByText("OBL-09 · UX usability sign-off")).toBeTruthy();
+    expect(within(oblCard).queryByText(/Approve obligation OBL-09/)).toBeNull();
+
+    // Show All collapses the 3 duplicate expired rows into 1 (the latest) with "+2 prior"
+    const user = userEvent.setup({ document: domWindow.document });
+    await user.click(within(document.getElementById("section-decisions")!).getByRole("button", { name: /All \(3\)/ }));
+
+    const queueAll = within(document.getElementById("section-decisions")!);
+    expect(queueAll.getByText("Latest expired attempt 3")).toBeTruthy();
+    expect(queueAll.queryByText("Older expired attempt 1")).toBeNull();
+    expect(queueAll.queryByText("Older expired attempt 2")).toBeNull();
+    expect(queueAll.getByText("+2 prior")).toBeTruthy();
+
+    // Verify Korean localization for hit_count and prior count
+    const langSelect = document.querySelector<HTMLSelectElement>("select.lang-select")!;
+    await user.selectOptions(langSelect, "ko");
+    const queueKo = within(document.getElementById("section-decisions")!);
+    expect(queueKo.getByText("재요청 3회")).toBeTruthy();
+    expect(queueKo.getByText("+2건 이전 이력")).toBeTruthy();
+  });
+
+  test("P2-1 Cross-Repo Blind-Spot Indicator switches to All Repos on click", async () => {
+    const snapFiltered = makeBaseSnapshot({
+      filter_repo: "/repo/coord-broker",
+      repos: ["/repo/coord-broker", "/repo/other-service"],
+      summary: {
+        active_sessions: 1,
+        total_sessions: 1,
+        conflict_pairs: 0,
+        merge_conflicts: 0,
+        open_threads: 0,
+        agreed_threads: 0,
+        active_locks: 0,
+        behind_sessions: 0,
+        pending_handoffs: 0,
+        global_pending_decisions: 4,
+        other_repos_pending_decisions: 3,
+      },
+    });
+    const snapAll = makeBaseSnapshot({
+      filter_repo: "",
+      repos: ["/repo/coord-broker", "/repo/other-service"],
+      summary: {
+        active_sessions: 2,
+        total_sessions: 2,
+        conflict_pairs: 0,
+        merge_conflicts: 0,
+        open_threads: 0,
+        agreed_threads: 0,
+        active_locks: 0,
+        behind_sessions: 0,
+        pending_handoffs: 0,
+        global_pending_decisions: 4,
+        other_repos_pending_decisions: 0,
+      },
+    });
+
+    let snapCallCount = 0;
+    const { client, calls } = createMockClient((_name, args) => {
+      snapCallCount += 1;
+      if (snapCallCount === 1 || args?.repo_root === "/repo/coord-broker") {
+        return { structuredContent: snapFiltered };
+      }
+      return { structuredContent: snapAll };
+    });
+
+    activeController = createBoardController({ client, initialLocale: "en", pollIntervalMs: 60_000 });
+    await activeController.boot();
+
+    const pill = document.getElementById("other-repos-pending-btn")!;
+    expect(pill).toBeTruthy();
+    expect(pill.textContent).toBe("Other repos +3");
+
+    const user = userEvent.setup({ document: domWindow.document });
+    await user.click(pill);
+    expect(activeController.getState().selectedRepo).toBe("");
+    expect(calls.some((c) => c.name === "coord_app_snapshot" && c.arguments?.repo_root === "")).toBe(true);
+    expect(document.getElementById("other-repos-pending-btn")).toBeNull();
+  });
+
+  test("P2-2 Destructive 2-step arming for L1 Freeze & L3 Hard Stop + Escape & outside-click disarm", async () => {
+    const snap = makeBaseSnapshot({
+      kill_switch: {
+        level: 0,
+        kill_epoch: 1,
+        safe_halt: false,
+        updated_at: new Date().toISOString(),
+      },
+    });
+    const { client, calls } = createMockClient(() => ({ structuredContent: snap }));
+    activeController = createBoardController({ client, initialLocale: "en", pollIntervalMs: 60_000 });
+    await activeController.boot();
+
+    const user = userEvent.setup({ document: domWindow.document });
+    const appEl = document.getElementById("app")!;
+
+    // 1st click on L1 Freeze arms without calling RPC
+    await user.click(within(appEl).getByRole("button", { name: "L1 Freeze" }));
+    expect(calls.some((c) => c.name === "coord_app_set_kill_switch")).toBe(false);
+    const armedFreeze = within(appEl).getByRole("button", { name: "Confirm?" });
+    expect(armedFreeze.getAttribute("data-armed")).toBe("true");
+    expect(armedFreeze.getAttribute("aria-pressed")).toBe("true");
+
+    // Escape disarms cleanly
+    await user.keyboard("{Escape}");
+    expect(within(appEl).queryByRole("button", { name: "Confirm?" })).toBeNull();
+    expect(within(appEl).getByRole("button", { name: "L1 Freeze" })).toBeTruthy();
+
+    // 1st click on L3 Hard Stop arms; clicking outside disarms
+    await user.click(within(appEl).getByRole("button", { name: "L3 Hard Stop" }));
+    expect(within(appEl).getByRole("button", { name: "Confirm?" })).toBeTruthy();
+    await user.click(document.querySelector(".brand h1")!);
+    expect(within(appEl).queryByRole("button", { name: "Confirm?" })).toBeNull();
+
+    // 1st click -> 2nd click executes L3 Hard Stop RPC
+    await user.click(within(appEl).getByRole("button", { name: "L3 Hard Stop" }));
+    expect(calls.some((c) => c.name === "coord_app_set_kill_switch")).toBe(false);
+    await user.click(within(appEl).getByRole("button", { name: "Confirm?" }));
+    expect(
+      calls.some((c) => c.name === "coord_app_set_kill_switch" && c.arguments?.level === 3),
+    ).toBe(true);
+  });
+
+  test("P2-3 Decision Queue source filter chips (>=4 pending), persistence across poll, and empty reset", async () => {
+    const snap = makeBaseSnapshot(); // has 6 pending decisions across policy, traceknot, thread
+    const { client } = createMockClient(() => ({ structuredContent: snap }));
+    activeController = createBoardController({ client, initialLocale: "en", pollIntervalMs: 60_000 });
+    await activeController.boot();
+
+    const user = userEvent.setup({ document: domWindow.document });
+    const getFilterBar = () => document.querySelector<HTMLElement>(".decision-filter-bar")!;
+    expect(getFilterBar()).toBeTruthy();
+    expect(within(getFilterBar()).getByRole("button", { name: "All (6)" })).toBeTruthy();
+    expect(within(getFilterBar()).getByRole("button", { name: "L3 Policy (3)" })).toBeTruthy();
+    expect(within(getFilterBar()).getByRole("button", { name: "Traceknot (2)" })).toBeTruthy();
+    expect(within(getFilterBar()).getByRole("button", { name: "Threads (1)" })).toBeTruthy();
+
+    // Click Traceknot filter chip -> only 2 Traceknot cards shown
+    await user.click(within(getFilterBar()).getByRole("button", { name: "Traceknot (2)" }));
+    expect(document.querySelectorAll("#section-decisions .decision-card").length).toBe(2);
+
+    // 12s poll preserves active Traceknot filter chip!
+    await activeController.pollOnce();
+    expect(document.querySelectorAll("#section-decisions .decision-card").length).toBe(2);
+    expect(
+      within(getFilterBar()).getByRole("button", { name: "Traceknot (2)" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    // Reset back to All
+    await user.click(within(getFilterBar()).getByRole("button", { name: "All (6)" }));
+    expect(document.querySelectorAll("#section-decisions .decision-card").length).toBe(6);
+  });
+
+  test("P2-4/P2-6/P2-7 Blank title fallback, duplicate repo basename disambiguation, Prune toast + locale clear, and keyboard r/j/k/Esc", async () => {
+    const now = new Date().toISOString();
+    const snap = makeBaseSnapshot({
+      repos: ["/org-a/api", "/org-b/api"],
+      sessions: [
+        {
+          session: {
+            session_id: "sess-notitle-01",
+            repo_root: "/org-a/api",
+            worktree_path: "/org-a/wt-1",
+            branch: "feat/fallback-branch",
+            title: "",
+            behind_main: 0,
+            status: "implementing",
+            summary: "Working without explicit title",
+            claimed_paths: [],
+            claimed_resources: [],
+            delegated_issues: [],
+            updated_at: now,
+            heartbeat_at: now,
+          },
+        },
+      ],
+      goals: [],
+      decisions: [
+        {
+          decision_id: "dec-dup-repo-a",
+          source: "policy",
+          kind: "L3_MUTATION_APPROVAL",
+          tier: "L3",
+          repo_uid: "/org-a/api",
+          repo_name: "api",
+          session_id: "sess-notitle-01",
+          title: "Org A deploy",
+          status: "pending",
+          created_at: now,
+        },
+        {
+          decision_id: "dec-dup-repo-b",
+          source: "policy",
+          kind: "L3_MUTATION_APPROVAL",
+          tier: "L3",
+          repo_uid: "/org-b/api",
+          repo_name: "api",
+          session_id: "sess-notitle-01",
+          title: "Org B deploy",
+          status: "pending",
+          created_at: now,
+        },
+      ],
+    });
+
+    const { client, calls } = createMockClient(() => ({ structuredContent: snap }));
+    activeController = createBoardController({ client, initialLocale: "en", pollIntervalMs: 60_000 });
+    await activeController.boot();
+
+    const user = userEvent.setup({ document: domWindow.document });
+
+    // P2-4: Blank session title falls back to branch and is clickable
+    const sessCard = document.querySelector<HTMLElement>('[data-session-id="sess-notitle-01"]')!;
+    const titleBtn = sessCard.querySelector<HTMLButtonElement>(".session-title-btn")!;
+    expect(titleBtn).toBeTruthy();
+    expect(titleBtn.textContent).toBe("feat/fallback-branch");
+
+    // P2-6: Duplicate repo basenames disambiguated as parent/base in #repo-select and .repo-badge
+    const repoSel = document.getElementById("repo-select") as HTMLSelectElement;
+    expect(Array.from(repoSel.options).map((o) => o.textContent)).toEqual(["All Repos", "org-a/api", "org-b/api"]);
+    expect(within(document.getElementById("decision-card-dec-dup-repo-a")!).getByText("org-a/api")).toBeTruthy();
+    expect(within(document.getElementById("decision-card-dec-dup-repo-b")!).getByText("org-b/api")).toBeTruthy();
+
+    // P2-6: Prune shows completion toast, and switching locale via #lang-select clears active toast immediately
+    await user.click(within(document.getElementById("app")!).getByRole("button", { name: "Prune" }));
+    const toast = document.getElementById("coord-toast")!;
+    expect(toast.textContent).toBe("Stale sessions pruned");
+    expect(toast.classList.contains("show")).toBe(true);
+
+    const langSel = document.getElementById("lang-select") as HTMLSelectElement;
+    await user.selectOptions(langSel, "ko");
+    expect(toast.classList.contains("show")).toBe(false);
+    expect(toast.textContent).toBe("");
+
+    // P2-7: Keyboard shortcuts r (refresh), j/k (card navigation), Esc (clear focus)
+    calls.length = 0;
+    await user.keyboard("r");
+    expect(calls.some((c) => c.name === "coord_app_snapshot")).toBe(true);
+
+    await user.keyboard("j");
+    expect(document.getElementById("decision-card-dec-dup-repo-a")!.classList.contains("kb-focused")).toBe(true);
+    await user.keyboard("j");
+    expect(document.getElementById("decision-card-dec-dup-repo-b")!.classList.contains("kb-focused")).toBe(true);
+    await user.keyboard("k");
+    expect(document.getElementById("decision-card-dec-dup-repo-a")!.classList.contains("kb-focused")).toBe(true);
+    await user.keyboard("{Escape}");
+    expect(document.getElementById("decision-card-dec-dup-repo-a")!.classList.contains("kb-focused")).toBe(false);
+
+    // Footer shortcut hint present
+    expect(document.querySelector(".board-footer")?.textContent).toContain("r ");
   });
 });
