@@ -449,6 +449,12 @@ interface TimelineState {
   raw: unknown;
   index: number;
 }
+export interface WakeupSummary {
+  event_id?: string;
+  status: string;
+  skip_reason?: string;
+  error?: string;
+}
 export interface BoardSnapshot {
   generated_at: string;
   filter_repo?: string;
@@ -470,6 +476,7 @@ export interface BoardSnapshot {
   invariants?: InvariantRecord[];
   healing_jobs?: HealingJob[];
   goals?: GoalBoardSummary[];
+  last_action_wakeup?: WakeupSummary;
 }
 
 export interface ToolCallResult {
@@ -491,7 +498,7 @@ export interface CoordClient {
 }
 
 function createDefaultClient(): CoordClient {
-  const realApp = new App({ name: "Coord Broker", version: "0.3.1" }, {});
+  const realApp = new App({ name: "Coord Broker", version: "0.3.2" }, {});
   return {
     connect: () => realApp.connect(),
     getHostContext: () => realApp.getHostContext(),
@@ -677,6 +684,24 @@ function classifyDecisionFilter(d: BoardDecisionCard): Exclude<DecisionFilter, "
   }
   return "policy";
 }
+function formatActionToastWithWakeup(
+  baseToast: string,
+  wakeup: WakeupSummary | undefined,
+  msg: Messages,
+): string {
+  if (!wakeup) return baseToast;
+  if (wakeup.status === "sent" || wakeup.status === "queued" || wakeup.status === "pending") {
+    return baseToast ? `${baseToast} · ${msg.wakeupTriggered}` : msg.wakeupTriggered;
+  }
+  if (wakeup.status === "skipped" && wakeup.skip_reason === "more_approvals_pending") {
+    return msg.wakeupMoreApprovalsPending;
+  }
+  if (wakeup.status === "skipped" && wakeup.skip_reason === "recipient_already_running") {
+    return baseToast ? `${baseToast} · ${msg.wakeupAlreadyRunning}` : msg.wakeupAlreadyRunning;
+  }
+  return baseToast;
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
@@ -1230,7 +1255,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
   async function callMutationTool(
     toolName: string,
     args: Record<string, unknown>,
-    opts?: { toast?: string; refreshDrawer?: boolean },
+    opts?: { toast?: string; refreshDrawer?: boolean; wakeupToast?: boolean },
   ): Promise<boolean> {
     mutationSeq += 1;
     pollSeq += 1;
@@ -1251,7 +1276,10 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         }
         lastError = "";
         ok = true;
-        if (opts?.toast) showToast(opts.toast);
+        const msgText = opts?.wakeupToast
+          ? formatActionToastWithWakeup(opts.toast ?? "", next?.last_action_wakeup, t())
+          : opts?.toast ?? "";
+        if (msgText) showToast(msgText);
       }
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
@@ -1608,7 +1636,8 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         if (openInlineFormKey === noteKey) openInlineFormKey = "";
         if (drawerInlineFormKey === noteKey) drawerInlineFormKey = "";
         lastError = "";
-        showToast(t().decResolvedToast(t().decStatusLabels[verdict] ?? verdict));
+        const baseMsg = t().decResolvedToast(t().decStatusLabels[verdict] ?? verdict);
+        showToast(formatActionToastWithWakeup(baseMsg, next?.last_action_wakeup, t()));
         if (drawerSessionId) void fetchSessionDetail(drawerSessionId, drawerGoalId, { silent: true });
       }
     } catch (err) {
@@ -1669,7 +1698,8 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         drawerInlineFormKey = "";
         lastError = "";
         ok = true;
-        showToast(t().drawerOblApprovedToast(params.obligationId));
+        const baseMsg = t().drawerOblApprovedToast(params.obligationId);
+        showToast(formatActionToastWithWakeup(baseMsg, next?.last_action_wakeup, t()));
         if (drawerSessionId) void fetchSessionDetail(drawerSessionId, drawerGoalId, { silent: true });
       }
     } catch (err) {
@@ -1733,7 +1763,8 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         drawerInlineFormKey = "";
         lastError = "";
         ok = true;
-        showToast(t().drawerRiskAcceptedToast(params.targetId));
+        const baseMsg = t().drawerRiskAcceptedToast(params.targetId);
+        showToast(formatActionToastWithWakeup(baseMsg, next?.last_action_wakeup, t()));
         if (drawerSessionId) void fetchSessionDetail(drawerSessionId, drawerGoalId, { silent: true });
       }
     } catch (err) {
@@ -1829,7 +1860,8 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         }
         if (draftKey) drafts.delete(draftKey);
         lastError = "";
-        showToast(t().threadResolvedToast(t().threadLabels[resolution] ?? resolution));
+        const baseMsg = t().threadResolvedToast(t().threadLabels[resolution] ?? resolution);
+        showToast(formatActionToastWithWakeup(baseMsg, next?.last_action_wakeup, t()));
         if (drawerSessionId) void fetchSessionDetail(drawerSessionId, drawerGoalId, { silent: true });
       }
     } catch (err) {
@@ -2842,12 +2874,16 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
             if (!reason) return;
             drawerInlineFormKey = "";
             drafts.delete(reasonKey);
-            void callMutationTool("coord_app_unlock_goal", {
-              goal_id: g.goal_id,
-              reason,
-              repo_root: selectedRepo,
-              include_done: includeDone,
-            });
+            void callMutationTool(
+              "coord_app_unlock_goal",
+              {
+                goal_id: g.goal_id,
+                reason,
+                repo_root: selectedRepo,
+                include_done: includeDone,
+              },
+              { toast: msg.goalUnlockedToast(shortID(g.goal_id)), wakeupToast: true },
+            );
           });
           gCard.appendChild(form);
         }
@@ -4502,12 +4538,16 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
             if (!reason) return;
             openInlineFormKey = "";
             drafts.delete(reasonKey);
-            void callMutationTool("coord_app_unlock_goal", {
-              goal_id: g.goal_id,
-              reason,
-              repo_root: selectedRepo,
-              include_done: includeDone,
-            });
+            void callMutationTool(
+              "coord_app_unlock_goal",
+              {
+                goal_id: g.goal_id,
+                reason,
+                repo_root: selectedRepo,
+                include_done: includeDone,
+              },
+              { toast: msg.goalUnlockedToast(shortID(g.goal_id)), wakeupToast: true },
+            );
           });
           form.appendChild(input);
           form.appendChild(confirmBtn);

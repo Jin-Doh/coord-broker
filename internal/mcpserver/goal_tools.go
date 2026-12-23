@@ -10,18 +10,20 @@ import (
 	"github.com/Jin-Doh/coord-broker/internal/daemon"
 	"github.com/Jin-Doh/coord-broker/internal/reconcile"
 	"github.com/Jin-Doh/coord-broker/internal/traceknot"
+	"github.com/Jin-Doh/coord-broker/internal/wakeup"
 )
 
 type goalLockArgs struct {
-	GoalID      string                 `json:"goal_id"`
-	SessionID   string                 `json:"session_id"`
-	RepoRoot    string                 `json:"repo_root"`
-	Worktree    string                 `json:"worktree_path"`
-	Branch      string                 `json:"branch"`
-	Summary     string                 `json:"summary"`
-	Assurance   string                 `json:"assurance"`
-	Basis       []traceknot.BasisItem  `json:"basis"`
-	Obligations []traceknot.Obligation `json:"obligations"`
+	GoalID         string                 `json:"goal_id"`
+	SessionID      string                 `json:"session_id"`
+	RepoRoot       string                 `json:"repo_root"`
+	Worktree       string                 `json:"worktree_path"`
+	Branch         string                 `json:"branch"`
+	Summary        string                 `json:"summary"`
+	Assurance      string                 `json:"assurance"`
+	AutoFinalAudit *bool                  `json:"auto_final_audit,omitempty"`
+	Basis          []traceknot.BasisItem  `json:"basis"`
+	Obligations    []traceknot.Obligation `json:"obligations"`
 }
 
 type goalAddObligationArgs struct {
@@ -160,18 +162,28 @@ func (s *server) toolGoalLock(ctx context.Context, args goalLockArgs) callToolRe
 			}
 		}
 	}
+	assurance := strings.TrimSpace(args.Assurance)
+	autoFinalAudit := true
+	if args.AutoFinalAudit != nil {
+		autoFinalAudit = *args.AutoFinalAudit
+	}
+	if strings.EqualFold(assurance, traceknot.AssuranceRelease) {
+		autoFinalAudit = true
+	}
+
 	// Default obligations to mandatory=true unless explicitly set? Keep explicit struct bool,
 	// or if caller omitted mandatory on all items, fail closed via NormalizeAndValidateGoal.
 	g, err := traceknot.LockGoal(ctx, s.store, traceknot.GoalContract{
-		GoalID:       strings.TrimSpace(args.GoalID),
-		SessionID:    strings.TrimSpace(args.SessionID),
-		RepoRoot:     repoRoot,
-		WorktreePath: worktreePath,
-		Branch:       branch,
-		Summary:      strings.TrimSpace(args.Summary),
-		Assurance:    strings.TrimSpace(args.Assurance),
-		Basis:        args.Basis,
-		Obligations:  args.Obligations,
+		GoalID:         strings.TrimSpace(args.GoalID),
+		SessionID:      strings.TrimSpace(args.SessionID),
+		RepoRoot:       repoRoot,
+		WorktreePath:   worktreePath,
+		Branch:         branch,
+		Summary:        strings.TrimSpace(args.Summary),
+		Assurance:      assurance,
+		AutoFinalAudit: autoFinalAudit,
+		Basis:          args.Basis,
+		Obligations:    args.Obligations,
 	})
 	if err != nil {
 		return errResult(fmt.Errorf("lock goal failed: %w", err))
@@ -366,6 +378,21 @@ func (s *server) toolGoalRecordDefect(ctx context.Context, args goalRecordDefect
 	return jsonResult(def)
 }
 
+func (s *server) isGoalStillAwaitingApproval(ctx context.Context, goal *traceknot.GoalContract, run *traceknot.VerificationRun) bool {
+	if run == nil {
+		return false
+	}
+	if goal == nil {
+		g, err := traceknot.GetGoalByID(ctx, s.store, run.GoalID)
+		if err != nil || g == nil {
+			return false
+		}
+		goal = g
+	}
+	awaiting, _ := traceknot.ComputeAwaitingApproval(*goal, run.Outcomes, len(run.OpenDefectIDs), run.WorktreeClean)
+	return awaiting
+}
+
 func (s *server) toolAppUnlockGoal(ctx context.Context, args appUnlockGoalArgs) callToolResult {
 	if strings.TrimSpace(args.GoalID) == "" {
 		return errResult(errors.New("goal_id is required"))
@@ -378,16 +405,22 @@ func (s *server) toolAppUnlockGoal(ctx context.Context, args appUnlockGoalArgs) 
 	if err != nil {
 		return errResult(fmt.Errorf("unlock goal failed: %w", err))
 	}
-	s.enqueueControlRoomInjection(
-		ctx,
-		g.SessionID,
-		fmt.Sprintf("[CONTROL ROOM] Goal %s was unlocked by operator: %s", g.GoalID, reason),
-	)
+	body := fmt.Sprintf("[CONTROL ROOM] Goal %s was unlocked by operator: %s", g.GoalID, reason)
+	s.enqueueControlRoomInjection(ctx, g.SessionID, body)
+	wk := s.triggerControlRoomWakeup(ctx, wakeup.ControlRoomRequest{
+		EventKey:         fmt.Sprintf("unlock:%s:%d", g.GoalID, time.Now().UTC().UnixNano()),
+		RepoRoot:         g.RepoRoot,
+		RecipientSession: g.SessionID,
+		Action:           "unlock_goal",
+		Title:            "[Control Room] Goal unlocked",
+		Message:          body,
+	})
 	s.invalidateInspectCache()
 	snap, err := s.buildBoardSnapshot(ctx, args.RepoRoot, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
+	snap.LastActionWakeup = wk
 	return boardResult(snap)
 }
 
@@ -412,13 +445,18 @@ func (s *server) toolAppAcceptRisk(ctx context.Context, args appAcceptRiskArgs) 
 	if err != nil {
 		return errResult(fmt.Errorf("accept risk failed: %w", err))
 	}
+	goal, _ := traceknot.GetGoalByID(ctx, s.store, goalID)
 	sessionID := ""
+	repoRoot := strings.TrimSpace(args.RepoRoot)
 	if run != nil {
 		sessionID = strings.TrimSpace(run.SessionID)
 	}
-	if sessionID == "" {
-		if g, gErr := traceknot.GetGoalByID(ctx, s.store, goalID); gErr == nil && g != nil {
-			sessionID = strings.TrimSpace(g.SessionID)
+	if goal != nil {
+		if sessionID == "" {
+			sessionID = strings.TrimSpace(goal.SessionID)
+		}
+		if repoRoot == "" {
+			repoRoot = strings.TrimSpace(goal.RepoRoot)
 		}
 	}
 	msg := fmt.Sprintf(
@@ -433,11 +471,30 @@ func (s *server) toolAppAcceptRisk(ctx context.Context, args appAcceptRiskArgs) 
 		)
 	}
 	s.enqueueControlRoomInjection(ctx, sessionID, msg)
+	var wk *wakeup.Summary
+	if sessionID != "" {
+		if run != nil && s.isGoalStillAwaitingApproval(ctx, goal, run) {
+			wk = &wakeup.Summary{
+				Status:     wakeup.StatusSkipped,
+				SkipReason: "more_approvals_pending",
+			}
+		} else {
+			wk = s.triggerControlRoomWakeup(ctx, wakeup.ControlRoomRequest{
+				EventKey:         fmt.Sprintf("risk:%s:%s:%s", goalID, targetID, acc.AcceptanceID),
+				RepoRoot:         repoRoot,
+				RecipientSession: sessionID,
+				Action:           "accept_risk",
+				Title:            "[Control Room] Risk accepted",
+				Message:          msg + " Please continue.",
+			})
+		}
+	}
 	s.invalidateInspectCache()
 	snap, err := s.buildBoardSnapshot(ctx, args.RepoRoot, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
+	snap.LastActionWakeup = wk
 	return boardResult(snap)
 }
 
@@ -460,26 +517,51 @@ func (s *server) toolAppApproveObligation(ctx context.Context, args appApproveOb
 	if err != nil {
 		return errResult(fmt.Errorf("approve obligation failed: %w", err))
 	}
+	goal, _ := traceknot.GetGoalByID(ctx, s.store, goalID)
 	sessionID := strings.TrimSpace(res.Run.SessionID)
-	if sessionID == "" {
-		if g, gErr := traceknot.GetGoalByID(ctx, s.store, goalID); gErr == nil && g != nil {
-			sessionID = strings.TrimSpace(g.SessionID)
+	repoRoot := strings.TrimSpace(args.RepoRoot)
+	if goal != nil {
+		if sessionID == "" {
+			sessionID = strings.TrimSpace(goal.SessionID)
+		}
+		if repoRoot == "" {
+			repoRoot = strings.TrimSpace(goal.RepoRoot)
 		}
 	}
-	s.enqueueControlRoomInjection(
-		ctx,
-		sessionID,
-		fmt.Sprintf(
-			"[CONTROL ROOM] Operator approved obligation %s on goal %s (snapshot=%s). Updated QA verdict: %s (%d/%d mandatory passed, open_defects=%d).",
-			obID, goalID, res.Evidence.SnapshotID,
-			res.Run.QAVerdict, res.Run.Summary.Passed, res.Run.Summary.Mandatory, len(res.Run.OpenDefectIDs),
-		),
+	body := fmt.Sprintf(
+		"[CONTROL ROOM] Operator approved obligation %s on goal %s (snapshot=%s). Updated QA verdict: %s (%d/%d mandatory passed, open_defects=%d).",
+		obID, goalID, res.Evidence.SnapshotID,
+		res.Run.QAVerdict, res.Run.Summary.Passed, res.Run.Summary.Mandatory, len(res.Run.OpenDefectIDs),
 	)
+	s.enqueueControlRoomInjection(ctx, sessionID, body)
+	var wk *wakeup.Summary
+	if sessionID != "" {
+		if s.isGoalStillAwaitingApproval(ctx, goal, &res.Run) {
+			wk = &wakeup.Summary{
+				Status:     wakeup.StatusSkipped,
+				SkipReason: "more_approvals_pending",
+			}
+		} else {
+			shortSnap12 := res.Evidence.SnapshotID
+			if len(shortSnap12) > 12 {
+				shortSnap12 = shortSnap12[:12]
+			}
+			wk = s.triggerControlRoomWakeup(ctx, wakeup.ControlRoomRequest{
+				EventKey:         fmt.Sprintf("obl:%s:%s:%s", goalID, obID, shortSnap12),
+				RepoRoot:         repoRoot,
+				RecipientSession: sessionID,
+				Action:           "approve_obligation",
+				Title:            "[Control Room] Approvals complete",
+				Message:          body + " Please continue.",
+			})
+		}
+	}
 	s.invalidateInspectCache()
 	snap, err := s.buildBoardSnapshot(ctx, args.RepoRoot, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
+	snap.LastActionWakeup = wk
 	return boardResult(snap)
 }
 
@@ -517,7 +599,8 @@ func (s *server) toolAppStartVerify(ctx context.Context, args appStartVerifyArgs
 	}
 
 	sessionID := strings.TrimSpace(goal.SessionID)
-	go func(gid, sid, worktree string) {
+	goalRepoRoot := strings.TrimSpace(goal.RepoRoot)
+	go func(gid, sid, repoRoot, worktree string) {
 		defer s.finishVerify(gid)
 		vctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
@@ -538,7 +621,31 @@ func (s *server) toolAppStartVerify(ctx context.Context, args appStartVerifyArgs
 		if _, injErr := daemon.EnqueueInjection(vctx, s.store, sid, "control-room", "urgent", body); injErr != nil {
 			s.logger.Printf("enqueue async verify injection for %s failed: %v", sid, injErr)
 		}
-	}(goalID, sessionID, wt)
+		shouldWake := vErr != nil
+		runID := "err"
+		if vErr == nil {
+			runID = run.RunID
+			if runID == "" {
+				runID = fmt.Sprintf("%d", time.Now().UTC().UnixNano())
+			}
+			if !s.isGoalStillAwaitingApproval(vctx, nil, &run) &&
+				(run.QAVerdict == traceknot.VerdictPass ||
+					run.QAVerdict == traceknot.VerdictPassWithAcceptedRisk ||
+					run.QAVerdict == traceknot.VerdictFail) {
+				shouldWake = true
+			}
+		}
+		if shouldWake {
+			_ = s.triggerControlRoomWakeup(vctx, wakeup.ControlRoomRequest{
+				EventKey:         fmt.Sprintf("verify:%s:%s", gid, runID),
+				RepoRoot:         repoRoot,
+				RecipientSession: sid,
+				Action:           "verify_finished",
+				Title:            "[Control Room] Verification finished",
+				Message:          body,
+			})
+		}
+	}(goalID, sessionID, goalRepoRoot, wt)
 
 	return appJSONResult(appStartVerifyOutput{
 		Started:        true,
@@ -560,8 +667,9 @@ func goalToolDefinitions() []toolDef {
 					"repo_root":     {Type: "string", Description: "Git repository root path."},
 					"worktree_path": {Type: "string", Description: "Optional worktree path used to resolve repo/branch."},
 					"branch":        {Type: "string", Description: "Optional git branch."},
-					"summary":       {Type: "string", Description: "Concise statement of the session's immutable goal."},
-					"assurance":     {Type: "string", Description: "Verification assurance level: local | release (default local)."},
+					"summary":          {Type: "string", Description: "Concise statement of the session's immutable goal."},
+					"assurance":        {Type: "string", Description: "Verification assurance level: local | release (default local)."},
+					"auto_final_audit": {Type: "boolean", Description: "Automatically inject final hardcoding/hygiene audit obligation (default true; always enforced true under release assurance)."},
 					"basis": {
 						Type:        "array",
 						Description: "Test basis items: [{id, kind, origin, text, source?}].",

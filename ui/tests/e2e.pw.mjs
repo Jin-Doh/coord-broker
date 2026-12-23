@@ -559,11 +559,23 @@ function buildHostHarnessHtml() {
       }
       if (name === "coord_app_approve_obligation") {
         state.oblApproved = true;
-        return { content: [{ type: "text", text: "ok" }], structuredContent: buildSnapshot() };
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ...buildSnapshot(),
+            last_action_wakeup: { event_id: "wk-e2e-1", status: "queued" },
+          },
+        };
       }
       if (name === "coord_app_accept_risk") {
         state.riskAccepted = true;
-        return { content: [{ type: "text", text: "ok" }], structuredContent: buildSnapshot() };
+        return {
+          content: [{ type: "text", text: "ok" }],
+          structuredContent: {
+            ...buildSnapshot(),
+            last_action_wakeup: { status: "skipped", skip_reason: "more_approvals_pending" },
+          },
+        };
       }
       if (name === "coord_app_waive_conflict") {
         state.waivers = [

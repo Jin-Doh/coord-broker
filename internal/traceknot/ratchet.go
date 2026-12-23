@@ -175,6 +175,9 @@ func NormalizeAndValidateGoal(g *GoalContract) error {
 				return fmt.Errorf("obligation %q: %w", ob.ID, err)
 			}
 		}
+		if err := validateReservedAutoAuditObligation(*ob, g.Assurance); err != nil {
+			return err
+		}
 		if ob.Mandatory {
 			mandatoryCount++
 		}
@@ -692,4 +695,139 @@ func MergeRatchetAdditions(existing GoalContract, addedBasis []BasisItem, addedO
 		return GoalContract{}, err
 	}
 	return next, nil
+}
+
+func autoFinalAuditBasis() BasisItem {
+	return BasisItem{
+		ID:     BasisIDAutoFinalAudit,
+		Kind:   "policy",
+		Origin: "derived",
+		Text:   "Final post-implementation diff-scoped hardcoding/hygiene and adversarial Zero-Trust QA gate before delivery.",
+	}
+}
+
+func autoHardcodingAuditObligation(assurance string) Obligation {
+	return Obligation{
+		ID:              OblIDAutoHardcodingAudit,
+		BasisIDs:        []string{BasisIDAutoFinalAudit},
+		Summary:         "Final diff-scoped hardcoding, secret, bypass & XSS hygiene audit (coord-broker audit)",
+		ExpectedResult:  "coord-broker audit --json passes with zero hardcoding, secret, bypass, or XSS errors",
+		RiskLevel:       RiskR2,
+		Mandatory:       true,
+		ExecKind:        ExecKindCommand,
+		MinIndependence: IndSeparateContext,
+		Executable:      "coord-broker",
+		Argv:            []string{"audit", "--json"},
+		TimeoutSeconds:  60,
+		RequireCleanWT:  assurance == AssuranceRelease,
+	}
+}
+
+func autoAdversarialZTQAObligation() Obligation {
+	return Obligation{
+		ID:              OblIDAutoAdversarialZTQA,
+		BasisIDs:        []string{BasisIDAutoFinalAudit},
+		Summary:         "Final post-implementation hardcoding & adversarial Zero-Trust QA audit bound to final snapshot",
+		ExpectedResult:  "Independent adversarial Zero-Trust QA review confirms zero P0/P1 defects on final clean snapshot",
+		RiskLevel:       RiskR3,
+		Mandatory:       true,
+		ExecKind:        ExecKindReview,
+		MinIndependence: IndIndependentProduce,
+		TimeoutSeconds:  120,
+		RequireCleanWT:  true,
+	}
+}
+
+func hasBasisID(basis []BasisItem, id string) bool {
+	for _, b := range basis {
+		if strings.TrimSpace(b.ID) == id {
+			return true
+		}
+	}
+	return false
+}
+
+func hasObligationID(obs []Obligation, id string) bool {
+	for _, ob := range obs {
+		if strings.TrimSpace(ob.ID) == id {
+			return true
+		}
+	}
+	return false
+}
+
+// validateReservedAutoAuditObligation prevents callers from smuggling weakened or fake
+// obligations under the reserved built-in auto-final-audit obligation IDs.
+func validateReservedAutoAuditObligation(ob Obligation, assurance string) error {
+	switch strings.TrimSpace(ob.ID) {
+	case OblIDAutoHardcodingAudit:
+		if !ob.Mandatory {
+			return fmt.Errorf("%w: built-in obligation %q must be mandatory", ErrRatchetViolation, ob.ID)
+		}
+		if ob.ExecKind != ExecKindCommand {
+			return fmt.Errorf("%w: built-in obligation %q must have exec_kind=%q", ErrRatchetViolation, ob.ID, ExecKindCommand)
+		}
+		if strings.ToLower(filepath.Base(strings.TrimSpace(ob.Executable))) != "coord-broker" ||
+			len(ob.Argv) == 0 || strings.TrimSpace(ob.Argv[0]) != "audit" {
+			return fmt.Errorf("%w: built-in obligation %q must execute 'coord-broker audit'", ErrRatchetViolation, ob.ID)
+		}
+		if IndependenceRank(ob.MinIndependence) < IndependenceRank(IndSeparateContext) {
+			return fmt.Errorf("%w: built-in obligation %q requires min_independence >= %q", ErrRatchetViolation, ob.ID, IndSeparateContext)
+		}
+		if assurance == AssuranceRelease && !ob.RequireCleanWT {
+			return fmt.Errorf("%w: built-in obligation %q requires require_clean_wt=true under release assurance", ErrRatchetViolation, ob.ID)
+		}
+	case OblIDAutoAdversarialZTQA:
+		if !ob.Mandatory {
+			return fmt.Errorf("%w: built-in obligation %q must be mandatory", ErrRatchetViolation, ob.ID)
+		}
+		if ob.ExecKind != ExecKindReview {
+			return fmt.Errorf("%w: built-in obligation %q must have exec_kind=%q", ErrRatchetViolation, ob.ID, ExecKindReview)
+		}
+		if IndependenceRank(ob.MinIndependence) < IndependenceRank(IndIndependentProduce) {
+			return fmt.Errorf("%w: built-in obligation %q requires min_independence >= %q", ErrRatchetViolation, ob.ID, IndIndependentProduce)
+		}
+		if !ob.RequireCleanWT {
+			return fmt.Errorf("%w: built-in obligation %q requires require_clean_wt=true", ErrRatchetViolation, ob.ID)
+		}
+	}
+	return nil
+}
+
+func upsertBasisByID(basis []BasisItem, item BasisItem) []BasisItem {
+	for i := range basis {
+		if strings.TrimSpace(basis[i].ID) == item.ID {
+			basis[i] = item
+			return basis
+		}
+	}
+	return append(basis, item)
+}
+
+func upsertObligationByID(obs []Obligation, item Obligation) []Obligation {
+	for i := range obs {
+		if strings.TrimSpace(obs[i].ID) == item.ID {
+			obs[i] = item
+			return obs
+		}
+	}
+	return append(obs, item)
+}
+
+// ApplyAutoFinalAudit idempotently enforces the canonical built-in diff-scoped hardcoding/hygiene
+// audit obligation (and, for release assurance, the final adversarial Zero-Trust QA review
+// obligation), overwriting any caller-supplied entry with the same reserved ID.
+func ApplyAutoFinalAudit(g *GoalContract) {
+	if g == nil {
+		return
+	}
+	assurance := strings.ToLower(strings.TrimSpace(g.Assurance))
+	if assurance == "" {
+		assurance = AssuranceLocal
+	}
+	g.Basis = upsertBasisByID(g.Basis, autoFinalAuditBasis())
+	g.Obligations = upsertObligationByID(g.Obligations, autoHardcodingAuditObligation(assurance))
+	if assurance == AssuranceRelease {
+		g.Obligations = upsertObligationByID(g.Obligations, autoAdversarialZTQAObligation())
+	}
 }

@@ -1679,4 +1679,69 @@ describe("Coord Broker Control Room UI", () => {
     // Footer shortcut hint present
     expect(document.querySelector(".board-footer")?.textContent).toContain("r ");
   });
+
+  test("v0.3.2 last_action_wakeup toast feedback for queued/sent, more_approvals_pending, and recipient_already_running", async () => {
+    const snap = makeBaseSnapshot();
+    const detail = makeSessionDetail(snap);
+    let nextWakeup: { status: string; skip_reason?: string } | undefined;
+
+    const { client } = createMockClient((name) => {
+      if (name === "coord_app_session_detail") return { structuredContent: detail };
+      if (
+        name === "coord_app_resolve_decision" ||
+        name === "coord_app_approve_obligation" ||
+        name === "coord_app_accept_risk" ||
+        name === "coord_app_unlock_goal" ||
+        name === "coord_app_resolve_thread"
+      ) {
+        return {
+          structuredContent: {
+            ...snap,
+            last_action_wakeup: nextWakeup,
+          },
+        };
+      }
+      return { structuredContent: snap };
+    });
+
+    activeController = createBoardController({ client, initialLocale: "en", pollIntervalMs: 60_000 });
+    await activeController.boot();
+    const user = userEvent.setup({ document: domWindow.document });
+
+    // 1. status: "queued" -> appends "Session wakeup triggered"
+    nextWakeup = { status: "queued" };
+    await user.click(within(document.getElementById("decision-card-dec-l3-open")!).getByRole("button", { name: "Approve" }));
+    expect(document.getElementById("coord-toast")?.textContent).toContain("Session wakeup triggered");
+
+    // 2. status: "skipped", skip_reason: "more_approvals_pending"
+    nextWakeup = { status: "skipped", skip_reason: "more_approvals_pending" };
+    const oblCard = document.getElementById("decision-card-tk-obl:goal-alpha-01:OBL-02")!;
+    await user.click(within(oblCard).getByRole("button", { name: "Approve Obligation" }));
+    const oblCardOpen = document.getElementById("decision-card-tk-obl:goal-alpha-01:OBL-02")!;
+    await user.click(within(oblCardOpen).getByRole("button", { name: "Confirm Approval" }));
+    expect(document.getElementById("coord-toast")?.textContent).toBe(
+      "Approved — waiting for remaining approvals before waking session",
+    );
+
+    // 3. status: "skipped", skip_reason: "recipient_already_running"
+    nextWakeup = { status: "skipped", skip_reason: "recipient_already_running" };
+    const thrCard = document.getElementById("decision-card-thr-dec:thr-esc-001")!;
+    await user.click(within(thrCard).getByRole("button", { name: "Force Agree" }));
+    expect(document.getElementById("coord-toast")?.textContent).toContain(
+      "Session is already running (urgent notice injected)",
+    );
+
+    // 4. Korean localization for "sent" wakeup on unlock_goal
+    const langSel = document.getElementById("lang-select") as HTMLSelectElement;
+    await user.selectOptions(langSel, "ko");
+    nextWakeup = { status: "sent" };
+    const alphaCard = document.querySelector<HTMLElement>('[data-session-id="sess-alpha-1111"]')!;
+    await user.click(within(alphaCard).getByRole("button", { name: "상세" }));
+    const dialog = await within(document.body).findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "목표 잠금 해제" }));
+    const liveDialog = within(document.body).getByRole("dialog");
+    await user.type(within(liveDialog).getByLabelText("운영자 잠금 해제 사유 필수 입력…"), "긴급 해제");
+    await user.click(within(liveDialog).getByRole("button", { name: "잠금 해제 확인" }));
+    expect(document.getElementById("coord-toast")?.textContent).toContain("세션 자동 깨움 요청됨");
+  });
 });

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -907,5 +908,353 @@ func TestAwaitingApprovalDerivationGateAndBoard(t *testing.T) {
 	}
 	if ok, ids := ComputeAwaitingApproval(cleanWTGoal, []ObligationOutcome{{ObligationID: "APP-CLEAN", Mandatory: true, Outcome: VerdictIncomplete}}, 0, false); ok || len(ids) != 0 {
 		t.Fatalf("RequireCleanWT=true approval on dirty wt must NOT be AwaitingApproval, got (%v, %v)", ok, ids)
+	}
+}
+
+func TestAutoFinalAuditInjectionUpgradeAndInProcessExecution(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempGitRepo(t)
+
+	// 1. ValidateCommandNotTrivial accepts coord-broker audit --json.
+	if err := ValidateCommandNotTrivial("coord-broker", []string{"audit", "--json"}); err != nil {
+		t.Fatalf("expected coord-broker audit --json valid, got %v", err)
+	}
+
+	// 2. LockGoal with AutoFinalAudit=true and assurance=local injects B-AUTO-FINAL-AUDIT + OBL-AUTO-HARDCODING-AUDIT only.
+	localGoal, err := LockGoal(ctx, st, GoalContract{
+		SessionID:      "sess-auto-local",
+		RepoRoot:       repo,
+		WorktreePath:   repo,
+		Branch:         "main",
+		Summary:        "Local goal with auto final audit",
+		Assurance:      AssuranceLocal,
+		AutoFinalAudit: true,
+		Basis:          []BasisItem{{ID: "B1", Kind: "requirement", Origin: "explicit", Text: "main.go valid"}},
+		Obligations: []Obligation{
+			{
+				ID: "OBL-01", BasisIDs: []string{"B1"}, Summary: "grep main", ExpectedResult: "exits 0",
+				RiskLevel: RiskR1, Mandatory: true, ExecKind: ExecKindCommand,
+				MinIndependence: IndSeparateContext, Executable: "grep", Argv: []string{"-q", "func main", "main.go"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal local: %v", err)
+	}
+	if !hasBasisID(localGoal.Basis, BasisIDAutoFinalAudit) {
+		t.Fatalf("expected %s basis injected", BasisIDAutoFinalAudit)
+	}
+	if !hasObligationID(localGoal.Obligations, OblIDAutoHardcodingAudit) {
+		t.Fatalf("expected %s obligation injected", OblIDAutoHardcodingAudit)
+	}
+	if hasObligationID(localGoal.Obligations, OblIDAutoAdversarialZTQA) {
+		t.Fatalf("did not expect %s under local assurance", OblIDAutoAdversarialZTQA)
+	}
+
+	// Idempotency check on ApplyAutoFinalAudit.
+	beforeBasis := len(localGoal.Basis)
+	beforeObs := len(localGoal.Obligations)
+	ApplyAutoFinalAudit(&localGoal)
+	if len(localGoal.Basis) != beforeBasis || len(localGoal.Obligations) != beforeObs {
+		t.Fatalf("ApplyAutoFinalAudit not idempotent: basis %d->%d obs %d->%d",
+			beforeBasis, len(localGoal.Basis), beforeObs, len(localGoal.Obligations))
+	}
+
+	// 3. RunVerification executes OBL-AUTO-HARDCODING-AUDIT in-process (zero $PATH dependency for coord-broker).
+	runClean, err := RunVerification(ctx, st, localGoal.GoalID, repo, EvaluateRunOptions{})
+	if err != nil {
+		t.Fatalf("RunVerification clean: %v", err)
+	}
+	if runClean.QAVerdict != VerdictPass {
+		t.Fatalf("expected clean repo PASS, got %s (%s) outcomes=%+v", runClean.QAVerdict, runClean.Rationale, runClean.Outcomes)
+	}
+
+	// Introduce a hardcoded secret + personal path (built dynamically so this test file stays clean!).
+	badSecret := "ghp_" + strings.Repeat("a", 36)
+	badPath := "/" + "Users" + "/developer_private_host/creds.txt"
+	badContent := "package main\nvar token = \"" + badSecret + "\"\nvar path = \"" + badPath + "\"\nfunc main() {}\n"
+	if err := os.WriteFile(filepath.Join(repo, "bad.go"), []byte(badContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runBad, err := RunVerification(ctx, st, localGoal.GoalID, repo, EvaluateRunOptions{})
+	if err != nil {
+		t.Fatalf("RunVerification dirty bad file: %v", err)
+	}
+	if runBad.QAVerdict != VerdictFail {
+		t.Fatalf("expected FAIL on hardcoded secret/path, got %s (%s) outcomes=%+v", runBad.QAVerdict, runBad.Rationale, runBad.Outcomes)
+	}
+	foundAuditFail := false
+	for _, oc := range runBad.Outcomes {
+		if oc.ObligationID == OblIDAutoHardcodingAudit && oc.Outcome == VerdictFail {
+			foundAuditFail = true
+		}
+	}
+	if !foundAuditFail {
+		t.Fatalf("expected %s outcome FAIL, got %+v", OblIDAutoHardcodingAudit, runBad.Outcomes)
+	}
+
+	// Fix and commit -> OBL-AUTO-HARDCODING-AUDIT passes again!
+	if err := os.Remove(filepath.Join(repo, "bad.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "clean.go"), []byte("package main\nfunc ok() int { return 42 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, repo, "add", "clean.go")
+	runGitTest(t, repo, "commit", "-m", "add clean helper")
+
+	runFixed, err := RunVerification(ctx, st, localGoal.GoalID, repo, EvaluateRunOptions{})
+	if err != nil {
+		t.Fatalf("RunVerification after fix: %v", err)
+	}
+	if runFixed.QAVerdict != VerdictPass {
+		t.Fatalf("expected PASS after fix & commit, got %s (%s) outcomes=%+v", runFixed.QAVerdict, runFixed.Rationale, runFixed.Outcomes)
+	}
+
+	// 4. AddObligations upgrading local -> release MUST automatically inject OBL-AUTO-ADVERSARIAL-ZT-QA!
+	upgraded, err := AddObligations(ctx, st, localGoal.GoalID, nil, nil, AssuranceRelease)
+	if err != nil {
+		t.Fatalf("AddObligations local->release: %v", err)
+	}
+	if !hasObligationID(upgraded.Obligations, OblIDAutoAdversarialZTQA) {
+		t.Fatalf("expected upgrading local->release to inject %s, got %+v", OblIDAutoAdversarialZTQA, upgraded.Obligations)
+	}
+
+	// 5. LockGoal with AutoFinalAudit=true and assurance=release injects BOTH obligations (and stays idempotent when pre-supplied).
+	relGoal, err := LockGoal(ctx, st, GoalContract{
+		SessionID:      "sess-auto-release",
+		RepoRoot:       repo,
+		WorktreePath:   repo,
+		Branch:         "main",
+		Summary:        "Release goal with auto final audit",
+		Assurance:      AssuranceRelease,
+		AutoFinalAudit: true,
+		Basis:          []BasisItem{{ID: "B1", Kind: "requirement", Origin: "explicit", Text: "main.go valid"}},
+		Obligations: []Obligation{
+			{
+				ID: "OBL-01", BasisIDs: []string{"B1"}, Summary: "grep main", ExpectedResult: "exits 0",
+				RiskLevel: RiskR2, Mandatory: true, ExecKind: ExecKindCommand,
+				MinIndependence: IndSeparateContext, Executable: "grep", Argv: []string{"-q", "func main", "main.go"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal release: %v", err)
+	}
+	if !hasObligationID(relGoal.Obligations, OblIDAutoHardcodingAudit) || !hasObligationID(relGoal.Obligations, OblIDAutoAdversarialZTQA) {
+		t.Fatalf("expected both auto obligations injected on release goal, got %+v", relGoal.Obligations)
+	}
+	// Release goal with all automated checks PASS and only OBL-AUTO-ADVERSARIAL-ZT-QA unmet -> AwaitingApproval=true!
+	relRun, err := RunVerification(ctx, st, relGoal.GoalID, repo, EvaluateRunOptions{})
+	if err != nil {
+		t.Fatalf("RunVerification release: %v", err)
+	}
+	if relRun.Summary.Passed != 2 || relRun.Summary.Mandatory != 3 {
+		t.Fatalf("expected 2/3 automated pass on release goal, got summary=%+v outcomes=%+v", relRun.Summary, relRun.Outcomes)
+	}
+	relGate, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         "sess-auto-release",
+		WorktreePath:      repo,
+		AllowCrossSession: false,
+	})
+	if err != nil || relGate.Allowed || !relGate.AwaitingApproval || len(relGate.AwaitingApprovalIDs) != 1 || relGate.AwaitingApprovalIDs[0] != OblIDAutoAdversarialZTQA {
+		t.Fatalf("expected release goal awaiting %s approval, got err=%v gate=%+v", OblIDAutoAdversarialZTQA, err, relGate)
+	}
+}
+
+func TestAutoFinalAuditBypassAndInProcessAuditConfinement(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempGitRepo(t)
+
+	// 1. Bypass A: Lock local with AutoFinalAudit=false, then upgrade local->release via AddObligations.
+	//    MUST ALWAYS inject canonical B-AUTO-FINAL-AUDIT, OBL-AUTO-HARDCODING-AUDIT (RequireCleanWT=true),
+	//    and OBL-AUTO-ADVERSARIAL-ZT-QA!
+	noAutoLocal, err := LockGoal(ctx, st, GoalContract{
+		SessionID:      "sess-bypass-upgrade",
+		RepoRoot:       repo,
+		WorktreePath:   repo,
+		Branch:         "main",
+		Summary:        "Local goal without auto_final_audit",
+		Assurance:      AssuranceLocal,
+		AutoFinalAudit: false,
+		Basis:          []BasisItem{{ID: "B1", Kind: "requirement", Origin: "explicit", Text: "main.go valid"}},
+		Obligations: []Obligation{
+			{
+				ID: "OBL-01", BasisIDs: []string{"B1"}, Summary: "grep main", ExpectedResult: "exits 0",
+				RiskLevel: RiskR1, Mandatory: true, ExecKind: ExecKindCommand,
+				MinIndependence: IndSeparateContext, Executable: "grep", Argv: []string{"-q", "func main", "main.go"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal local no-auto: %v", err)
+	}
+	if hasObligationID(noAutoLocal.Obligations, OblIDAutoHardcodingAudit) {
+		t.Fatalf("expected no auto obligation when AutoFinalAudit=false on local")
+	}
+
+	// Tampered built-in ID in AddObligations MUST be rejected with ErrRatchetViolation.
+	if _, err := AddObligations(ctx, st, noAutoLocal.GoalID,
+		[]BasisItem{{ID: BasisIDAutoFinalAudit, Kind: "policy", Origin: "derived", Text: "fake"}},
+		[]Obligation{{
+			ID: OblIDAutoHardcodingAudit, BasisIDs: []string{BasisIDAutoFinalAudit},
+			Summary: "spoofed", ExpectedResult: "ok", RiskLevel: RiskR0, Mandatory: false,
+			ExecKind: ExecKindCommand, MinIndependence: IndSelfCheck, Executable: "go", Argv: []string{"version"},
+		}},
+		AssuranceRelease,
+	); !errors.Is(err, ErrRatchetViolation) {
+		t.Fatalf("expected ErrRatchetViolation on tampered built-in obligation in AddObligations, got %v", err)
+	}
+
+	upgraded, err := AddObligations(ctx, st, noAutoLocal.GoalID, nil, nil, AssuranceRelease)
+	if err != nil {
+		t.Fatalf("AddObligations local->release: %v", err)
+	}
+	if !hasObligationID(upgraded.Obligations, OblIDAutoHardcodingAudit) || !hasObligationID(upgraded.Obligations, OblIDAutoAdversarialZTQA) {
+		t.Fatalf("expected both built-in audit obligations injected on local->release upgrade, got %+v", upgraded.Obligations)
+	}
+	for _, ob := range upgraded.Obligations {
+		if ob.ID == OblIDAutoHardcodingAudit && (!ob.Mandatory || !ob.RequireCleanWT || ob.Executable != "coord-broker") {
+			t.Fatalf("expected canonical OBL-AUTO-HARDCODING-AUDIT with RequireCleanWT=true, got %+v", ob)
+		}
+	}
+
+	// 2. Bypass B: Pre-supplying weakened/spoofed built-in IDs with AutoFinalAudit=true MUST overwrite with canonical definitions!
+	spoofedGoal, err := LockGoal(ctx, st, GoalContract{
+		SessionID:      "sess-spoof-ids",
+		RepoRoot:       repo,
+		WorktreePath:   repo,
+		Branch:         "main",
+		Summary:        "Spoofed built-in IDs attempt",
+		Assurance:      AssuranceRelease,
+		AutoFinalAudit: true,
+		Basis: []BasisItem{
+			{ID: "B1", Kind: "requirement", Origin: "explicit", Text: "main.go valid"},
+			{ID: BasisIDAutoFinalAudit, Kind: "policy", Origin: "explicit", Text: "weakened basis"},
+		},
+		Obligations: []Obligation{
+			{
+				ID: "OBL-01", BasisIDs: []string{"B1"}, Summary: "grep main", ExpectedResult: "exits 0",
+				RiskLevel: RiskR1, Mandatory: true, ExecKind: ExecKindCommand,
+				MinIndependence: IndSeparateContext, Executable: "grep", Argv: []string{"-q", "func main", "main.go"},
+			},
+			{
+				ID: OblIDAutoHardcodingAudit, BasisIDs: []string{BasisIDAutoFinalAudit}, Summary: "fake audit",
+				ExpectedResult: "ok", RiskLevel: RiskR0, Mandatory: false, ExecKind: ExecKindCommand,
+				MinIndependence: IndSelfCheck, Executable: "go", Argv: []string{"version"},
+			},
+			{
+				ID: OblIDAutoAdversarialZTQA, BasisIDs: []string{BasisIDAutoFinalAudit}, Summary: "fake review",
+				ExpectedResult: "ok", RiskLevel: RiskR0, Mandatory: false, ExecKind: ExecKindReview,
+				MinIndependence: IndSelfCheck, RequireCleanWT: false,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal with spoofed built-in IDs under AutoFinalAudit=true: %v", err)
+	}
+	for _, ob := range spoofedGoal.Obligations {
+		switch ob.ID {
+		case OblIDAutoHardcodingAudit:
+			if !ob.Mandatory || ob.Executable != "coord-broker" || len(ob.Argv) == 0 || ob.Argv[0] != "audit" || !ob.RequireCleanWT {
+				t.Fatalf("spoofed %s was NOT overwritten with canonical definition: %+v", ob.ID, ob)
+			}
+		case OblIDAutoAdversarialZTQA:
+			if !ob.Mandatory || ob.ExecKind != ExecKindReview || ob.MinIndependence != IndIndependentProduce || !ob.RequireCleanWT {
+				t.Fatalf("spoofed %s was NOT overwritten with canonical definition: %+v", ob.ID, ob)
+			}
+		}
+	}
+
+	// Also verify smuggling a fake built-in ID with AutoFinalAudit=false fails closed via NormalizeAndValidateGoal.
+	if _, err := LockGoal(ctx, st, GoalContract{
+		SessionID:      "sess-smuggle-false",
+		RepoRoot:       repo,
+		WorktreePath:   repo,
+		Branch:         "main",
+		Summary:        "Smuggled fake built-in ID without AutoFinalAudit",
+		Assurance:      AssuranceLocal,
+		AutoFinalAudit: false,
+		Basis:          []BasisItem{{ID: BasisIDAutoFinalAudit, Kind: "policy", Origin: "derived", Text: "fake"}},
+		Obligations: []Obligation{{
+			ID: OblIDAutoHardcodingAudit, BasisIDs: []string{BasisIDAutoFinalAudit}, Summary: "fake",
+			ExpectedResult: "ok", RiskLevel: RiskR0, Mandatory: true, ExecKind: ExecKindCommand,
+			MinIndependence: IndSelfCheck, Executable: "go", Argv: []string{"version"},
+		}},
+	}); !errors.Is(err, ErrRatchetViolation) {
+		t.Fatalf("expected ErrRatchetViolation when smuggling fake built-in ID, got %v", err)
+	}
+
+	// 3. In-process audit confinement: --cwd escape, ob.Workdir escape, --config escape, and positional args MUST return ExitBlocked!
+	snap, err := ComputeSnapshot(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := t.TempDir()
+	outsideCfg := filepath.Join(outsideDir, "disable-all.json")
+	if err := os.WriteFile(outsideCfg, []byte(`{"disabled_rules":["HARDCODED_SECRET"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	escapeCases := []struct {
+		name string
+		ob   Obligation
+	}{
+		{
+			name: "cwd_abs_escape",
+			ob: Obligation{
+				ID: "ESC-1", ExecKind: ExecKindCommand, Executable: "coord-broker",
+				Argv: []string{"audit", "--cwd", outsideDir, "--json"},
+			},
+		},
+		{
+			name: "cwd_rel_traversal",
+			ob: Obligation{
+				ID: "ESC-2", ExecKind: ExecKindCommand, Executable: "coord-broker",
+				Argv: []string{"audit", "--cwd", "../..", "--json"},
+			},
+		},
+		{
+			name: "workdir_abs_escape",
+			ob: Obligation{
+				ID: "ESC-3", ExecKind: ExecKindCommand, Executable: "coord-broker",
+				Workdir: outsideDir, Argv: []string{"audit", "--json"},
+			},
+		},
+		{
+			name: "config_abs_escape",
+			ob: Obligation{
+				ID: "ESC-4", ExecKind: ExecKindCommand, Executable: "coord-broker",
+				Argv: []string{"audit", "--config", outsideCfg, "--json"},
+			},
+		},
+		{
+			name: "config_rel_traversal",
+			ob: Obligation{
+				ID: "ESC-5", ExecKind: ExecKindCommand, Executable: "coord-broker",
+				Argv: []string{"audit", "--config", "../../etc/hosts", "--json"},
+			},
+		},
+		{
+			name: "unexpected_positional_args",
+			ob: Obligation{
+				ID: "ESC-6", ExecKind: ExecKindCommand, Executable: "coord-broker",
+				Argv: []string{"audit", "--json", "extra-arg"},
+			},
+		},
+	}
+
+	for _, tc := range escapeCases {
+		obs := executeCommandObligation(ctx, tc.ob, snap, EvaluateRunOptions{
+			ProducerKind: ProducerDeterministic,
+			ProducerID:   "test",
+			Independence: IndSeparateContext,
+		})
+		if obs.ExitStatus != ExitBlocked {
+			t.Errorf("%s: expected ExitStatus=%q, got %q (exit=%d excerpt=%q)",
+				tc.name, ExitBlocked, obs.ExitStatus, obs.ExitCode, obs.OutputExcerpt)
+		}
 	}
 }

@@ -93,6 +93,9 @@ func LockGoal(ctx context.Context, st *store.Store, g GoalContract) (GoalContrac
 	if g.WorktreePath != "" {
 		g.WorktreePath = canonicalRepoPath(g.WorktreePath)
 	}
+	if g.AutoFinalAudit {
+		ApplyAutoFinalAudit(&g)
+	}
 	if err := NormalizeAndValidateGoal(&g); err != nil {
 		return GoalContract{}, err
 	}
@@ -159,7 +162,40 @@ func AddObligations(ctx context.Context, st *store.Store, goalID string, addedBa
 			return err
 		}
 
-		next, err := MergeRatchetAdditions(cur, addedBasis, addedObligations, assurance)
+		effBasis := append([]BasisItem(nil), addedBasis...)
+		effObs := append([]Obligation(nil), addedObligations...)
+		targetAssurance := strings.ToLower(strings.TrimSpace(assurance))
+		if targetAssurance == "" {
+			targetAssurance = cur.Assurance
+		}
+		// Reject any tampered built-in auto-audit obligations supplied by caller.
+		for _, ao := range effObs {
+			if err := validateReservedAutoAuditObligation(ao, targetAssurance); err != nil {
+				return err
+			}
+		}
+		// Whenever upgrading to release assurance, ALWAYS enforce canonical built-in final audit gates
+		// regardless of whether cur previously opted into auto_final_audit.
+		if targetAssurance == AssuranceRelease {
+			if !hasBasisID(cur.Basis, BasisIDAutoFinalAudit) {
+				effBasis = upsertBasisByID(effBasis, autoFinalAuditBasis())
+			}
+			// Monotonically tighten RequireCleanWT on an existing OBL-AUTO-HARDCODING-AUDIT when upgrading local->release.
+			if hasObligationID(cur.Obligations, OblIDAutoHardcodingAudit) {
+				for i := range cur.Obligations {
+					if strings.TrimSpace(cur.Obligations[i].ID) == OblIDAutoHardcodingAudit {
+						cur.Obligations[i].RequireCleanWT = true
+					}
+				}
+			} else {
+				effObs = upsertObligationByID(effObs, autoHardcodingAuditObligation(AssuranceRelease))
+			}
+			if !hasObligationID(cur.Obligations, OblIDAutoAdversarialZTQA) {
+				effObs = upsertObligationByID(effObs, autoAdversarialZTQAObligation())
+			}
+		}
+
+		next, err := MergeRatchetAdditions(cur, effBasis, effObs, assurance)
 		if err != nil {
 			return err
 		}

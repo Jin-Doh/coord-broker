@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Jin-Doh/coord-broker/internal/audit"
 	"github.com/Jin-Doh/coord-broker/internal/bridge"
 	"github.com/Jin-Doh/coord-broker/internal/crypto"
 	"github.com/Jin-Doh/coord-broker/internal/daemon"
@@ -85,6 +86,8 @@ func main() {
 		err = runGoal(ctx, os.Args[2:])
 	case "wakeup":
 		err = runWakeup(ctx, os.Args[2:])
+	case "audit":
+		err = runAudit(ctx, os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -127,7 +130,8 @@ Usage:
   coord-broker snapshot list|create|restore [--db PATH] [--session ID] ...
   coord-broker mesh status|repouid [--db PATH] [--origin URL]
   coord-broker goal lock|add|verify|status|unlock|accept-risk [--db PATH] ...
-  coord-broker wakeup worker|drain|status|opt-out|opt-in [--db PATH] ...`)
+  coord-broker wakeup worker|drain|status|opt-out|opt-in [--db PATH] ...
+  coord-broker audit [--cwd PATH] [--base REF] [--staged] [--all] [--config PATH] [--json]`)
 }
 
 func runServeMCP(ctx context.Context, args []string) error {
@@ -1416,6 +1420,7 @@ func runGoal(ctx context.Context, args []string) error {
 		fs := flag.NewFlagSet("goal lock", flag.ContinueOnError)
 		dbPath := fs.String("db", "", "SQLite DB path")
 		specPath := fs.String("file", "", "Path to JSON GoalContract file")
+		autoFinalAuditFlag := fs.Bool("auto-final-audit", true, "Automatically inject final hardcoding/hygiene audit obligation (always forced true under release assurance)")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
@@ -1430,6 +1435,23 @@ func runGoal(ctx context.Context, args []string) error {
 		if err := json.Unmarshal(raw, &g); err != nil {
 			return fmt.Errorf("decode goal spec: %w", err)
 		}
+		var rawAuto struct {
+			AutoFinalAudit *bool `json:"auto_final_audit"`
+		}
+		_ = json.Unmarshal(raw, &rawAuto)
+		autoFinalAudit := true
+		if rawAuto.AutoFinalAudit != nil {
+			autoFinalAudit = *rawAuto.AutoFinalAudit
+		}
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "auto-final-audit" {
+				autoFinalAudit = *autoFinalAuditFlag
+			}
+		})
+		if strings.EqualFold(strings.TrimSpace(g.Assurance), traceknot.AssuranceRelease) {
+			autoFinalAudit = true
+		}
+		g.AutoFinalAudit = autoFinalAudit
 		st, err := store.Open(*dbPath)
 		if err != nil {
 			return err
@@ -1783,6 +1805,55 @@ func runWakeup(ctx context.Context, args []string) error {
 	default:
 		return fmt.Errorf("unknown wakeup subcommand %q", sub)
 	}
+}
+
+func runAudit(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	cwd := fs.String("cwd", "", "Working tree directory (defaults to current directory)")
+	baseRef := fs.String("base", "", "Base git ref to diff against (defaults to merge-base or dirty diff)")
+	staged := fs.Bool("staged", false, "Scan staged index changes only")
+	all := fs.Bool("all", false, "Scan all git-tracked files")
+	includeGen := fs.Bool("include-generated", false, "Include generated/lock files normally skipped")
+	configPath := fs.String("config", "", "Path to .coord-audit.json config file")
+	asJSON := fs.Bool("json", false, "Emit JSON report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	report, err := audit.Run(ctx, audit.Options{
+		Workdir:          *cwd,
+		BaseRef:          *baseRef,
+		ConfigPath:       *configPath,
+		Staged:           *staged,
+		All:              *all,
+		IncludeGenerated: *includeGen,
+	})
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		if err := printJSON(report); err != nil {
+			return err
+		}
+	} else {
+		for _, f := range report.Findings {
+			fmt.Printf("%s:%d [%s] %s\n", f.File, f.Line, f.Rule, f.Message)
+			if f.Snippet != "" {
+				fmt.Printf("  %s\n", f.Snippet)
+			}
+		}
+		status := "PASS"
+		if !report.Passed {
+			status = "FAIL"
+		}
+		fmt.Printf("audit %s (mode=%s scanned=%d files / %d lines, %d errors, %d warnings)\n",
+			status, report.Mode, report.ScannedFiles, report.ScannedLines, report.ErrorCount, report.WarningCount)
+	}
+	if !report.Passed {
+		return fmt.Errorf("audit failed: %d error(s) found", report.ErrorCount)
+	}
+	return nil
 }
 
 func isAgentEnvActive() bool {

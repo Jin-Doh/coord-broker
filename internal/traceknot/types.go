@@ -68,6 +68,13 @@ const (
 	VerdictIncomplete           = "INCOMPLETE"
 )
 
+// Built-in automatic final audit basis and obligation identifiers.
+const (
+	BasisIDAutoFinalAudit    = "B-AUTO-FINAL-AUDIT"
+	OblIDAutoHardcodingAudit = "OBL-AUTO-HARDCODING-AUDIT"
+	OblIDAutoAdversarialZTQA = "OBL-AUTO-ADVERSARIAL-ZT-QA"
+)
+
 // Evaluation statuses matching evidence-evaluation/v1.
 const (
 	EvalAccepted = "ACCEPTED"
@@ -136,7 +143,8 @@ type GoalContract struct {
 	Branch         string       `json:"branch"`
 	Summary        string       `json:"summary"`
 	Assurance      string       `json:"assurance"` // local | release
-	State          string       `json:"state"`     // locked | unlocked | superseded
+	AutoFinalAudit bool         `json:"auto_final_audit,omitempty"`
+	State          string       `json:"state"` // locked | unlocked | superseded
 	ContractHash   string       `json:"contract_hash"`
 	Basis          []BasisItem  `json:"basis"`
 	Obligations    []Obligation `json:"obligations"`

@@ -19,6 +19,7 @@ import (
 	"github.com/Jin-Doh/coord-broker/internal/reconcile"
 	"github.com/Jin-Doh/coord-broker/internal/store"
 	"github.com/Jin-Doh/coord-broker/internal/traceknot"
+	"github.com/Jin-Doh/coord-broker/internal/wakeup"
 )
 
 // MCP App protocol structs (SEP-1865 + Antigravity aux_pane/global extensions).
@@ -291,10 +292,11 @@ type boardSnapshot struct {
 	KillSwitch     *model.KillSwitchState       `json:"kill_switch,omitempty"`
 	Budgets        []model.AutonomyBudget       `json:"budgets,omitempty"`
 	TrainItems     []model.ShipItem             `json:"train_items,omitempty"`
-	Invariants     []model.InvariantRecord      `json:"invariants,omitempty"`
-	HealingJobs    []model.HealingJob           `json:"healing_jobs,omitempty"`
-	Goals          []traceknot.GoalBoardSummary `json:"goals,omitempty"`
-	Summary        boardSummary                 `json:"summary"`
+	Invariants       []model.InvariantRecord      `json:"invariants,omitempty"`
+	HealingJobs      []model.HealingJob           `json:"healing_jobs,omitempty"`
+	Goals            []traceknot.GoalBoardSummary `json:"goals,omitempty"`
+	LastActionWakeup *wakeup.Summary              `json:"last_action_wakeup,omitempty"`
+	Summary          boardSummary                 `json:"summary"`
 }
 
 func boardResourceMeta() *resourceMeta {
@@ -764,6 +766,57 @@ func (s *server) enqueueControlRoomInjection(ctx context.Context, sessionID, bod
 	if _, err := daemon.EnqueueInjection(ctx, s.store, sessionID, "control-room", "urgent", body); err != nil {
 		s.logger.Printf("enqueue control-room injection for session %s failed: %v", sessionID, err)
 	}
+}
+
+func (s *server) triggerControlRoomWakeup(ctx context.Context, req wakeup.ControlRoomRequest) *wakeup.Summary {
+	if strings.TrimSpace(req.RecipientSession) == "" {
+		return nil
+	}
+	cfg := wakeup.DefaultConfig()
+	ev, err := wakeup.EnqueueForControlRoom(ctx, s.store, cfg, req)
+	if err != nil {
+		s.logger.Printf("control-room wakeup enqueue failed (action=%s recipient=%s): %v", req.Action, req.RecipientSession, err)
+		return &wakeup.Summary{Status: wakeup.StatusFailed, Error: err.Error()}
+	}
+	if ev.Status == wakeup.StatusPending && wakeup.EnvReady() {
+		go func(st *store.Store, c wakeup.Config) {
+			drainCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _ = wakeup.DrainPending(drainCtx, st, c, nil)
+		}(s.store, cfg)
+	}
+	status := ev.Status
+	if status == wakeup.StatusPending {
+		status = "queued"
+	}
+	return &wakeup.Summary{
+		EventID:    ev.EventID,
+		Status:     status,
+		SkipReason: ev.SkipReason,
+		Error:      ev.ErrorText,
+	}
+}
+
+func pickPreferredWakeupSummary(a, b *wakeup.Summary) *wakeup.Summary {
+	rank := func(w *wakeup.Summary) int {
+		if w == nil {
+			return 0
+		}
+		switch w.Status {
+		case wakeup.StatusSent:
+			return 4
+		case "queued", wakeup.StatusPending:
+			return 3
+		case wakeup.StatusSkipped:
+			return 2
+		default:
+			return 1
+		}
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
 }
 
 func repoShortName(repoUID string) string {
@@ -1698,6 +1751,7 @@ func (s *server) toolAppResolveDecision(ctx context.Context, args appResolveDeci
 	if err != nil {
 		return errResult(fmt.Errorf("resolve decision failed: %w", err))
 	}
+	var wk *wakeup.Summary
 	if strings.TrimSpace(card.SessionID) != "" {
 		noteSuffix := ""
 		if strings.TrimSpace(card.Note) != "" {
@@ -1708,12 +1762,21 @@ func (s *server) toolAppResolveDecision(ctx context.Context, args appResolveDeci
 			body += " You may retry the approved command within 10 minutes."
 		}
 		s.enqueueControlRoomInjection(ctx, card.SessionID, body)
+		wk = s.triggerControlRoomWakeup(ctx, wakeup.ControlRoomRequest{
+			EventKey:         fmt.Sprintf("dec:%s:%s", card.DecisionID, card.Status),
+			RepoRoot:         card.RepoUID,
+			RecipientSession: card.SessionID,
+			Action:           "resolve_decision",
+			Title:            "[Control Room] Decision " + card.Status,
+			Message:          body,
+		})
 	}
 	s.invalidateInspectCache()
 	snap, err := s.buildBoardSnapshot(ctx, args.RepoRoot, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
+	snap.LastActionWakeup = wk
 	return boardResult(snap)
 }
 
@@ -1945,14 +2008,32 @@ func (s *server) toolAppResolveThread(ctx context.Context, args appResolveThread
 		th.ThreadID, th.InitiatorSession, th.TargetSession, th.Status, noteSuffix,
 	)
 	s.enqueueControlRoomInjection(ctx, th.InitiatorSession, notice)
+	wk := s.triggerControlRoomWakeup(ctx, wakeup.ControlRoomRequest{
+		EventKey:         fmt.Sprintf("thr:%s:%s", th.ThreadID, th.Status),
+		RepoRoot:         th.RepoRoot,
+		RecipientSession: th.InitiatorSession,
+		Action:           "resolve_thread",
+		Title:            "[Control Room] Thread resolved",
+		Message:          notice,
+	})
 	if th.TargetSession != th.InitiatorSession {
 		s.enqueueControlRoomInjection(ctx, th.TargetSession, notice)
+		wk2 := s.triggerControlRoomWakeup(ctx, wakeup.ControlRoomRequest{
+			EventKey:         fmt.Sprintf("thr:%s:%s", th.ThreadID, th.Status),
+			RepoRoot:         th.RepoRoot,
+			RecipientSession: th.TargetSession,
+			Action:           "resolve_thread",
+			Title:            "[Control Room] Thread resolved",
+			Message:          notice,
+		})
+		wk = pickPreferredWakeupSummary(wk, wk2)
 	}
 	s.invalidateInspectCache()
 	snap, err := s.buildBoardSnapshot(ctx, args.RepoRoot, "", args.IncludeDone)
 	if err != nil {
 		return errResult(fmt.Errorf("refresh board failed: %w", err))
 	}
+	snap.LastActionWakeup = wk
 	return boardResult(snap)
 }
 

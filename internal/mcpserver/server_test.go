@@ -20,6 +20,7 @@ import (
 	"github.com/Jin-Doh/coord-broker/internal/policy"
 	"github.com/Jin-Doh/coord-broker/internal/store"
 	"github.com/Jin-Doh/coord-broker/internal/traceknot"
+	"github.com/Jin-Doh/coord-broker/internal/wakeup"
 )
 
 func runRPC(t *testing.T, st *store.Store, requests []string) []rpcResponse {
@@ -1506,8 +1507,8 @@ func TestAwaitingApprovalSnapshotDetailAndRecordEvidenceRefresh(t *testing.T) {
 		t.Fatalf("expected 1 goal in snapshot, got %d", len(snapAfter.Goals))
 	}
 	gs := snapAfter.Goals[0]
-	if !gs.AwaitingApproval || len(gs.AwaitingApprovalIDs) != 1 || gs.AwaitingApprovalIDs[0] != "OBL-REV" || gs.PassedCount != 2 || gs.MandatoryCount != 3 {
-		t.Fatalf("expected boardSnapshot goal awaiting_approval=true (2/3 passed, [OBL-REV]), got %+v", gs)
+	if !gs.AwaitingApproval || len(gs.AwaitingApprovalIDs) != 1 || gs.AwaitingApprovalIDs[0] != "OBL-REV" || gs.PassedCount != 3 || gs.MandatoryCount != 4 {
+		t.Fatalf("expected boardSnapshot goal awaiting_approval=true (3/4 passed incl. auto hardcoding audit, [OBL-REV]), got %+v", gs)
 	}
 
 	// 2. Verify coord_app_session_detail exposes awaiting_approval=true and awaiting_approval_ids=["OBL-REV"] in DeliveryGate.
@@ -1520,8 +1521,8 @@ func TestAwaitingApprovalSnapshotDetailAndRecordEvidenceRefresh(t *testing.T) {
 		t.Fatalf("expected 1 goal detail, got %d", len(detail.Goals))
 	}
 	dg := detail.Goals[0].DeliveryGate
-	if !dg.AwaitingApproval || len(dg.AwaitingApprovalIDs) != 1 || dg.AwaitingApprovalIDs[0] != "OBL-REV" || dg.PassedCount != 2 || dg.MandatoryCount != 3 {
-		t.Fatalf("expected session detail delivery_gate awaiting_approval=true (2/3 passed, [OBL-REV]), got %+v", dg)
+	if !dg.AwaitingApproval || len(dg.AwaitingApprovalIDs) != 1 || dg.AwaitingApprovalIDs[0] != "OBL-REV" || dg.PassedCount != 3 || dg.MandatoryCount != 4 {
+		t.Fatalf("expected session detail delivery_gate awaiting_approval=true (3/4 passed incl. auto hardcoding audit, [OBL-REV]), got %+v", dg)
 	}
 	if dg.Allowed {
 		t.Fatalf("expected delivery_gate.allowed=false while awaiting operator approval, got true")
@@ -1999,4 +2000,379 @@ func TestV031CrossRepoPendingDecisionCounts(t *testing.T) {
 	checkSnapshotCounts(4, repoA, 1, 4, 3)
 	checkSnapshotCounts(5, repoC, 0, 4, 4)
 	checkSnapshotCounts(6, "", 4, 4, 0)
+}
+
+func TestV032GoalLockAutoFinalAuditDefaultsAndReleaseEnforcement(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "v032-auto-audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	repoDir := initTestGitRepo(t)
+	baseBasis := []map[string]any{
+		{"id": "B01", "kind": "requirement", "origin": "explicit", "text": "README check passes"},
+	}
+	baseObls := []map[string]any{
+		{
+			"id":               "OBL-CMD",
+			"basis_ids":        []string{"B01"},
+			"summary":          "Check README content",
+			"expected_result":  "README contains traceknot",
+			"risk_level":       "R1",
+			"mandatory":        true,
+			"exec_kind":        "command",
+			"min_independence": "separate-verification-context",
+			"executable":       "grep",
+			"argv":             []string{"-q", "traceknot", "README.md"},
+		},
+	}
+
+	// 1. Local default (auto_final_audit omitted) -> injects OBL-AUTO-HARDCODING-AUDIT, NOT OBL-AUTO-ADVERSARIAL-ZT-QA.
+	localDefaultArgs, _ := json.Marshal(map[string]any{
+		"goal_id":       "goal-local-default",
+		"session_id":    "sess-local-default",
+		"repo_root":     repoDir,
+		"worktree_path": repoDir,
+		"branch":        "main",
+		"summary":       "Local default auto final audit",
+		"assurance":     "local",
+		"basis":         baseBasis,
+		"obligations":   baseObls,
+	})
+	// 2. Local with explicit auto_final_audit=false -> skips auto-injected obligations.
+	localOptOutArgs, _ := json.Marshal(map[string]any{
+		"goal_id":          "goal-local-optout",
+		"session_id":       "sess-local-optout",
+		"repo_root":        repoDir,
+		"worktree_path":    repoDir,
+		"branch":           "main",
+		"summary":          "Local opt-out auto final audit",
+		"assurance":        "local",
+		"auto_final_audit": false,
+		"basis":            baseBasis,
+		"obligations":      baseObls,
+	})
+	// 3. Release with explicit auto_final_audit=false -> ALWAYS enforces BOTH OBL-AUTO-HARDCODING-AUDIT & OBL-AUTO-ADVERSARIAL-ZT-QA.
+	releaseForcedArgs, _ := json.Marshal(map[string]any{
+		"goal_id":          "goal-release-forced",
+		"session_id":       "sess-release-forced",
+		"repo_root":        repoDir,
+		"worktree_path":    repoDir,
+		"branch":           "main",
+		"summary":          "Release always enforces auto final audit",
+		"assurance":        "release",
+		"auto_final_audit": false,
+		"basis":            baseBasis,
+		"obligations":      baseObls,
+	})
+
+	resps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"coord_goal_lock","arguments":` + string(localDefaultArgs) + `}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coord_goal_lock","arguments":` + string(localOptOutArgs) + `}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"coord_goal_lock","arguments":` + string(releaseForcedArgs) + `}}`,
+	})
+
+	hasObl := func(g traceknot.GoalContract, id string) bool {
+		for _, ob := range g.Obligations {
+			if ob.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	var gLocalDef, gLocalOptOut, gRelease traceknot.GoalContract
+	for i, dst := range []*traceknot.GoalContract{&gLocalDef, &gLocalOptOut, &gRelease} {
+		tr := decodeToolResult(t, resps[i])
+		if tr.IsError {
+			t.Fatalf("goal lock %d failed: %+v", i, tr)
+		}
+		if err := json.Unmarshal([]byte(tr.Content[0].Text), dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if !hasObl(gLocalDef, traceknot.OblIDAutoHardcodingAudit) || hasObl(gLocalDef, traceknot.OblIDAutoAdversarialZTQA) {
+		t.Fatalf("local default should inject only %s, got %+v", traceknot.OblIDAutoHardcodingAudit, gLocalDef.Obligations)
+	}
+	if hasObl(gLocalOptOut, traceknot.OblIDAutoHardcodingAudit) || hasObl(gLocalOptOut, traceknot.OblIDAutoAdversarialZTQA) {
+		t.Fatalf("local auto_final_audit=false should skip auto obligations, got %+v", gLocalOptOut.Obligations)
+	}
+	if !hasObl(gRelease, traceknot.OblIDAutoHardcodingAudit) || !hasObl(gRelease, traceknot.OblIDAutoAdversarialZTQA) {
+		t.Fatalf("release assurance MUST force both %s and %s even with auto_final_audit=false, got %+v",
+			traceknot.OblIDAutoHardcodingAudit, traceknot.OblIDAutoAdversarialZTQA, gRelease.Obligations)
+	}
+}
+
+func TestV032ControlRoomApprovalWakeupTriggersAndBatching(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "v032-wakeups.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	// Keep ANTIGRAVITY_LS_ADDRESS empty so wakeups stay deterministically "queued" (pending in wakeup_events) without invoking agentapi.
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
+	t.Setenv("COORD_OPERATOR_PUB", "")
+
+	repoDir := initTestGitRepo(t)
+	for _, sid := range []string{"sess-wk-a", "sess-wk-b"} {
+		if _, err := st.UpsertSession(model.SessionRecord{
+			SessionID:    sid,
+			RepoRoot:     repoDir,
+			WorktreePath: repoDir,
+			Branch:       "main",
+			Status:       model.StatusImplementing,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Lock goal with 1 command obligation + 2 independent review obligations (OBL-R1, OBL-R2) to test multi-approval batching.
+	lockArgs, _ := json.Marshal(map[string]any{
+		"goal_id":          "goal-wk-batch",
+		"session_id":       "sess-wk-a",
+		"repo_root":        repoDir,
+		"worktree_path":    repoDir,
+		"branch":           "main",
+		"summary":          "Batching wakeup test goal",
+		"assurance":        "local",
+		"auto_final_audit": false,
+		"basis": []map[string]any{
+			{"id": "B01", "kind": "requirement", "origin": "explicit", "text": "README check"},
+			{"id": "B02", "kind": "acceptance-criterion", "origin": "explicit", "text": "Review 1"},
+			{"id": "B03", "kind": "acceptance-criterion", "origin": "explicit", "text": "Review 2"},
+		},
+		"obligations": []map[string]any{
+			{
+				"id":               "OBL-CMD",
+				"basis_ids":        []string{"B01"},
+				"summary":          "Check README",
+				"expected_result":  "README contains traceknot",
+				"risk_level":       "R1",
+				"mandatory":        true,
+				"exec_kind":        "command",
+				"min_independence": "separate-verification-context",
+				"executable":       "grep",
+				"argv":             []string{"-q", "traceknot", "README.md"},
+			},
+			{
+				"id":               "OBL-R1",
+				"basis_ids":        []string{"B02"},
+				"summary":          "Security review",
+				"expected_result":  "Approved",
+				"risk_level":       "R2",
+				"mandatory":        true,
+				"exec_kind":        "review",
+				"min_independence": "independent-producer",
+			},
+			{
+				"id":               "OBL-R2",
+				"basis_ids":        []string{"B03"},
+				"summary":          "UX review",
+				"expected_result":  "Approved",
+				"risk_level":       "R2",
+				"mandatory":        true,
+				"exec_kind":        "review",
+				"min_independence": "independent-producer",
+			},
+		},
+	})
+	setupResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"coord_goal_lock","arguments":` + string(lockArgs) + `}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coord_goal_verify","arguments":{"goal_id":"goal-wk-batch"}}}`,
+	})
+	for i, r := range setupResps {
+		if tr := decodeToolResult(t, r); tr.IsError {
+			t.Fatalf("setup call %d failed: %+v", i, tr)
+		}
+	}
+	g, err := traceknot.GetGoalByID(ctx, st, "goal-wk-batch")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	countControlRoomWakeups := func(prefix, recipient string) int {
+		t.Helper()
+		var n int
+		if err := st.DB().QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM wakeup_events WHERE sender_session = ? AND thread_id LIKE ? AND recipient_session = ? AND status = ?`,
+			wakeup.ControlRoomSender, wakeup.ControlRoomThreadPrefix+prefix+"%", recipient, wakeup.StatusPending,
+		).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// 1. Approve 1st of 2 pending review obligations -> skipped: more_approvals_pending, 0 wakeup events!
+	approve1Args, _ := json.Marshal(map[string]any{
+		"goal_id":              "goal-wk-batch",
+		"obligation_id":        "OBL-R1",
+		"expected_snapshot_id": g.LastSnapshotID,
+		"repo_root":            repoDir,
+	})
+	// 2. Approve 2nd of 2 -> PASS -> queued, 1 control-room:obl:... wakeup event!
+	approve2Args, _ := json.Marshal(map[string]any{
+		"goal_id":              "goal-wk-batch",
+		"obligation_id":        "OBL-R2",
+		"expected_snapshot_id": g.LastSnapshotID,
+		"repo_root":            repoDir,
+	})
+	approveResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"coord_app_approve_obligation","arguments":` + string(approve1Args) + `}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"coord_app_approve_obligation","arguments":` + string(approve2Args) + `}}`,
+	})
+
+	var snap1, snap2 boardSnapshot
+	raw1, _ := json.Marshal(decodeToolResult(t, approveResps[0]).StructuredContent)
+	if err := json.Unmarshal(raw1, &snap1); err != nil {
+		t.Fatal(err)
+	}
+	if snap1.LastActionWakeup == nil || snap1.LastActionWakeup.Status != wakeup.StatusSkipped || snap1.LastActionWakeup.SkipReason != "more_approvals_pending" {
+		t.Fatalf("expected 1st approval skipped: more_approvals_pending, got %+v", snap1.LastActionWakeup)
+	}
+	if n := countControlRoomWakeups("obl:goal-wk-batch:OBL-R1", "sess-wk-a"); n != 0 {
+		t.Fatalf("expected 0 wakeup events for batched 1st approval, got %d", n)
+	}
+
+	raw2, _ := json.Marshal(decodeToolResult(t, approveResps[1]).StructuredContent)
+	if err := json.Unmarshal(raw2, &snap2); err != nil {
+		t.Fatal(err)
+	}
+	if snap2.LastActionWakeup == nil || snap2.LastActionWakeup.Status != "queued" || snap2.LastActionWakeup.EventID == "" {
+		t.Fatalf("expected 2nd approval to queue wakeup, got %+v", snap2.LastActionWakeup)
+	}
+	if n := countControlRoomWakeups("obl:goal-wk-batch:OBL-R2", "sess-wk-a"); n != 1 {
+		t.Fatalf("expected 1 control-room:obl wakeup event after final approval, got %d", n)
+	}
+
+	// 3. Record open defect on goal-wk-batch, then accept risk -> queued control-room:risk:... wakeup event!
+	defResp := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"coord_goal_record_defect","arguments":{"defect_id":"DEF-WK-1","goal_id":"goal-wk-batch","summary":"Minor UI nit","severity":"S3","priority":"P2"}}}`,
+	})
+	if tr := decodeToolResult(t, defResp[0]); tr.IsError {
+		t.Fatalf("record defect failed: %+v", tr)
+	}
+	acceptRiskArgs, _ := json.Marshal(map[string]any{
+		"goal_id":    "goal-wk-batch",
+		"target_id":  "DEF-WK-1",
+		"reason":     "Acceptable for local release",
+		"mitigation": "Follow-up task logged",
+		"repo_root":  repoDir,
+	})
+	riskResp := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"coord_app_accept_risk","arguments":` + string(acceptRiskArgs) + `}}`,
+	})
+	var snapRisk boardSnapshot
+	rawRisk, _ := json.Marshal(decodeToolResult(t, riskResp[0]).StructuredContent)
+	if err := json.Unmarshal(rawRisk, &snapRisk); err != nil {
+		t.Fatal(err)
+	}
+	if snapRisk.LastActionWakeup == nil || snapRisk.LastActionWakeup.Status != "queued" {
+		t.Fatalf("expected accept_risk to queue wakeup, got %+v", snapRisk.LastActionWakeup)
+	}
+	if n := countControlRoomWakeups("risk:goal-wk-batch:DEF-WK-1", "sess-wk-a"); n != 1 {
+		t.Fatalf("expected 1 control-room:risk wakeup event, got %d", n)
+	}
+
+	// 4. Resolve L3 decision -> queued control-room:dec:... wakeup event!
+	pol, err := policy.New(st, policy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l3Card, err := pol.CreateDecision(ctx, model.DecisionCard{
+		Kind:         "L3_MUTATION_APPROVAL",
+		Tier:         "L3",
+		RepoUID:      repoDir,
+		SessionID:    "sess-wk-a",
+		DiffTreeHash: "ast-wk-1",
+		Title:        "Approve deploy command",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resDecArgs, _ := json.Marshal(map[string]any{
+		"decision_id":             l3Card.DecisionID,
+		"verdict":                 "approved",
+		"expected_diff_tree_hash": "ast-wk-1",
+		"repo_root":               repoDir,
+	})
+	decResp := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"coord_app_resolve_decision","arguments":` + string(resDecArgs) + `}}`,
+	})
+	var snapDec boardSnapshot
+	rawDec, _ := json.Marshal(decodeToolResult(t, decResp[0]).StructuredContent)
+	if err := json.Unmarshal(rawDec, &snapDec); err != nil {
+		t.Fatal(err)
+	}
+	if snapDec.LastActionWakeup == nil || snapDec.LastActionWakeup.Status != "queued" {
+		t.Fatalf("expected resolve_decision to queue wakeup, got %+v", snapDec.LastActionWakeup)
+	}
+	if n := countControlRoomWakeups("dec:"+l3Card.DecisionID+":approved", "sess-wk-a"); n != 1 {
+		t.Fatalf("expected 1 control-room:dec wakeup event, got %d", n)
+	}
+
+	// 5. Unlock goal -> queued control-room:unlock:... wakeup event!
+	unlockArgs, _ := json.Marshal(map[string]any{
+		"goal_id":   "goal-wk-batch",
+		"reason":    "Scope revised",
+		"repo_root": repoDir,
+	})
+	unlockResp := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"coord_app_unlock_goal","arguments":` + string(unlockArgs) + `}}`,
+	})
+	var snapUnlock boardSnapshot
+	rawUnlock, _ := json.Marshal(decodeToolResult(t, unlockResp[0]).StructuredContent)
+	if err := json.Unmarshal(rawUnlock, &snapUnlock); err != nil {
+		t.Fatal(err)
+	}
+	if snapUnlock.LastActionWakeup == nil || snapUnlock.LastActionWakeup.Status != "queued" {
+		t.Fatalf("expected unlock_goal to queue wakeup, got %+v", snapUnlock.LastActionWakeup)
+	}
+	if n := countControlRoomWakeups("unlock:goal-wk-batch:", "sess-wk-a"); n != 1 {
+		t.Fatalf("expected 1 control-room:unlock wakeup event, got %d", n)
+	}
+
+	// 6. Resolve escalated thread -> queues wakeup for BOTH initiator and target peers!
+	openRes, err := st.OpenOrAdvanceCoordination(store.CoordRequest{
+		RepoRoot:         repoDir,
+		InitiatorSession: "sess-wk-a",
+		TargetSession:    "sess-wk-b",
+		Intent:           "split",
+		Payload:          json.RawMessage(`{"paths":["README.md"]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CommitCoordination(store.CommitRequest{
+		ThreadID:          openRes.Thread.ThreadID,
+		ActorSession:      "sess-wk-a",
+		Agreed:            false,
+		EscalationSummary: "Need operator ruling",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resThrArgs, _ := json.Marshal(map[string]any{
+		"thread_id":  openRes.Thread.ThreadID,
+		"resolution": "agreed",
+		"note":       "sess-wk-a owns README.md",
+		"repo_root":  repoDir,
+	})
+	thrResp := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"coord_app_resolve_thread","arguments":` + string(resThrArgs) + `}}`,
+	})
+	var snapThr boardSnapshot
+	rawThr, _ := json.Marshal(decodeToolResult(t, thrResp[0]).StructuredContent)
+	if err := json.Unmarshal(rawThr, &snapThr); err != nil {
+		t.Fatal(err)
+	}
+	if snapThr.LastActionWakeup == nil || snapThr.LastActionWakeup.Status != "queued" {
+		t.Fatalf("expected resolve_thread to queue wakeup, got %+v", snapThr.LastActionWakeup)
+	}
+	thrPrefix := "thr:" + openRes.Thread.ThreadID + ":agreed"
+	if na, nb := countControlRoomWakeups(thrPrefix, "sess-wk-a"), countControlRoomWakeups(thrPrefix, "sess-wk-b"); na != 1 || nb != 1 {
+		t.Fatalf("expected 1 wakeup each for both thread participants, got sess-wk-a=%d sess-wk-b=%d", na, nb)
+	}
 }

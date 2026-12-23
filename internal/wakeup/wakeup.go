@@ -31,6 +31,11 @@ const (
 	// GlobalOptOutKey is the sentinel session_id in wakeup_prefs that mutes auto-wake globally.
 	GlobalOptOutKey = "*"
 
+	// ControlRoomSender identifies operator-initiated wakeup events triggered from the Control Room.
+	ControlRoomSender = "control-room"
+	// ControlRoomThreadPrefix namespaces Control Room event keys in wakeup_events.thread_id.
+	ControlRoomThreadPrefix = "control-room:"
+
 	StatusPending = "pending"
 	StatusSending = "sending"
 	StatusSent    = "sent"
@@ -231,6 +236,21 @@ type EnqueueRequest struct {
 	ThreadStatus     string
 	Escalated        bool
 	AutoWake         *bool // nil defaults to true; explicit false opts out this call
+}
+
+// ControlRoomRequest captures an operator-initiated Control Room action eligible for automatic session wakeup.
+type ControlRoomRequest struct {
+	EventKey         string
+	RepoRoot         string
+	RecipientSession string
+	Action           string
+	Title            string
+	Message          string
+}
+
+func isControlRoomEvent(threadID, sender string) bool {
+	return strings.HasPrefix(strings.TrimSpace(threadID), ControlRoomThreadPrefix) &&
+		strings.TrimSpace(sender) == ControlRoomSender
 }
 
 // RecipientState describes optional pre-send inspection of the target conversation.
@@ -606,6 +626,140 @@ func checkRateLimitsLocked(ctx context.Context, conn *sql.Conn, cfg Config, thre
 	return "", false, nil
 }
 
+func checkGlobalRateCapLocked(ctx context.Context, conn *sql.Conn, cfg Config, excludeEventID string, now time.Time) (string, bool, error) {
+	globalCutoff := now.Add(-15 * time.Minute).UTC().Format(timeLayout)
+	var (
+		globalCount int
+		err         error
+	)
+	if excludeEventID != "" {
+		err = conn.QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM wakeup_events
+			 WHERE event_id != ?
+			   AND ((status = ? AND dispatched_at > ?) OR status = ?)`,
+			excludeEventID, StatusSent, globalCutoff, StatusSending,
+		).Scan(&globalCount)
+	} else {
+		err = conn.QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM wakeup_events
+			 WHERE (status = ? AND dispatched_at > ?) OR status = ?`,
+			StatusSent, globalCutoff, StatusSending,
+		).Scan(&globalCount)
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if globalCount >= cfg.GlobalCap15m {
+		return "global_rate_cap", true, nil
+	}
+	return "", false, nil
+}
+
+// EnqueueForControlRoom records an operator-initiated Control Room wakeup event in wakeup_events.
+// It enforces recipient ID validation, explicit opt-out/kill-switch guards, done-session exclusion,
+// and the global 15m circuit breaker, while intentionally bypassing agent-to-agent cooldown caps
+// so back-to-back operator approvals/resolutions are never dropped.
+func EnqueueForControlRoom(ctx context.Context, st *store.Store, cfg Config, req ControlRoomRequest) (Event, error) {
+	if st == nil {
+		return Event{}, errors.New("wakeup: store is required")
+	}
+	cfg = cfg.normalized()
+	eventKey := sanitizeSingleLine(req.EventKey, 128)
+	if eventKey == "" {
+		return Event{}, errors.New("wakeup: event_key is required")
+	}
+	msg := sanitizeMessage(req.Message, 600)
+	if msg == "" {
+		return Event{}, errors.New("wakeup: message is required")
+	}
+	action := sanitizeSingleLine(req.Action, 80)
+	if action == "" {
+		action = "control_room_update"
+	}
+	title := sanitizeSingleLine(req.Title, 80)
+	if title == "" {
+		title = sanitizeSingleLine("[Control Room] "+action, 80)
+	}
+	recipient := strings.TrimSpace(req.RecipientSession)
+	repoRoot := strings.TrimSpace(req.RepoRoot)
+	threadID := ControlRoomThreadPrefix + eventKey
+	const round = 1
+
+	now := cfg.Now().UTC()
+	nowStr := now.Format(timeLayout)
+	var out Event
+
+	err := st.WithImmediateTx(ctx, func(conn *sql.Conn) error {
+		existing, found, err := loadEventByKeyLocked(ctx, conn, threadID, round, recipient)
+		if err != nil {
+			return err
+		}
+		if found {
+			out = existing
+			return nil
+		}
+
+		status := StatusPending
+		skipReason := ""
+
+		if !ValidateSessionID(recipient) {
+			status, skipReason = StatusSkipped, "invalid_recipient_id"
+		}
+		if status == StatusPending {
+			if reason, optedOut := checkOptOutLocked(ctx, conn, recipient); optedOut {
+				status, skipReason = StatusSkipped, reason
+			}
+		}
+		if status == StatusPending {
+			var sessStatus string
+			if err := conn.QueryRowContext(ctx, `SELECT status FROM sessions WHERE session_id = ?`, recipient).Scan(&sessStatus); err == nil {
+				if strings.TrimSpace(sessStatus) == model.StatusDone {
+					status, skipReason = StatusSkipped, "recipient_done"
+				}
+			}
+		}
+		if status == StatusPending {
+			reason, capped, err := checkGlobalRateCapLocked(ctx, conn, cfg, "", now)
+			if err != nil {
+				return err
+			}
+			if capped {
+				status, skipReason = StatusSkipped, reason
+			}
+		}
+
+		ev := Event{
+			EventID:          newEventID(),
+			ThreadID:         threadID,
+			Round:            round,
+			RepoRoot:         repoRoot,
+			SenderSession:    ControlRoomSender,
+			RecipientSession: recipient,
+			Intent:           action,
+			Title:            title,
+			Message:          msg,
+			Status:           status,
+			SkipReason:       skipReason,
+			CreatedAt:        nowStr,
+			UpdatedAt:        nowStr,
+		}
+		if _, err := conn.ExecContext(ctx, `
+			INSERT INTO wakeup_events (
+				event_id, thread_id, round, repo_root, sender_session, recipient_session,
+				intent, title, message, status, skip_reason, error_text, attempt_count,
+				created_at, dispatched_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, '', ?)`,
+			ev.EventID, ev.ThreadID, ev.Round, ev.RepoRoot, ev.SenderSession, ev.RecipientSession,
+			ev.Intent, ev.Title, ev.Message, ev.Status, ev.SkipReason, ev.CreatedAt, ev.UpdatedAt,
+		); err != nil {
+			return fmt.Errorf("insert control-room wakeup event: %w", err)
+		}
+		out = ev
+		return nil
+	})
+	return out, err
+}
+
 // EnqueueForCoordResult evaluates opt-out, loop, and cooldown guards atomically and records a wakeup_events row.
 func EnqueueForCoordResult(ctx context.Context, st *store.Store, cfg Config, req EnqueueRequest) (Event, error) {
 	if st == nil {
@@ -660,6 +814,10 @@ func EnqueueForCoordResult(ctx context.Context, st *store.Store, cfg Config, req
 		switch {
 		case req.AutoWake != nil && !*req.AutoWake:
 			status, skipReason = StatusSkipped, "caller_opt_out"
+		case strings.EqualFold(req.SenderSession, ControlRoomSender) ||
+			strings.EqualFold(req.RecipientSession, ControlRoomSender) ||
+			strings.HasPrefix(strings.ToLower(req.ThreadID), ControlRoomThreadPrefix):
+			status, skipReason = StatusSkipped, "reserved_control_room_identity"
 		case !ValidateSessionID(req.RecipientSession):
 			status, skipReason = StatusSkipped, "invalid_recipient_id"
 		case req.SenderSession == req.RecipientSession:
@@ -871,12 +1029,14 @@ func claimNextPending(ctx context.Context, st *store.Store, cfg Config, excludeI
 		}
 		found = true
 
-		// TOCTOU re-validation at dispatch time: thread still open, opt-out, recipient status, cooldowns/caps.
+		// TOCTOU re-validation at dispatch time: thread still open (for coordination threads), opt-out, recipient status, cooldowns/caps.
 		skipReason := ""
-		var thStatus, thExp string
-		if err := conn.QueryRowContext(ctx, `SELECT status, lease_expires_at FROM coord_threads WHERE thread_id = ?`, ev.ThreadID).Scan(&thStatus, &thExp); err == nil {
-			if thStatus != model.ThreadOpen || (thExp != "" && thExp <= nowStr) {
-				skipReason = "thread_not_open"
+		if !isControlRoomEvent(ev.ThreadID, ev.SenderSession) {
+			var thStatus, thExp string
+			if err := conn.QueryRowContext(ctx, `SELECT status, lease_expires_at FROM coord_threads WHERE thread_id = ?`, ev.ThreadID).Scan(&thStatus, &thExp); err == nil {
+				if thStatus != model.ThreadOpen || (thExp != "" && thExp <= nowStr) {
+					skipReason = "thread_not_open"
+				}
 			}
 		}
 		if skipReason == "" {
@@ -939,6 +1099,10 @@ func claimNextPending(ctx context.Context, st *store.Store, cfg Config, excludeI
 }
 
 func checkRateLimitsAtDispatchLocked(ctx context.Context, conn *sql.Conn, cfg Config, selfEventID, threadID, sender, recipient string, now time.Time) (string, bool, error) {
+	if isControlRoomEvent(threadID, sender) {
+		return checkGlobalRateCapLocked(ctx, conn, cfg, selfEventID, now)
+	}
+
 	var threadActive int
 	if err := conn.QueryRowContext(ctx,
 		`SELECT COUNT(1) FROM wakeup_events WHERE thread_id = ? AND event_id != ? AND status IN (?, ?)`,

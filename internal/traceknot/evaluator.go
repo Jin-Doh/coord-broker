@@ -6,14 +6,19 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Jin-Doh/coord-broker/internal/audit"
 )
 
 const (
@@ -337,6 +342,12 @@ func executeCommandObligation(ctx context.Context, ob Obligation, snap SnapshotS
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Execute `coord-broker audit ...` in-process for deterministic, zero-$PATH verification.
+	if strings.ToLower(filepath.Base(strings.TrimSpace(ob.Executable))) == "coord-broker" &&
+		len(ob.Argv) >= 1 && strings.TrimSpace(ob.Argv[0]) == "audit" {
+		return executeInProcessAudit(cctx, obsID, execIdent, started, ob, workDir, snap, opts)
+	}
+
 	cmd := exec.CommandContext(cctx, ob.Executable, ob.Argv...)
 	cmd.Dir = workDir
 	var combined bytes.Buffer
@@ -382,6 +393,209 @@ func executeCommandObligation(ctx context.Context, ob Obligation, snap SnapshotS
 		}
 	}
 
+	return Observation{
+		ObservationID:    obsID,
+		ObligationID:     ob.ID,
+		SnapshotID:       snap.SnapshotID,
+		ProducerKind:     opts.ProducerKind,
+		ProducerIdentity: opts.ProducerID,
+		Independence:     opts.Independence,
+		ExecKind:         ExecKindCommand,
+		ExecIdentity:     execIdent,
+		ExitStatus:       exitStatus,
+		ExitCode:         exitCode,
+		OutputExcerpt:    truncateOutput(string(rawOut)),
+		Artifacts:        existingArtifacts,
+		ContentHash:      hex.EncodeToString(sum[:]),
+		StartedAt:        started,
+		FinishedAt:       finished,
+	}
+}
+
+func blockedAuditObservation(
+	obsID string,
+	ob Obligation,
+	snap SnapshotState,
+	opts EvaluateRunOptions,
+	execIdent string,
+	started time.Time,
+	exitCode int,
+	msg string,
+) Observation {
+	return Observation{
+		ObservationID:    obsID,
+		ObligationID:     ob.ID,
+		SnapshotID:       snap.SnapshotID,
+		ProducerKind:     opts.ProducerKind,
+		ProducerIdentity: opts.ProducerID,
+		Independence:     opts.Independence,
+		ExecKind:         ExecKindCommand,
+		ExecIdentity:     execIdent,
+		ExitStatus:       ExitBlocked,
+		ExitCode:         exitCode,
+		OutputExcerpt:    truncateOutput(msg),
+		ContentHash:      sha256HexStr(msg),
+		StartedAt:        started,
+		FinishedAt:       time.Now().UTC(),
+	}
+}
+
+// confinePathToWorktree resolves targetPath (resolving symlinks and relative segments) and
+// verifies it stays strictly inside worktreeRoot, failing closed on any traversal or escape.
+func confinePathToWorktree(worktreeRoot, targetPath string) (string, error) {
+	wtRoot := canonicalRepoPath(worktreeRoot)
+	if wtRoot == "" {
+		return "", errors.New("worktree root is empty")
+	}
+	cand := strings.TrimSpace(targetPath)
+	if cand == "" {
+		return "", errors.New("target path is empty")
+	}
+	if !filepath.IsAbs(cand) {
+		cand = filepath.Join(wtRoot, cand)
+	}
+	absCand, err := filepath.Abs(cand)
+	if err != nil {
+		return "", fmt.Errorf("resolve path %q: %w", targetPath, err)
+	}
+	realCand, err := filepath.EvalSymlinks(absCand)
+	if err != nil {
+		return "", fmt.Errorf("path %q is not accessible within worktree: %w", targetPath, err)
+	}
+	realCand = filepath.Clean(realCand)
+	rel, err := filepath.Rel(wtRoot, realCand)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q escapes worktree root %q", targetPath, wtRoot)
+	}
+	return realCand, nil
+}
+
+func executeInProcessAudit(
+	ctx context.Context,
+	obsID string,
+	execIdent string,
+	started time.Time,
+	ob Obligation,
+	workDir string,
+	snap SnapshotState,
+	opts EvaluateRunOptions,
+) Observation {
+	fs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	cwdFlag := fs.String("cwd", "", "")
+	baseFlag := fs.String("base", "", "")
+	stagedFlag := fs.Bool("staged", false, "")
+	allFlag := fs.Bool("all", false, "")
+	includeGenFlag := fs.Bool("include-generated", false, "")
+	configFlag := fs.String("config", "", "")
+	_ = fs.Bool("json", false, "")
+
+	if err := fs.Parse(ob.Argv[1:]); err != nil {
+		return blockedAuditObservation(obsID, ob, snap, opts, execIdent, started, 2,
+			fmt.Sprintf("parse coord-broker audit flags: %v", err))
+	}
+	if fs.NArg() > 0 {
+		return blockedAuditObservation(obsID, ob, snap, opts, execIdent, started, 2,
+			fmt.Sprintf("unexpected positional arguments in coord-broker audit: %v", fs.Args()))
+	}
+
+	baseRef := strings.TrimSpace(*baseFlag)
+	if strings.HasPrefix(baseRef, "-") {
+		return blockedAuditObservation(obsID, ob, snap, opts, execIdent, started, 2,
+			fmt.Sprintf("invalid --base ref %q", baseRef))
+	}
+
+	// Confine obligation Workdir and --cwd strictly inside snap.WorktreePath.
+	confinedWorkDir, err := confinePathToWorktree(snap.WorktreePath, workDir)
+	if err != nil {
+		return blockedAuditObservation(obsID, ob, snap, opts, execIdent, started, 2,
+			fmt.Sprintf("audit workdir rejected: %v", err))
+	}
+
+	auditDir := confinedWorkDir
+	if rawCwd := strings.TrimSpace(*cwdFlag); rawCwd != "" {
+		cand := rawCwd
+		if !filepath.IsAbs(cand) {
+			cand = filepath.Join(confinedWorkDir, cand)
+		}
+		confinedCwd, cwdErr := confinePathToWorktree(snap.WorktreePath, cand)
+		if cwdErr != nil {
+			return blockedAuditObservation(obsID, ob, snap, opts, execIdent, started, 2,
+				fmt.Sprintf("audit --cwd rejected: %v", cwdErr))
+		}
+		auditDir = confinedCwd
+	}
+
+	// Confine --config (when provided) strictly inside snap.WorktreePath.
+	cfgPath := ""
+	if rawCfg := strings.TrimSpace(*configFlag); rawCfg != "" {
+		cand := rawCfg
+		if !filepath.IsAbs(cand) {
+			cand = filepath.Join(auditDir, cand)
+		}
+		confinedCfg, cfgErr := confinePathToWorktree(snap.WorktreePath, cand)
+		if cfgErr != nil {
+			return blockedAuditObservation(obsID, ob, snap, opts, execIdent, started, 2,
+				fmt.Sprintf("audit --config rejected: %v", cfgErr))
+		}
+		cfgPath = confinedCfg
+	}
+
+	report, runErr := audit.Run(ctx, audit.Options{
+		Workdir:          auditDir,
+		BaseRef:          baseRef,
+		ConfigPath:       cfgPath,
+		Staged:           *stagedFlag,
+		All:              *allFlag,
+		IncludeGenerated: *includeGenFlag,
+	})
+	finished := time.Now().UTC()
+
+	var (
+		exitStatus string
+		exitCode   int
+		rawOut     []byte
+	)
+	if runErr != nil {
+		rawOut = []byte(runErr.Error())
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			exitStatus = ExitTimedOut
+			exitCode = 124
+		} else if errors.Is(ctx.Err(), context.Canceled) {
+			exitStatus = ExitCancelled
+			exitCode = 130
+		} else {
+			exitStatus = ExitBlocked
+			exitCode = 1
+		}
+	} else {
+		b, mErr := json.Marshal(report)
+		if mErr != nil {
+			rawOut = []byte(fmt.Sprintf("audit passed=%t errors=%d warnings=%d", report.Passed, report.ErrorCount, report.WarningCount))
+		} else {
+			rawOut = b
+		}
+		if report.Passed {
+			exitStatus = ExitPassed
+			exitCode = 0
+		} else {
+			exitStatus = ExitFailed
+			exitCode = 1
+		}
+	}
+
+	var existingArtifacts []string
+	for _, art := range ob.RequiredArtifacts {
+		p := art
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(snap.WorktreePath, art)
+		}
+		if _, statErr := os.Stat(p); statErr == nil {
+			existingArtifacts = append(existingArtifacts, art)
+		}
+	}
+
+	sum := sha256.Sum256(rawOut)
 	return Observation{
 		ObservationID:    obsID,
 		ObligationID:     ob.ID,

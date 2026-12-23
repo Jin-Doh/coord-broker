@@ -24,8 +24,8 @@ Use `coord-broker` whenever multiple agent sessions work on the same repository,
 - `coord_enqueue_ship` / `coord_train_status` — enqueue a branch into the Autonomous Ship Train (immutable pin, never mutates user branch) and inspect train/queue state.
 - `coord_register_invariant` / `coord_promote_immunity` / `coord_override_invariant` — manage machine-checkable invariant firewall rules and single-session overrides.
 - `coord_alloc_sequence` — atomically reserve the next monotonic migration sequence number (`00016` after `00015`).
-- `coord_goal_lock` / `coord_goal_add_obligation` / `coord_goal_verify` / `coord_goal_status` / `coord_goal_record_evidence` / `coord_goal_record_defect` — native Go Traceknot Proof-Carrying Goal Contract engine: freeze immutable `Test Basis` + `Mandatory Obligations` (monotonic SHA-256 ratchet; anti-theater rejects trivial no-op verifiers), execute `HEAD`+worktree snapshot-bound verification, and enforce delivery (`git push` / MR create) and false-completion Stop gates regardless of Orchestrator or Swarm mode. Only operator CLI (`coord-broker goal unlock|accept-risk`) or Control Room UI can unlock or accept risk.
-- `coord_open_board` — open the interactive multilingual **Coord-chan Decision Queue Control Room** MCP App (`en` / `ko` / `zh` / `ja`) in the side pane (`aux_pane`) or full page (`global`), featuring the Global 3-Level Kill Switch bar, Autonomy Budgets, primary Decision Queue (`[Approve]`/`[Reject]`/`[Downgrade]`), Traceknot Goal Contracts, and collapsible Mesh Telemetry drawer (Conflicts, Sessions, Ship Train, Invariant Firewall, Self-Healing Jobs).
+- `coord_goal_lock` / `coord_goal_add_obligation` / `coord_goal_verify` / `coord_goal_status` / `coord_goal_record_evidence` / `coord_goal_record_defect` — native Go Traceknot Proof-Carrying Goal Contract engine: freeze immutable `Test Basis` + `Mandatory Obligations` (monotonic SHA-256 ratchet; anti-theater rejects trivial no-op verifiers), automatically attach `OBL-AUTO-HARDCODING-AUDIT` (`coord-broker audit`) on all goals plus `OBL-AUTO-ADVERSARIAL-ZT-QA` on `release` goals and `local -> release` upgrades, execute `HEAD`+worktree snapshot-bound verification, and enforce delivery (`git push` / MR create) and false-completion Stop gates regardless of Orchestrator or Swarm mode. Only operator CLI (`coord-broker goal unlock|accept-risk`) or Control Room UI can unlock or accept risk.
+- `coord_open_board` — open the interactive multilingual **Coord-chan Decision Queue Control Room** MCP App (`en` / `ko` / `zh` / `ja`) in the side pane (`aux_pane`) or full page (`global`), featuring the Global 3-Level Kill Switch bar, Repo Filter + Cross-Repo Pending indicator, Unified Decision Queue (`[Approve]`/`[Reject]`/`[Downgrade]`, Traceknot obligations/defects, escalated threads), Session Detail Drawer, and collapsible Mesh Telemetry drawer. Operator actions (`approve_obligation`, `accept_risk`, `resolve_decision`, `unlock_goal`, `resolve_thread`) automatically enqueue `wakeup_events` so the bundled `wakeup worker` sidecar wakes idle Antigravity sessions immediately (batching multi-obligation approvals until actionable, or injecting an urgent notice when already running).
 
 ## CLI Utilities
 
@@ -68,6 +68,9 @@ coord-broker wakeup drain [--db PATH]
 coord-broker wakeup status [--limit 20] [--db PATH]
 coord-broker wakeup opt-out [--session <SID> | --global] [--reason <TEXT>] [--db PATH]
 coord-broker wakeup opt-in [--session <SID> | --global] [--db PATH]
+
+# Pure-Go diff-scoped hardcoding & hygiene auditor (optional .coord-audit.json)
+coord-broker audit [--cwd PATH] [--base REF] [--staged] [--all] [--config PATH] [--json]
 
 # Opt-in pre-commit guard, pruning, and status
 coord-broker guard pre-commit [--cwd PATH] [--session ID] [--json]

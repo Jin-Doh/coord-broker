@@ -23,6 +23,10 @@ export interface Messages {
   confirmArmed: string;
   pruneDoneToast: string;
   markDoneToast: (id: string) => string;
+  goalUnlockedToast: (id: string) => string;
+  wakeupTriggered: string;
+  wakeupMoreApprovalsPending: string;
+  wakeupAlreadyRunning: string;
   decFilterAria: string;
   decFilterAll: string;
   decFilterPolicy: string;
@@ -310,6 +314,10 @@ const EN: Messages = {
   confirmArmed: "Confirm?",
   pruneDoneToast: "Stale sessions pruned",
   markDoneToast: (id) => `Marked ${id} done`,
+  goalUnlockedToast: (id) => `Goal ${id} unlocked`,
+  wakeupTriggered: "Session wakeup triggered",
+  wakeupMoreApprovalsPending: "Approved — waiting for remaining approvals before waking session",
+  wakeupAlreadyRunning: "Session is already running (urgent notice injected)",
   decFilterAria: "Filter decisions by category",
   decFilterAll: "All",
   decFilterPolicy: "L3 Policy",
@@ -630,6 +638,10 @@ const KO: Messages = {
   confirmArmed: "다시 클릭 확인",
   pruneDoneToast: "비활성 세션을 정리했습니다",
   markDoneToast: (id) => `${id} 완료 처리됨`,
+  goalUnlockedToast: (id) => `목표 ${id} 잠금 해제됨`,
+  wakeupTriggered: "세션 자동 깨움 요청됨",
+  wakeupMoreApprovalsPending: "승인 반영됨 — 남은 승인 완료 후 세션을 깨웁니다",
+  wakeupAlreadyRunning: "세션이 이미 실행 중입니다 (긴급 알림 주입됨)",
   decFilterAria: "결정 카테고리 필터",
   decFilterAll: "전체",
   decFilterPolicy: "L3 정책",
@@ -950,6 +962,10 @@ const ZH: Messages = {
   confirmArmed: "再次点击确认",
   pruneDoneToast: "已清理闲置会话",
   markDoneToast: (id) => `已标记 ${id} 完成`,
+  goalUnlockedToast: (id) => `已解锁目标 ${id}`,
+  wakeupTriggered: "已触发会话自动唤醒",
+  wakeupMoreApprovalsPending: "已批准 — 待其余审批完成后自动唤醒会话",
+  wakeupAlreadyRunning: "会话已在运行中（已注入紧急通知）",
   decFilterAria: "按类别筛选决策",
   decFilterAll: "全部",
   decFilterPolicy: "L3 策略",
@@ -1270,6 +1286,10 @@ const JA: Messages = {
   confirmArmed: "再クリックで確定",
   pruneDoneToast: "待機セッションを整理しました",
   markDoneToast: (id) => `${id} を完了にしました`,
+  goalUnlockedToast: (id) => `目標 ${id} のロックを解除しました`,
+  wakeupTriggered: "セッション自動起動を送信しました",
+  wakeupMoreApprovalsPending: "承認済み — 残りの承認完了後にセッションを起動します",
+  wakeupAlreadyRunning: "セッションは実行中です（緊急通知を注入しました）",
   decFilterAria: "決定カテゴリで絞り込み",
   decFilterAll: "すべて",
   decFilterPolicy: "L3 ポリシー",

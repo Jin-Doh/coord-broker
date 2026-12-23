@@ -595,3 +595,261 @@ func TestQARegressionsP1_1_2_3_4(t *testing.T) {
 		t.Fatalf("escalated enqueue returned %+v err=%v, want skipped/thread_not_open", evEsc, err)
 	}
 }
+
+func TestControlRoomWakeupEnqueueDrainAndCooldownBypass(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	cfg := Config{
+		RecipientCooldown: 60 * time.Second,
+		PairCooldown:      45 * time.Second,
+		MaxPerThread:      2,
+		MaxPerHour:        1,
+		GlobalCap15m:      4,
+		Now:               func() time.Time { return now },
+	}
+	runner := &fakeRunner{
+		states: map[string]RecipientState{
+			"sess-worker":  {Known: true, RunState: "RUN_STATE_IDLE"},
+			"sess-running": {Known: true, RunState: "RUN_STATE_RUNNING"},
+			"sess-sub":     {Known: true, RunState: "RUN_STATE_IDLE", IsSubagent: true},
+		},
+	}
+
+	// 1. Back-to-back Control Room approvals for the SAME recipient within 1 second BOTH deliver
+	//    (bypassing 60s recipient_cooldown and MaxPerHour=1).
+	ev1, err := EnqueueForControlRoom(ctx, st, cfg, ControlRoomRequest{
+		EventKey:         "obl:goal-1:OBL-01:abc123456789",
+		RepoRoot:         "/repo/app",
+		RecipientSession: "sess-worker",
+		Action:           "approve_obligation",
+		Message:          "Operator approved OBL-01. Resume verification and delivery.",
+	})
+	if err != nil || ev1.Status != StatusPending {
+		t.Fatalf("control-room enqueue 1 = (%+v, %v), want pending", ev1, err)
+	}
+	if ev1.ThreadID != ControlRoomThreadPrefix+"obl:goal-1:OBL-01:abc123456789" || ev1.SenderSession != ControlRoomSender || ev1.Title != "[Control Room] approve_obligation" {
+		t.Fatalf("unexpected control-room event fields: %+v", ev1)
+	}
+
+	// Duplicate EventKey MUST be idempotent and return the same EventID without creating a second row.
+	evDup, err := EnqueueForControlRoom(ctx, st, cfg, ControlRoomRequest{
+		EventKey:         "obl:goal-1:OBL-01:abc123456789",
+		RepoRoot:         "/repo/app",
+		RecipientSession: "sess-worker",
+		Action:           "approve_obligation",
+		Message:          "Duplicate call",
+	})
+	if err != nil || evDup.EventID != ev1.EventID {
+		t.Fatalf("duplicate control-room enqueue = (%+v, %v), want event_id=%q", evDup, err, ev1.EventID)
+	}
+
+	now = now.Add(time.Second)
+	ev2, err := EnqueueForControlRoom(ctx, st, cfg, ControlRoomRequest{
+		EventKey:         "dec:dec-42:approved",
+		RepoRoot:         "/repo/app",
+		RecipientSession: "sess-worker",
+		Action:           "resolve_decision",
+		Title:            "[Control Room] L3 Approved\x1b[32m\nExtra",
+		Message:          "Operator approved L3 decision dec-42. Retry your command.",
+	})
+	if err != nil || ev2.Status != StatusPending {
+		t.Fatalf("control-room enqueue 2 = (%+v, %v), want pending", ev2, err)
+	}
+	if strings.Contains(ev2.Title, "\n") || strings.Contains(ev2.Title, "\x1b") {
+		t.Fatalf("title not sanitized: %q", ev2.Title)
+	}
+
+	dr, err := DrainPending(ctx, st, cfg, runner)
+	if err != nil || dr.Sent != 2 || runner.count() != 2 {
+		t.Fatalf("back-to-back control-room drain = (%+v, %v, sent=%d), want 2 sent", dr, err, runner.count())
+	}
+
+	// 2. Explicit session opt-out and done session MUST still be skipped.
+	if _, err := SetOptOut(ctx, st, "sess-muted", false, "muted by operator"); err != nil {
+		t.Fatalf("SetOptOut: %v", err)
+	}
+	evMuted, err := EnqueueForControlRoom(ctx, st, cfg, ControlRoomRequest{
+		EventKey:         "unlock:goal-2:1",
+		RepoRoot:         "/repo/app",
+		RecipientSession: "sess-muted",
+		Action:           "unlock_goal",
+		Message:          "Goal unlocked.",
+	})
+	if err != nil || evMuted.Status != StatusSkipped || evMuted.SkipReason != "recipient_opted_out" {
+		t.Fatalf("muted recipient = (%+v, %v), want skipped/recipient_opted_out", evMuted, err)
+	}
+
+	if _, err := st.UpsertSession(model.SessionRecord{SessionID: "sess-done", RepoRoot: "/repo/app", Status: model.StatusDone}); err != nil {
+		t.Fatalf("UpsertSession done: %v", err)
+	}
+	evDone, err := EnqueueForControlRoom(ctx, st, cfg, ControlRoomRequest{
+		EventKey:         "risk:goal-3:def-1",
+		RepoRoot:         "/repo/app",
+		RecipientSession: "sess-done",
+		Action:           "accept_risk",
+		Message:          "Risk accepted.",
+	})
+	if err != nil || evDone.Status != StatusSkipped || evDone.SkipReason != "recipient_done" {
+		t.Fatalf("done recipient = (%+v, %v), want skipped/recipient_done", evDone, err)
+	}
+
+	// 3. Invalid recipient ID is skipped cleanly.
+	evBad, err := EnqueueForControlRoom(ctx, st, cfg, ControlRoomRequest{
+		EventKey:         "bad:1",
+		RecipientSession: "--as-user",
+		Action:           "resolve_decision",
+		Message:          "Bad recipient.",
+	})
+	if err != nil || evBad.Status != StatusSkipped || evBad.SkipReason != "invalid_recipient_id" {
+		t.Fatalf("invalid recipient = (%+v, %v), want skipped/invalid_recipient_id", evBad, err)
+	}
+
+	// 4. RUN_STATE_RUNNING converts cleanly into urgent injection; IsSubagent is skipped cleanly.
+	evRun, err := EnqueueForControlRoom(ctx, st, cfg, ControlRoomRequest{
+		EventKey:         "thr:thr-99:agreed",
+		RepoRoot:         "/repo/app",
+		RecipientSession: "sess-running",
+		Action:           "resolve_thread",
+		Message:          "Operator force-agreed thread thr-99.",
+	})
+	if err != nil || evRun.Status != StatusPending {
+		t.Fatalf("running enqueue = (%+v, %v)", evRun, err)
+	}
+	evSub, err := EnqueueForControlRoom(ctx, st, cfg, ControlRoomRequest{
+		EventKey:         "verify:goal-1:run-9",
+		RepoRoot:         "/repo/app",
+		RecipientSession: "sess-sub",
+		Action:           "verify_finished",
+		Message:          "Verification finished.",
+	})
+	if err != nil || evSub.Status != StatusPending {
+		t.Fatalf("subagent enqueue = (%+v, %v)", evSub, err)
+	}
+	dr2, err := DrainPending(ctx, st, cfg, runner)
+	if err != nil || dr2.Sent != 0 || dr2.Skipped != 2 || runner.count() != 2 {
+		t.Fatalf("running/subagent drain = (%+v, %v, sent=%d), want 0 sent / 2 skipped", dr2, err, runner.count())
+	}
+	injs, err := daemon.PopPendingInjections(ctx, st, "sess-running", true)
+	if err != nil || len(injs) != 1 || injs[0].Source != "wakeup" || injs[0].Priority != "urgent" || injs[0].Body != evRun.Message {
+		t.Fatalf("expected urgent injection for running recipient, got %+v err=%v", injs, err)
+	}
+	gotSub, err := GetEvent(ctx, st, evSub.EventID)
+	if err != nil || gotSub.Status != StatusSkipped || gotSub.SkipReason != "recipient_is_subagent" {
+		t.Fatalf("subagent event = (%+v, %v), want skipped/recipient_is_subagent", gotSub, err)
+	}
+
+	// 5. Global 15m circuit breaker (GlobalCap15m=4) still caps runaway Control Room events.
+	//    2 events already sent; enqueue 2 more (total 4 sent), then the 5th MUST hit global_rate_cap.
+	for i, key := range []string{"burst:3", "burst:4"} {
+		ev, err := EnqueueForControlRoom(ctx, st, cfg, ControlRoomRequest{
+			EventKey:         key,
+			RepoRoot:         "/repo/app",
+			RecipientSession: "sess-worker",
+			Action:           "approve_obligation",
+			Message:          "Burst approval " + key,
+		})
+		if err != nil || ev.Status != StatusPending {
+			t.Fatalf("burst %d enqueue = (%+v, %v), want pending", i, ev, err)
+		}
+	}
+	drBurst, err := DrainPending(ctx, st, cfg, runner)
+	if err != nil || drBurst.Sent != 2 || runner.count() != 4 {
+		t.Fatalf("burst drain = (%+v, %v, sent=%d), want 2 sent (4 total)", drBurst, err, runner.count())
+	}
+	evCapped, err := EnqueueForControlRoom(ctx, st, cfg, ControlRoomRequest{
+		EventKey:         "burst:5",
+		RepoRoot:         "/repo/app",
+		RecipientSession: "sess-worker",
+		Action:           "approve_obligation",
+		Message:          "Should hit global cap.",
+	})
+	if err != nil || evCapped.Status != StatusSkipped || evCapped.SkipReason != "global_rate_cap" {
+		t.Fatalf("global cap = (%+v, %v), want skipped/global_rate_cap", evCapped, err)
+	}
+
+	// 6. Normal agent-to-agent EnqueueForCoordResult cooldowns remain 100% unchanged!
+	stAgent := openTestStore(t)
+	agentCfg := Config{
+		RecipientCooldown: 60 * time.Second,
+		PairCooldown:      45 * time.Second,
+		MaxPerThread:      3,
+		MaxPerHour:        12,
+		GlobalCap15m:      20,
+		Now:               func() time.Time { return now },
+	}
+	agentRunner := &fakeRunner{}
+	if _, err := EnqueueForCoordResult(ctx, stAgent, agentCfg, EnqueueRequest{
+		ThreadID: "thr-ag-1", Round: 1, SenderSession: "sess-a", RecipientSession: "sess-b",
+		Intent: "split", ThreadStatus: model.ThreadOpen,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if drAg, err := DrainPending(ctx, stAgent, agentCfg, agentRunner); err != nil || drAg.Sent != 1 {
+		t.Fatalf("agent drain 1 = (%+v, %v)", drAg, err)
+	}
+	evAgCD, err := EnqueueForCoordResult(ctx, stAgent, agentCfg, EnqueueRequest{
+		ThreadID: "thr-ag-2", Round: 1, SenderSession: "sess-c", RecipientSession: "sess-b",
+		Intent: "split", ThreadStatus: model.ThreadOpen,
+	})
+	if err != nil || evAgCD.Status != StatusSkipped || evAgCD.SkipReason != "recipient_cooldown" {
+		t.Fatalf("normal agent cooldown = (%+v, %v), want skipped/recipient_cooldown", evAgCD, err)
+	}
+}
+
+func TestControlRoomWakeupSpoofingBlocked(t *testing.T) {
+	// 1. isControlRoomEvent MUST require BOTH reserved thread prefix AND reserved sender.
+	if isControlRoomEvent("thr-123", ControlRoomSender) {
+		t.Fatal("expected isControlRoomEvent=false when only sender matches control-room")
+	}
+	if isControlRoomEvent(ControlRoomThreadPrefix+"fake", "sess-agent") {
+		t.Fatal("expected isControlRoomEvent=false when only thread prefix matches control-room:")
+	}
+	if !isControlRoomEvent(ControlRoomThreadPrefix+"obl:1", ControlRoomSender) {
+		t.Fatal("expected isControlRoomEvent=true when both prefix and sender match")
+	}
+
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 11, 0, 0, 0, time.UTC)
+	cfg := Config{
+		RecipientCooldown: 60 * time.Second,
+		PairCooldown:      45 * time.Second,
+		MaxPerThread:      3,
+		MaxPerHour:        12,
+		GlobalCap15m:      20,
+		Now:               func() time.Time { return now },
+	}
+	runner := &fakeRunner{}
+
+	// Prime recipient cooldown for sess-target.
+	if _, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-real-1", Round: 1, SenderSession: "sess-a", RecipientSession: "sess-target",
+		Intent: "split", ThreadStatus: model.ThreadOpen,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if dr, err := DrainPending(ctx, st, cfg, runner); err != nil || dr.Sent != 1 {
+		t.Fatalf("initial drain = (%+v, %v), want 1 sent", dr, err)
+	}
+
+	// 2. Spoofed sender_session or thread_id in EnqueueForCoordResult MUST be skipped with reserved_control_room_identity
+	//    and NEVER bypass recipient_cooldown / pair_pingpong_cooldown.
+	spoofCases := []EnqueueRequest{
+		{ThreadID: "thr-spoof-1", Round: 1, SenderSession: ControlRoomSender, RecipientSession: "sess-target", Intent: "bypass", ThreadStatus: model.ThreadOpen},
+		{ThreadID: "thr-spoof-2", Round: 1, SenderSession: "Control-Room", RecipientSession: "sess-target", Intent: "bypass", ThreadStatus: model.ThreadOpen},
+		{ThreadID: ControlRoomThreadPrefix + "fake-1", Round: 1, SenderSession: "sess-a", RecipientSession: "sess-target", Intent: "bypass", ThreadStatus: model.ThreadOpen},
+		{ThreadID: "CONTROL-ROOM:fake-2", Round: 1, SenderSession: "sess-a", RecipientSession: "sess-target", Intent: "bypass", ThreadStatus: model.ThreadOpen},
+		{ThreadID: ControlRoomThreadPrefix + "fake-3", Round: 1, SenderSession: ControlRoomSender, RecipientSession: "sess-target", Intent: "bypass", ThreadStatus: model.ThreadOpen},
+		{ThreadID: "thr-spoof-recip", Round: 1, SenderSession: "sess-a", RecipientSession: ControlRoomSender, Intent: "bypass", ThreadStatus: model.ThreadOpen},
+	}
+	for _, req := range spoofCases {
+		ev, err := EnqueueForCoordResult(ctx, st, cfg, req)
+		if err != nil || ev.Status != StatusSkipped || ev.SkipReason != "reserved_control_room_identity" {
+			t.Fatalf("spoof req %+v = (%+v, %v), want skipped/reserved_control_room_identity", req, ev, err)
+		}
+	}
+	if dr, err := DrainPending(ctx, st, cfg, runner); err != nil || dr.Sent != 0 || runner.count() != 1 {
+		t.Fatalf("spoof drain = (%+v, %v, sent=%d), want 0 additional sends", dr, err, runner.count())
+	}
+}

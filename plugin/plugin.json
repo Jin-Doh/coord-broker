@@ -1,7 +1,7 @@
 {
   "name": "coord-broker",
   "displayName": "Coord Broker",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Local multi-session coordination broker, zero-pollution 3-way worktree conflict detector, zero-token CI/event watchers, and interactive multilingual Coord-chan MCP App dashboard for Antigravity.",
   "logo": "assets/logo.png",
   "author": {
