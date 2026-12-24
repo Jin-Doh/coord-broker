@@ -129,6 +129,7 @@ export interface Messages {
   decAstLabel: string;
   decTreeLabel: string;
   decApproveObligation: string;
+  decApproveAllGoal: (count: number) => string;
   decAcceptRisk: string;
   decInspectSession: string;
   decForceAgree: string;
@@ -195,6 +196,7 @@ export interface Messages {
   drawerOblSummaryPlaceholder: string;
   drawerConfirmApprove: string;
   drawerOblApprovedToast: (oblId: string) => string;
+  drawerGoalBatchApprovedToast: (count: number, goalId: string) => string;
   drawerOutputExcerpt: string;
   drawerExpectedResult: string;
   drawerMinIndependence: string;
@@ -424,6 +426,7 @@ const EN: Messages = {
   decAstLabel: "ast",
   decTreeLabel: "tree",
   decApproveObligation: "Approve Obligation",
+  decApproveAllGoal: (n) => `Approve All (${n})`,
   decAcceptRisk: "Accept Risk",
   decInspectSession: "Inspect Session",
   decForceAgree: "Force Agree",
@@ -511,6 +514,7 @@ const EN: Messages = {
   drawerOblSummaryPlaceholder: "Operator verification summary…",
   drawerConfirmApprove: "Confirm Approval",
   drawerOblApprovedToast: (id) => `Obligation ${id} approved`,
+  drawerGoalBatchApprovedToast: (n, id) => `Approved all ${n} obligations on ${id}`,
   drawerOutputExcerpt: "Output excerpt",
   drawerExpectedResult: "Expected",
   drawerMinIndependence: "Independence",
@@ -748,6 +752,7 @@ const KO: Messages = {
   decAstLabel: "ast",
   decTreeLabel: "tree",
   decApproveObligation: "의무 승인",
+  decApproveAllGoal: (n) => `전체 일괄 승인 (${n})`,
   decAcceptRisk: "위험 수용",
   decInspectSession: "세션 상세",
   decForceAgree: "강제 합의",
@@ -835,6 +840,7 @@ const KO: Messages = {
   drawerOblSummaryPlaceholder: "운영자 확인 요약…",
   drawerConfirmApprove: "승인 확인",
   drawerOblApprovedToast: (id) => `의무 승인 완료: ${id}`,
+  drawerGoalBatchApprovedToast: (n, id) => `의무 ${n}건 일괄 승인 완료: ${id}`,
   drawerOutputExcerpt: "출력 발췌",
   drawerExpectedResult: "기대 결과",
   drawerMinIndependence: "독립성",
@@ -1072,6 +1078,7 @@ const ZH: Messages = {
   decAstLabel: "ast",
   decTreeLabel: "tree",
   decApproveObligation: "批准义务",
+  decApproveAllGoal: (n) => `一键全部批准 (${n})`,
   decAcceptRisk: "接受风险",
   decInspectSession: "查看会话",
   decForceAgree: "强制达成",
@@ -1159,6 +1166,7 @@ const ZH: Messages = {
   drawerOblSummaryPlaceholder: "操作员核验摘要…",
   drawerConfirmApprove: "确认批准",
   drawerOblApprovedToast: (id) => `义务已批准: ${id}`,
+  drawerGoalBatchApprovedToast: (n, id) => `已一键批准 ${n} 项义务: ${id}`,
   drawerOutputExcerpt: "输出摘录",
   drawerExpectedResult: "预期结果",
   drawerMinIndependence: "独立性",
@@ -1396,6 +1404,7 @@ const JA: Messages = {
   decAstLabel: "ast",
   decTreeLabel: "tree",
   decApproveObligation: "義務を承認",
+  decApproveAllGoal: (n) => `一括承認 (${n})`,
   decAcceptRisk: "リスク受容",
   decInspectSession: "セッション詳細",
   decForceAgree: "強制合意",
@@ -1483,6 +1492,7 @@ const JA: Messages = {
   drawerOblSummaryPlaceholder: "オペレーター確認サマリー…",
   drawerConfirmApprove: "承認を確定",
   drawerOblApprovedToast: (id) => `義務を承認しました: ${id}`,
+  drawerGoalBatchApprovedToast: (n, id) => `${n}件の義務を一括承認しました: ${id}`,
   drawerOutputExcerpt: "出力抜粋",
   drawerExpectedResult: "期待結果",
   drawerMinIndependence: "独立性",

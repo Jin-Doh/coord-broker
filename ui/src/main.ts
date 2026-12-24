@@ -1711,6 +1711,63 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     return ok;
   }
 
+  async function approveGoalBatchAction(params: {
+    goalId: string;
+    expectedSnapshotId: string;
+    expectedContractHash?: string;
+    count: number;
+  }): Promise<boolean> {
+    const keys = [`tk-batch:${params.goalId}`];
+    for (const dec of snapshot?.decisions ?? []) {
+      if (dec.goal_id === params.goalId && dec.source === "traceknot_obligation") {
+        keys.push(dec.decision_id);
+        if (dec.obligation_id) keys.push(`tk-obl:${params.goalId}:${dec.obligation_id}`);
+      }
+    }
+    if (isDecisionBusy(keys)) return false;
+    markBusy(keys, true);
+    mutationSeq += 1;
+    pollSeq += 1;
+    let ok = false;
+    try {
+      const args: Record<string, unknown> = {
+        goal_id: params.goalId,
+        expected_snapshot_id: params.expectedSnapshotId,
+        repo_root: selectedRepo,
+        include_done: includeDone,
+      };
+      if (params.expectedContractHash) args.expected_contract_hash = params.expectedContractHash;
+      const res = await client.callServerTool({
+        name: "coord_app_approve_goal_batch",
+        arguments: args,
+      });
+      mutationSeq += 1;
+      pollSeq += 1;
+      if (res.isError) {
+        lastError = extractToolError(res);
+        showToast(lastError);
+      } else {
+        const next = extractSnapshot(res);
+        if (next) {
+          applySnapshot(next);
+        }
+        openInlineFormKey = "";
+        drawerInlineFormKey = "";
+        lastError = "";
+        ok = true;
+        const baseMsg = t().drawerGoalBatchApprovedToast(params.count, shortID(params.goalId));
+        showToast(formatActionToastWithWakeup(baseMsg, next?.last_action_wakeup, t()));
+        if (drawerSessionId) void fetchSessionDetail(drawerSessionId, drawerGoalId, { silent: true });
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      showToast(lastError);
+    } finally {
+      markBusy(keys, false);
+    }
+    return ok;
+  }
+
   async function acceptRiskAction(params: {
     goalId: string;
     targetId: string;
@@ -2841,6 +2898,22 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
             banner.appendChild(
               el("span", undefined, msg.drawerGateAwaitingApproval(Math.max(1, awaitingIds.length), awaitingIds.join(", "))),
             );
+            const snapForBatch = gd.latest_run?.snapshot_id || g.last_snapshot_id || "";
+            if (awaitingIds.length >= 2 && snapForBatch) {
+              const batchBusy = isDecisionBusy([`tk-batch:${g.goal_id}`]);
+              const batchBtn = el("button", "btn-mint", msg.decApproveAllGoal(awaitingIds.length));
+              batchBtn.type = "button";
+              batchBtn.disabled = batchBusy;
+              batchBtn.addEventListener("click", () => {
+                void approveGoalBatchAction({
+                  goalId: g.goal_id,
+                  expectedSnapshotId: snapForBatch,
+                  expectedContractHash: g.contract_hash,
+                  count: awaitingIds.length,
+                });
+              });
+              banner.appendChild(batchBtn);
+            }
           } else if (dg.reason) {
             banner.appendChild(el("span", undefined, dg.reason));
           }
@@ -3755,6 +3828,43 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       emptyBox.appendChild(resetBtn);
       decSec.appendChild(emptyBox);
     } else {
+      // One-click batch approve bar for any goal with >= 2 pending Traceknot obligation cards
+      const oblGroups = new Map<string, { count: number; snapshotId: string; contractHash: string; label: string }>();
+      for (const entry of visibleEntries) {
+        const c = entry.card;
+        if (c.status === "pending" && c.source === "traceknot_obligation" && c.goal_id && c.snapshot_id) {
+          const prev = oblGroups.get(c.goal_id);
+          if (prev) {
+            prev.count += 1;
+          } else {
+            oblGroups.set(c.goal_id, {
+              count: 1,
+              snapshotId: c.snapshot_id,
+              contractHash: c.contract_hash ?? "",
+              label: c.session_label || shortID(c.goal_id),
+            });
+          }
+        }
+      }
+      for (const [gid, grp] of oblGroups.entries()) {
+        if (grp.count < 2) continue;
+        const bar = el("div", "delivery-gate-banner is-awaiting");
+        bar.setAttribute("data-goal-batch-bar", gid);
+        bar.appendChild(el("strong", undefined, `${grp.label} (${shortID(gid)})`));
+        const batchBtn = el("button", "btn-mint", msg.decApproveAllGoal(grp.count));
+        batchBtn.type = "button";
+        batchBtn.disabled = isDecisionBusy([`tk-batch:${gid}`]);
+        batchBtn.addEventListener("click", () => {
+          void approveGoalBatchAction({
+            goalId: gid,
+            expectedSnapshotId: grp.snapshotId,
+            expectedContractHash: grp.contractHash,
+            count: grp.count,
+          });
+        });
+        bar.appendChild(batchBtn);
+        decSec.appendChild(bar);
+      }
       const dList = el("div", "decision-list");
       visibleEntries.forEach((entry, idx) => {
         const cardEl = renderDecisionCard(entry.card, msg, false, entry.priorCount);

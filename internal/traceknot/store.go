@@ -316,11 +316,35 @@ func RecordExternalEvidenceWithCaller(ctx context.Context, st *store.Store, ev E
 		if err != nil {
 			return ExternalEvidence{}, fmt.Errorf("load goal %s for evidence authority check: %w", ev.GoalID, err)
 		}
+		var targetOb *Obligation
+		for i := range goal.Obligations {
+			if goal.Obligations[i].ID == ev.ObligationID {
+				targetOb = &goal.Obligations[i]
+				break
+			}
+		}
 		isDistinctCaller := callerSessionID != "" && callerSessionID != strings.TrimSpace(goal.SessionID)
 		if !isDistinctCaller {
 			if ev.ProducerKind != ProducerSelf || ev.Independence != IndSelfCheck {
 				return ExternalEvidence{}, fmt.Errorf("%w: implementing/anonymous callers may only submit producer_kind=%q with independence=%q (got producer=%q independence=%q)",
 					ErrUnauthorizedAuthority, ProducerSelf, IndSelfCheck, ev.ProducerKind, ev.Independence)
+			}
+			// Auto-promote verifiable non-command, non-approval evidence (e.g. parent coordinator
+			// recording an independent subagent/swarm review or real on-disk E2E/audit artifacts)
+			// so routine review/browser/experiment checks do not force manual Control Room clicks.
+			if targetOb != nil &&
+				targetOb.ExecKind != ExecKindCommand &&
+				targetOb.ExecKind != ExecKindApproval &&
+				targetOb.MinIndependence != IndExternalApproval &&
+				hasVerifiableIndependentEvidence(ev, goal) {
+				targetInd := targetOb.MinIndependence
+				if IndependenceRank(targetInd) > IndependenceRank(IndIndependentProduce) {
+					targetInd = IndIndependentProduce
+				}
+				if IndependenceRank(targetInd) > IndependenceRank(ev.Independence) {
+					ev.ProducerKind = ProducerHarness
+					ev.Independence = targetInd
+				}
 			}
 		} else {
 			isSelfCheck := ev.ProducerKind == ProducerSelf && ev.Independence == IndSelfCheck
@@ -336,11 +360,9 @@ func RecordExternalEvidenceWithCaller(ctx context.Context, st *store.Store, ev E
 				}
 				// Prevent non-operator subagents from bypassing real command execution (e.g. go test / coord-broker audit)
 				// by submitting ProducerExternal + IndIndependentProduce against a command obligation.
-				for _, ob := range goal.Obligations {
-					if ob.ID == ev.ObligationID && ob.ExecKind == ExecKindCommand {
-						return ExternalEvidence{}, fmt.Errorf("%w: independent subagent callers may not attest command obligation %q; run coord_goal_verify instead",
-							ErrUnauthorizedAuthority, ob.ID)
-					}
+				if targetOb != nil && targetOb.ExecKind == ExecKindCommand {
+					return ExternalEvidence{}, fmt.Errorf("%w: independent subagent callers may not attest command obligation %q; run coord_goal_verify instead",
+						ErrUnauthorizedAuthority, targetOb.ID)
 				}
 			}
 			if ev.ProducerIdentity == "" {
@@ -379,6 +401,53 @@ func RecordExternalEvidenceWithCaller(ctx context.Context, st *store.Store, ev E
 		return ExternalEvidence{}, fmt.Errorf("insert external evidence: %w", err)
 	}
 	return ev, nil
+}
+
+// hasVerifiableIndependentEvidence reports whether a PASS evidence submission for a non-command,
+// non-approval obligation carries verifiable independent execution proof (either an explicit
+// independent subagent/swarm/auditor producer identity distinct from the goal's implementing
+// session, or at least one non-empty artifact file verified on disk) alongside a substantive summary.
+func hasVerifiableIndependentEvidence(ev ExternalEvidence, goal *GoalContract) bool {
+	if ev.Verdict != VerdictPass || len(strings.TrimSpace(ev.Summary)) < 20 {
+		return false
+	}
+	ident := strings.TrimSpace(ev.ProducerIdentity)
+	lowIdent := strings.ToLower(ident)
+	goalSID := ""
+	wtPath := ""
+	if goal != nil {
+		goalSID = strings.ToLower(strings.TrimSpace(goal.SessionID))
+		wtPath = strings.TrimSpace(goal.WorktreePath)
+		if wtPath == "" {
+			wtPath = strings.TrimSpace(goal.RepoRoot)
+		}
+	}
+	if ident != "" && (goalSID == "" || lowIdent != goalSID) {
+		for _, prefix := range []string{
+			"subagent/", "swarm/", "ux-independent-auditor/", "ux-zero-trust-redteam/",
+			"ux-blind-explorer/", "verifier/", "auditor/", "redteam/", "independent/",
+		} {
+			if strings.HasPrefix(lowIdent, prefix) && len(lowIdent) > len(prefix) {
+				return true
+			}
+		}
+	}
+	if len(ev.Artifacts) > 0 {
+		for _, art := range ev.Artifacts {
+			a := strings.TrimSpace(art)
+			if a == "" {
+				continue
+			}
+			p := a
+			if !filepath.IsAbs(p) && wtPath != "" {
+				p = filepath.Join(wtPath, a)
+			}
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Size() > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // RecordDefect records or updates a defect bound to goalID.

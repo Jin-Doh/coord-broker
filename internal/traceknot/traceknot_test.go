@@ -1508,8 +1508,8 @@ func TestDiffAwareScopeCarryForward(t *testing.T) {
 			GoalID:           goal.GoalID,
 			ObligationID:     obID,
 			SnapshotID:       snap1.SnapshotID,
-			ProducerKind:     ProducerHuman,
-			ProducerIdentity: "operator",
+			ProducerKind:     ProducerExternal,
+			ProducerIdentity: "qa-subagent",
 			Independence:     IndIndependentProduce,
 			ExecKind:         ExecKindReview,
 			ExecIdentity:     "review/" + obID,
@@ -2046,5 +2046,193 @@ func TestDoneSessionPassedGoalSupersededAndUnmetStillBlocks(t *testing.T) {
 	})
 	if err != nil || gateD.Allowed {
 		t.Fatalf("anti-bypass failed: unmet goal C on done session must still block session D, got allowed=%t err=%v", gateD.Allowed, err)
+	}
+}
+
+func TestAutoPromoteVerifiableIndependentEvidenceAndOperatorCarryForward(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempGitRepo(t)
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+
+	goal, err := LockGoal(ctx, st, GoalContract{
+		GoalID:         "goal-zero-click",
+		SessionID:      "parent-coord-1",
+		RepoRoot:       repo,
+		WorktreePath:   repo,
+		Branch:         "main",
+		Summary:        "Zero-click verifiable evidence & operator carry-forward",
+		Assurance:      AssuranceRelease,
+		AutoFinalAudit: true,
+		Basis:          []BasisItem{{ID: "B1", Text: "feature verified"}},
+		Obligations: []Obligation{
+			{
+				ID:             "OBL-CMD",
+				BasisIDs:       []string{"B1"},
+				Summary:        "grep main",
+				RiskLevel:      RiskR2,
+				Mandatory:      true,
+				ExecKind:       ExecKindCommand,
+				Executable:     "grep",
+				Argv:           []string{"-q", "func main", "main.go"},
+				RequireCleanWT: true,
+			},
+			{
+				ID:              "OBL-BROWSER",
+				BasisIDs:        []string{"B1"},
+				Summary:         "Playwright live matrix",
+				RiskLevel:       RiskR3,
+				Mandatory:       true,
+				ExecKind:        ExecKindBrowser,
+				MinIndependence: IndIndependentProduce,
+				RequireCleanWT:  true,
+			},
+			{
+				ID:              "OBL-APPROVAL-ONLY",
+				BasisIDs:        []string{"B1"},
+				Summary:         "Explicit human sign-off",
+				RiskLevel:       RiskR3,
+				Mandatory:       true,
+				ExecKind:        ExecKindApproval,
+				MinIndependence: IndExternalApproval,
+				RequireCleanWT:  true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal: %v", err)
+	}
+	snap1, err := ComputeSnapshot(ctx, repo)
+	if err != nil {
+		t.Fatalf("ComputeSnapshot 1: %v", err)
+	}
+
+	// 1. Trivial self-check without subagent identity or real artifact MUST NOT auto-promote.
+	evTrivial, err := RecordExternalEvidenceWithCaller(ctx, st, ExternalEvidence{
+		GoalID:           goal.GoalID,
+		ObligationID:     "OBL-BROWSER",
+		SnapshotID:       snap1.SnapshotID,
+		ProducerKind:     ProducerSelf,
+		ProducerIdentity: "parent-coord-1",
+		Independence:     IndSelfCheck,
+		ExecKind:         ExecKindBrowser,
+		ExitStatus:       ExitPassed,
+		Verdict:          VerdictPass,
+		Summary:          "looks ok",
+	}, "parent-coord-1", false)
+	if err != nil {
+		t.Fatalf("RecordExternalEvidence trivial: %v", err)
+	}
+	if evTrivial.Independence != IndSelfCheck {
+		t.Fatalf("trivial self-check must not auto-promote, got %s", evTrivial.Independence)
+	}
+
+	// 2. Explicit ExecKindApproval MUST NEVER auto-promote even with subagent identity.
+	evAppr, err := RecordExternalEvidenceWithCaller(ctx, st, ExternalEvidence{
+		GoalID:           goal.GoalID,
+		ObligationID:     "OBL-APPROVAL-ONLY",
+		SnapshotID:       snap1.SnapshotID,
+		ProducerKind:     ProducerSelf,
+		ProducerIdentity: "subagent/other-999",
+		Independence:     IndSelfCheck,
+		ExecKind:         ExecKindApproval,
+		ExitStatus:       ExitPassed,
+		Verdict:          VerdictPass,
+		Summary:          "Attempt to auto-promote explicit human approval obligation",
+	}, "parent-coord-1", false)
+	if err != nil {
+		t.Fatalf("RecordExternalEvidence approval: %v", err)
+	}
+	if evAppr.Independence != IndSelfCheck {
+		t.Fatalf("ExecKindApproval must not auto-promote, got %s", evAppr.Independence)
+	}
+
+	// 3. Parent coordinator recording real subagent review & real on-disk Playwright artifact auto-promotes!
+	shot := filepath.Join(t.TempDir(), "desktop.png")
+	if err := os.WriteFile(shot, []byte("png-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	evBrowser, err := RecordExternalEvidenceWithCaller(ctx, st, ExternalEvidence{
+		GoalID:           goal.GoalID,
+		ObligationID:     "OBL-BROWSER",
+		SnapshotID:       snap1.SnapshotID,
+		ProducerKind:     ProducerSelf,
+		ProducerIdentity: "parent-coord-1",
+		Independence:     IndSelfCheck,
+		ExecKind:         ExecKindBrowser,
+		ExitStatus:       ExitPassed,
+		Verdict:          VerdictPass,
+		Summary:          "Desktop 1440x900 and Mobile 390x844 live Playwright check passed with 0 errors",
+		Artifacts:        []string{shot},
+	}, "parent-coord-1", false)
+	if err != nil {
+		t.Fatalf("RecordExternalEvidence browser artifact: %v", err)
+	}
+	if evBrowser.ProducerKind != ProducerHarness || evBrowser.Independence != IndIndependentProduce {
+		t.Fatalf("expected artifact-backed browser evidence promoted to harness/independent-producer, got %s/%s", evBrowser.ProducerKind, evBrowser.Independence)
+	}
+
+	evZT, err := RecordExternalEvidenceWithCaller(ctx, st, ExternalEvidence{
+		GoalID:           goal.GoalID,
+		ObligationID:     OblIDAutoAdversarialZTQA,
+		SnapshotID:       snap1.SnapshotID,
+		ProducerKind:     ProducerSelf,
+		ProducerIdentity: "subagent/267846d5-cea0-4f05-8303-e7d4d75915b9",
+		Independence:     IndSelfCheck,
+		ExecKind:         ExecKindReview,
+		ExitStatus:       ExitPassed,
+		Verdict:          VerdictPass,
+		Summary:          "Independent Zero-Trust QA subagent verified 0 P0/P1 defects on final clean snapshot",
+	}, "parent-coord-1", false)
+	if err != nil {
+		t.Fatalf("RecordExternalEvidence ZT QA: %v", err)
+	}
+	if evZT.ProducerKind != ProducerHarness || evZT.Independence != IndIndependentProduce {
+		t.Fatalf("expected subagent-backed ZT QA promoted to harness/independent-producer, got %s/%s", evZT.ProducerKind, evZT.Independence)
+	}
+
+	// Operator approves the ONLY explicit ExecKindApproval obligation once on snap1.
+	if _, err := RunVerification(ctx, st, goal.GoalID, repo, EvaluateRunOptions{}); err != nil {
+		t.Fatalf("RunVerification snap1 initial: %v", err)
+	}
+	apprRes, err := ApproveObligation(ctx, st, ApproveObligationRequest{
+		GoalID:               goal.GoalID,
+		ObligationID:         "OBL-APPROVAL-ONLY",
+		ExpectedSnapshotID:   snap1.SnapshotID,
+		ExpectedContractHash: goal.ContractHash,
+		WorktreePath:         repo,
+		ApprovedBy:           "control-room",
+	})
+	if err != nil {
+		t.Fatalf("ApproveObligation: %v", err)
+	}
+	if apprRes.Run.QAVerdict != VerdictPass {
+		t.Fatalf("expected PASS on snap1 after single approval, got %s (%s)", apprRes.Run.QAVerdict, apprRes.Run.Rationale)
+	}
+
+	// 4. Follow-up 1-line hotfix commit on same branch: operator-approved OBL-APPROVAL-ONLY MUST carry forward!
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n// hotfix\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "main.go")
+	gitRun("commit", "-m", "1-line hotfix")
+	run2, err := RunVerification(ctx, st, goal.GoalID, repo, EvaluateRunOptions{})
+	if err != nil {
+		t.Fatalf("RunVerification snap2: %v", err)
+	}
+	foundCarried := false
+	for _, oc := range run2.Outcomes {
+		if oc.ObligationID == "OBL-APPROVAL-ONLY" && oc.Outcome == VerdictPass && strings.Contains(oc.Summary, "operator-approved") {
+			foundCarried = true
+		}
+	}
+	if !foundCarried {
+		t.Fatalf("expected operator-approved OBL-APPROVAL-ONLY to carry forward across follow-up hotfix, outcomes=%+v", run2.Outcomes)
 	}
 }

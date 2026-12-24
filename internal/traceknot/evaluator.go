@@ -962,20 +962,6 @@ func canCarryForwardNonCommand(
 		return Observation{}, "", false
 	}
 
-	if len(ob.ScopePaths) > 0 {
-		for _, cf := range diffChangedFiles {
-			if pathOverlapsAnyScope(cf, ob.ScopePaths) {
-				return Observation{}, "", false
-			}
-		}
-	} else {
-		for _, cf := range diffChangedFiles {
-			if !isNonFunctionalChangeFile(cf) {
-				return Observation{}, "", false
-			}
-		}
-	}
-
 	var matched *Observation
 	for i := range prevRun.Observations {
 		cand := &prevRun.Observations[i]
@@ -998,11 +984,38 @@ func canCarryForwardNonCommand(
 		return Observation{}, "", false
 	}
 
+	carryReason := "unchanged scope"
+	if len(ob.ScopePaths) > 0 {
+		for _, cf := range diffChangedFiles {
+			if pathOverlapsAnyScope(cf, ob.ScopePaths) {
+				return Observation{}, "", false
+			}
+		}
+	} else {
+		allNonFunctional := true
+		for _, cf := range diffChangedFiles {
+			if !isNonFunctionalChangeFile(cf) {
+				allNonFunctional = false
+				break
+			}
+		}
+		if !allNonFunctional {
+			// If the human operator ALREADY explicitly approved this non-command obligation on the
+			// same locked goal & branch (without ScopePaths), preserve that approval across
+			// follow-up hotfix commits so operators are never forced to re-click the same 9 cards.
+			// All ExecKindCommand obligations (tests/lint/audit) still re-run on every new commit.
+			if matched.ProducerKind != ProducerHuman {
+				return Observation{}, "", false
+			}
+			carryReason = "operator-approved"
+		}
+	}
+
 	prevSHA8 := prevRun.HeadSHA
 	if len(prevSHA8) > 8 {
 		prevSHA8 = prevSHA8[:8]
 	}
-	suffix := fmt.Sprintf(" (carried forward: unchanged scope since %s)", prevSHA8)
+	suffix := fmt.Sprintf(" (carried forward: %s since %s)", carryReason, prevSHA8)
 
 	carried := *matched
 	carried.ObservationID = randomID("obs-cf")
