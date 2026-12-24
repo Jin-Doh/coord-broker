@@ -27,6 +27,8 @@ type bridgeCLIOpts struct {
 	httpTimeout         *time.Duration
 	targetsCSV          *string
 	claimedBy           *string
+	completeTool        *string
+	protectedPathsCSV   *string
 	lsMaxWatchTTL       *time.Duration
 	lsIdleTimeout       *time.Duration
 	extraEnvKeysCSV     *string
@@ -53,6 +55,8 @@ func registerBridgeFlags(fs *flag.FlagSet) *bridgeCLIOpts {
 		httpTimeout:         fs.Duration("http-timeout", envCfg.HTTPTimeout, "Bridge HTTP client timeout (COORD_BRIDGE_HTTP_TIMEOUT)"),
 		targetsCSV:          fs.String("targets", strings.Join(envCfg.Targets, ","), "Comma-separated handoff targets to accept (COORD_BRIDGE_TARGETS)"),
 		claimedBy:           fs.String("claimed-by", envCfg.ClaimedBy, "Claimant identifier reported to Master (COORD_BRIDGE_CLAIMED_BY)"),
+		completeTool:        fs.String("complete-tool", envCfg.CompleteTool, "MCP tool name instructed to spawned sessions for handoff completion (COORD_BRIDGE_COMPLETE_TOOL)"),
+		protectedPathsCSV:   fs.String("protected-paths", strings.Join(envCfg.ProtectedPaths, ","), "Comma-separated Tier-0 protected paths embedded in patch prompts (COORD_BRIDGE_PROTECTED_PATHS)"),
 		lsMaxWatchTTL:       fs.Duration("ls-max-watch-ttl", envCfg.LSWatchMaxTTL, "Max watch TTL for Antigravity LS sessions (COORD_BRIDGE_LS_MAX_WATCH_TTL)"),
 		lsIdleTimeout:       fs.Duration("ls-idle-timeout", envCfg.LSIdleTimeout, "Idle timeout before failing stalled LS sessions (COORD_BRIDGE_LS_IDLE_TIMEOUT)"),
 		extraEnvKeysCSV:     fs.String("extra-env-keys", strings.Join(envCfg.ExtraEnvKeys, ","), "Additional comma-separated env var names allowed into subprocesses (COORD_BRIDGE_EXTRA_ENV_KEYS)"),
@@ -78,6 +82,8 @@ func (o *bridgeCLIOpts) buildConfig() bridge.Config {
 		PrintTimeout:        *o.printTimeout,
 		PatchTimeout:        *o.patchTimeout,
 		ClaimedBy:           *o.claimedBy,
+		CompleteTool:        *o.completeTool,
+		ProtectedPaths:      bridge.ParseCSV(*o.protectedPathsCSV),
 		LSWatchMaxTTL:       *o.lsMaxWatchTTL,
 		LSIdleTimeout:       *o.lsIdleTimeout,
 		ExtraEnvKeys:        bridge.ParseCSV(*o.extraEnvKeysCSV),

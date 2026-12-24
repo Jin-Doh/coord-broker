@@ -227,8 +227,12 @@ func buildHeadlessPatchPrompt(job model.HandoffJob, payload handoffPayload, fenc
 }
 
 func buildHeadlessPatchPromptWithWorktree(job model.HandoffJob, payload handoffPayload, fencingToken int64, worktreePath string) string {
+	return buildHeadlessPatchPromptWithPolicy(job, payload, fencingToken, worktreePath, defaultCompleteTool, tier0ProtectedPaths)
+}
+
+func buildHeadlessPatchPromptWithPolicy(job model.HandoffJob, payload handoffPayload, fencingToken int64, worktreePath, completeTool string, protectedPaths []string) string {
 	var sb strings.Builder
-	sb.WriteString(buildPatchAndMRPrompt(job, payload, fencingToken))
+	sb.WriteString(buildPatchAndMRPromptWithPolicy(job, payload, fencingToken, completeTool, protectedPaths))
 	if wt := strings.TrimSpace(worktreePath); wt != "" {
 		fmt.Fprintf(&sb, "\n\nIsolated worktree: %s\n", wt)
 		sb.WriteString("You are running inside an isolated detached git worktree so your edits do NOT collide with interactive sessions in the main workspace. Pass this exact path as `worktree_path` to `coord_register_session` and create/checkout a new feature branch here before committing.\n")
@@ -477,7 +481,7 @@ func (b *Bridge) runHeadlessPatchAndMR(ctx context.Context, job model.HandoffJob
 		}
 	}
 
-	prompt := buildHeadlessPatchPromptWithWorktree(job, payload, fencingToken, isolatedWT)
+	prompt := buildHeadlessPatchPromptWithPolicy(job, payload, fencingToken, isolatedWT, b.completeTool, b.protectedPaths)
 	cmd := exec.CommandContext(ctx, agyPath, buildHeadlessPatchArgsWithTimeout(prompt, true, b.patchTimeout)...)
 	cmd.Env = b.scrubbedEnvWithRole(os.Environ(), "maker")
 	configureProcessGroup(cmd)

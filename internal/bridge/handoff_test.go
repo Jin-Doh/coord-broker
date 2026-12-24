@@ -238,11 +238,11 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 		"fencing_token=7",
 		`handoff_id="h-patch-1"`,
 		"complete_handoff",
-		"internal/policy/rules.go",
-		"internal/qa/self_qa.go",
-		"tools/licensecheck/",
-		"tools/stackgen/",
-		"deploy/quadlet/",
+		"AGENTS.md",
+		".gitlab-ci.yml",
+		".github/workflows/",
+		"db/migrations/",
+		"quality-ratchet.json",
 	} {
 		if !strings.Contains(lsPrompt, required) {
 			t.Fatalf("patch prompt missing mandatory safety clause %q: %q", required, lsPrompt)

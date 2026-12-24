@@ -38,6 +38,7 @@ const (
 	defaultLSIdleTimeout       = 3 * time.Minute
 	defaultLSStartupGrace      = 60 * time.Second
 	defaultClaimedBy           = "antigravity"
+	defaultCompleteTool        = "complete_handoff"
 	agyPrintTimeout            = "10m"
 	agyPatchPrintTimeout       = "25m"
 	maxAgyOutputBytes          = 256 * 1024
@@ -64,17 +65,13 @@ var (
 )
 
 // tier0ProtectedPaths lists default high-risk paths protected during autonomous headless patches.
+// Repo-specific paths can be overridden via COORD_BRIDGE_PROTECTED_PATHS or --protected-paths.
 var tier0ProtectedPaths = []string{
 	"AGENTS.md",
-	"core/.golangci.yml",
-	"core/internal/auth/",
-	"internal/policy/rules.go",
-	"internal/qa/self_qa.go",
-	"core/db/migrations/",
-	"tools/licensecheck/",
-	"tools/stackgen/",
 	".gitlab-ci.yml",
-	"deploy/quadlet/",
+	".github/workflows/",
+	"db/migrations/",
+	"migrations/",
 	"quality-ratchet.json",
 }
 
@@ -174,6 +171,8 @@ type Config struct {
 	PrintTimeout        time.Duration
 	PatchTimeout        time.Duration
 	ClaimedBy           string
+	CompleteTool        string
+	ProtectedPaths      []string
 	LSWatchMaxTTL       time.Duration
 	LSIdleTimeout       time.Duration
 	LSStartupGrace      time.Duration
@@ -190,6 +189,10 @@ func ConfigFromEnv() Config {
 	targets := envCSV("COORD_BRIDGE_TARGETS")
 	if len(targets) == 0 {
 		targets = append([]string(nil), defaultTargets...)
+	}
+	protectedPaths := envCSV("COORD_BRIDGE_PROTECTED_PATHS")
+	if len(protectedPaths) == 0 {
+		protectedPaths = append([]string(nil), tier0ProtectedPaths...)
 	}
 	return Config{
 		MasterURL:           strings.TrimSpace(os.Getenv("COORD_BRIDGE_URL")),
@@ -209,6 +212,8 @@ func ConfigFromEnv() Config {
 		PrintTimeout:        envDuration("COORD_BRIDGE_PRINT_TIMEOUT", defaultPrintTimeout),
 		PatchTimeout:        envDuration("COORD_BRIDGE_PATCH_TIMEOUT", defaultPatchTimeout),
 		ClaimedBy:           envString("COORD_BRIDGE_CLAIMED_BY", defaultClaimedBy),
+		CompleteTool:        envString("COORD_BRIDGE_COMPLETE_TOOL", defaultCompleteTool),
+		ProtectedPaths:      protectedPaths,
 		LSWatchMaxTTL:       envDuration("COORD_BRIDGE_LS_MAX_WATCH_TTL", defaultLSWatchMaxTTL),
 		LSIdleTimeout:       envDuration("COORD_BRIDGE_LS_IDLE_TIMEOUT", defaultLSIdleTimeout),
 		LSStartupGrace:      defaultLSStartupGrace,
@@ -281,6 +286,8 @@ type Bridge struct {
 	printTimeout        time.Duration
 	patchTimeout        time.Duration
 	claimedBy           string
+	completeTool        string
+	protectedPaths      []string
 	lsWatchMaxTTL       time.Duration
 	lsIdleTimeout       time.Duration
 	lsStartupGrace      time.Duration
@@ -487,6 +494,20 @@ func New(st *store.Store, cfg Config) *Bridge {
 	if claimedBy == "" {
 		claimedBy = envDefaults.ClaimedBy
 	}
+	completeTool := strings.TrimSpace(cfg.CompleteTool)
+	if completeTool == "" {
+		completeTool = envDefaults.CompleteTool
+	}
+	if completeTool == "" {
+		completeTool = defaultCompleteTool
+	}
+	protectedPaths := cfg.ProtectedPaths
+	if len(protectedPaths) == 0 {
+		protectedPaths = envDefaults.ProtectedPaths
+	}
+	if len(protectedPaths) == 0 {
+		protectedPaths = append([]string(nil), tier0ProtectedPaths...)
+	}
 	lsWatchMaxTTL := cfg.LSWatchMaxTTL
 	if lsWatchMaxTTL <= 0 {
 		lsWatchMaxTTL = envDefaults.LSWatchMaxTTL
@@ -539,6 +560,8 @@ func New(st *store.Store, cfg Config) *Bridge {
 		printTimeout:        printTimeout,
 		patchTimeout:        patchTimeout,
 		claimedBy:           claimedBy,
+		completeTool:        completeTool,
+		protectedPaths:      protectedPaths,
 		lsWatchMaxTTL:       lsWatchMaxTTL,
 		lsIdleTimeout:       lsIdleTimeout,
 		lsStartupGrace:      lsStartupGrace,
@@ -1233,7 +1256,7 @@ func (b *Bridge) processJobWithLease(ctx context.Context, masterURL string, rjob
 
 	redactedRes := json.RawMessage(b.redact(string(resJSON)))
 	// Non-headless LS dispatches (both patch_and_mr and censor_review) remain 'sent' on Master
-	// and 'dispatched' locally while the Antigravity session completes via complete_handoff.
+	// and 'dispatched' locally while the Antigravity session completes via the configured complete tool.
 	if (mode == "censor_review" || mode == "patch_and_mr") && !useHeadlessAgy {
 		var disp dispatchResultPayload
 		_ = json.Unmarshal(redactedRes, &disp)
@@ -1370,7 +1393,7 @@ func (b *Bridge) runPatchAndMR(ctx context.Context, job model.HandoffJob, payloa
 		"patch_and_mr",
 		title,
 		[]string{"coord:handoff", "coord:idem:" + job.ID},
-		buildPatchAndMRPrompt(job, payload, fencingToken),
+		buildPatchAndMRPromptWithPolicy(job, payload, fencingToken, b.completeTool, b.protectedPaths),
 	)
 }
 
@@ -2071,6 +2094,17 @@ func buildCompletionSummary(mode, localSessionID string, redactedRes json.RawMes
 }
 
 func buildPatchAndMRPrompt(job model.HandoffJob, payload handoffPayload, fencingToken int64) string {
+	return buildPatchAndMRPromptWithPolicy(job, payload, fencingToken, defaultCompleteTool, tier0ProtectedPaths)
+}
+
+func buildPatchAndMRPromptWithPolicy(job model.HandoffJob, payload handoffPayload, fencingToken int64, completeTool string, protectedPaths []string) string {
+	toolName := strings.TrimSpace(completeTool)
+	if toolName == "" {
+		toolName = defaultCompleteTool
+	}
+	if len(protectedPaths) == 0 {
+		protectedPaths = tier0ProtectedPaths
+	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "[coord-broker handoff id=%s target=%s mode=patch_and_mr fencing_token=%d]\n", job.ID, job.Target, fencingToken)
 	if strings.TrimSpace(payload.RepoRoot) != "" {
@@ -2083,9 +2117,9 @@ func buildPatchAndMRPrompt(job model.HandoffJob, payload handoffPayload, fencing
 	sb.WriteString("1. This spawned session runs with COORD_SWARM_BOT=1 and COORD_ROLE=maker.\n")
 	sb.WriteString("2. First call `coord_register_session` with your session_id, worktree_path, and claimed_paths before editing any file.\n")
 	sb.WriteString("3. Coordinate via `coord_coordinate_session` if sibling sessions touch overlapping paths or resources.\n")
-	sb.WriteString("4. Do NOT edit, write, or stage Tier-0 Constitution paths (`" + strings.Join(tier0ProtectedPaths, "`, `") + "`, `.github/workflows/`), any `COORD_PROTECTED_PATHS`, or `evals/golden_replay/**`.\n")
+	sb.WriteString("4. Do NOT edit, write, or stage Tier-0 Constitution paths (`" + strings.Join(protectedPaths, "`, `") + "`), any `COORD_PROTECTED_PATHS`, or `evals/golden_replay/**`.\n")
 	sb.WriteString("5. Do NOT auto-merge any MR and do NOT auto-deploy to staging or production without explicit human approval.\n")
-	fmt.Fprintf(&sb, "6. When finished, report completion (summary, mr_url, commit_sha) via `complete_handoff` passing handoff_id=%q and fencing_token=%d.\n", job.ID, fencingToken)
+	fmt.Fprintf(&sb, "6. When finished, report completion (summary, mr_url, commit_sha) via `%s` passing handoff_id=%q and fencing_token=%d.\n", toolName, job.ID, fencingToken)
 	sb.WriteString("\nTask:\n")
 	sb.WriteString(strings.TrimSpace(payload.Prompt))
 	return sb.String()
