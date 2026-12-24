@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Jin-Doh/coord-broker/internal/model"
 	"github.com/Jin-Doh/coord-broker/internal/store"
 )
 
@@ -1461,10 +1462,30 @@ func finalizeDeliveryGateChecks(
 func listActiveGoalsForRepoBranch(ctx context.Context, st *store.Store, repoRoot, branch string) ([]GoalContract, error) {
 	canon := canonicalRepoPath(repoRoot)
 	rows, err := st.DB().QueryContext(ctx, `
-		SELECT `+goalSelectCols+`
-		FROM session_goals
-		WHERE state = ? AND repo_root = ? AND (branch = ? OR branch = '')
-		ORDER BY updated_at DESC`, GoalStateLocked, canon, strings.TrimSpace(branch))
+		SELECT g.goal_id, g.session_id, g.repo_root, g.worktree_path, g.branch, g.summary, g.assurance, g.state, g.contract_hash,
+		       g.basis_json, g.obligations_json, g.last_verdict, g.last_snapshot_id, g.last_head_sha,
+		       g.last_run_id, g.last_verified_at, g.unlocked_by, g.unlock_reason, g.created_at, g.updated_at
+		FROM session_goals g
+		LEFT JOIN sessions s ON s.session_id = g.session_id
+		WHERE g.state = ? AND g.repo_root = ? AND (g.branch = ? OR g.branch = '')
+		  AND NOT (
+		      COALESCE(s.status, '') = ?
+		      AND g.last_verdict IN (?, ?)
+		      AND (
+		          g.last_run_id = ''
+		          OR EXISTS (
+		              SELECT 1 FROM goal_verifications v
+		              WHERE v.run_id = g.last_run_id
+		                AND v.contract_hash = g.contract_hash
+		                AND v.qa_verdict IN (?, ?)
+		          )
+		      )
+		  )
+		ORDER BY g.updated_at DESC`,
+		GoalStateLocked, canon, strings.TrimSpace(branch),
+		model.StatusDone, VerdictPass, VerdictPassWithAcceptedRisk,
+		VerdictPass, VerdictPassWithAcceptedRisk,
+	)
 	if err != nil {
 		return nil, err
 	}

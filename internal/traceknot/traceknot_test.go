@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jin-Doh/coord-broker/internal/model"
 	"github.com/Jin-Doh/coord-broker/internal/store"
 )
 
@@ -1879,5 +1880,171 @@ func TestEnsureAutoGoal(t *testing.T) {
 	}
 	if gc.Summary != "Custom goal" {
 		t.Fatalf("expected custom summary from .coord-goal.json, got %q", gc.Summary)
+	}
+}
+
+func TestDoneSessionPassedGoalSupersededAndUnmetStillBlocks(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempGitRepo(t)
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "app.txt"), []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", ".")
+	gitRun("commit", "-m", "add app")
+
+	branch := "main"
+
+	// 1. Session A locks a goal, verifies PASS, then marks itself done via MarkSessionDone.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sess-passed-a",
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       branch,
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatalf("UpsertSession A: %v", err)
+	}
+	gA, err := LockGoal(ctx, st, GoalContract{
+		GoalID:       "goal-passed-a",
+		SessionID:    "sess-passed-a",
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       branch,
+		Summary:      "Passed goal A",
+		Assurance:    AssuranceLocal,
+		Basis:        []BasisItem{{ID: "B1", Text: "app exists"}},
+		Obligations: []Obligation{{
+			ID:         "OBL-1",
+			BasisIDs:   []string{"B1"},
+			Summary:    "grep hello",
+			RiskLevel:  RiskR1,
+			Mandatory:  true,
+			ExecKind:   ExecKindCommand,
+			Executable: "grep",
+			Argv:       []string{"-q", "hello", "app.txt"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal A: %v", err)
+	}
+	runA, err := RunVerification(ctx, st, gA.GoalID, repo, EvaluateRunOptions{})
+	if err != nil || runA.QAVerdict != VerdictPass {
+		t.Fatalf("RunVerification A failed: verdict=%s err=%v", runA.QAVerdict, err)
+	}
+
+	// Simulate a brand new commit on the same branch before Session B delivers.
+	if err := os.WriteFile(filepath.Join(repo, "next.txt"), []byte("next commit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", ".")
+	gitRun("commit", "-m", "next commit")
+
+	// Before MarkSessionDone, Session A is still implementing, so cross-session gate blocks Session B.
+	gateBefore, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         "sess-other-b",
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil || gateBefore.Allowed {
+		t.Fatalf("expected active session A goal to block session B, got allowed=%t err=%v", gateBefore.Allowed, err)
+	}
+
+	// Simulate legacy DB row where Session A was already marked done directly without superseding goal.
+	if _, err := st.DB().ExecContext(ctx, `UPDATE sessions SET status = 'done' WHERE session_id = 'sess-passed-a'`); err != nil {
+		t.Fatalf("raw update done: %v", err)
+	}
+	gateLegacy, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         "sess-other-b",
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil || !gateLegacy.Allowed {
+		t.Fatalf("expected done+PASS legacy goal to be excluded from cross-session gate, got allowed=%t reason=%s err=%v", gateLegacy.Allowed, gateLegacy.Reason, err)
+	}
+
+	// PruneStaleSessions must also transition legacy done+PASS locked goals to state='superseded'.
+	if _, err := st.PruneStaleSessions(20 * time.Minute); err != nil {
+		t.Fatalf("PruneStaleSessions: %v", err)
+	}
+	reloadedA, err := GetGoalByID(ctx, st, gA.GoalID)
+	if err != nil {
+		t.Fatalf("GetGoalByID A: %v", err)
+	}
+	if reloadedA.State != GoalStateSuperseded {
+		t.Fatalf("expected goal A state=superseded after prune, got %s", reloadedA.State)
+	}
+
+	// 2. Adversarial anti-bypass: Session C has an UNMET (INCOMPLETE) goal, marks itself done,
+	// and MUST NOT supersede its goal or let Session D deliver on the same branch.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sess-unmet-c",
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       branch,
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatalf("UpsertSession C: %v", err)
+	}
+	gC, err := LockGoal(ctx, st, GoalContract{
+		GoalID:       "goal-unmet-c",
+		SessionID:    "sess-unmet-c",
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       branch,
+		Summary:      "Unmet goal C",
+		Assurance:    AssuranceLocal,
+		Basis:        []BasisItem{{ID: "B1", Text: "must pass"}},
+		Obligations: []Obligation{{
+			ID:         "OBL-UNMET",
+			BasisIDs:   []string{"B1"},
+			Summary:    "grep nonexistent",
+			RiskLevel:  RiskR2,
+			Mandatory:  true,
+			ExecKind:   ExecKindCommand,
+			Executable: "grep",
+			Argv:       []string{"-q", "not-there", "app.txt"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal C: %v", err)
+	}
+	// Attempt bypass via UpsertSession(done), MarkSessionDone, and PruneStaleSessions.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sess-unmet-c",
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       branch,
+		Status:       model.StatusDone,
+	}); err != nil {
+		t.Fatalf("UpsertSession C done: %v", err)
+	}
+	if _, err := st.MarkSessionDone("sess-unmet-c"); err != nil {
+		t.Fatalf("MarkSessionDone C: %v", err)
+	}
+	if _, err := st.PruneStaleSessions(20 * time.Minute); err != nil {
+		t.Fatalf("PruneStaleSessions C: %v", err)
+	}
+	reloadedC, err := GetGoalByID(ctx, st, gC.GoalID)
+	if err != nil {
+		t.Fatalf("GetGoalByID C: %v", err)
+	}
+	if reloadedC.State != GoalStateLocked {
+		t.Fatalf("anti-bypass failed: unmet goal C must stay locked, got %s", reloadedC.State)
+	}
+	gateD, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         "sess-other-d",
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil || gateD.Allowed {
+		t.Fatalf("anti-bypass failed: unmet goal C on done session must still block session D, got allowed=%t err=%v", gateD.Allowed, err)
 	}
 }

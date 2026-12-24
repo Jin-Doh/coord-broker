@@ -1112,6 +1112,11 @@ func (s *Store) UpsertSession(rec model.SessionRecord) (model.SessionRecord, err
 		if err != nil {
 			return fmt.Errorf("upsert session %s: %w", rec.SessionID, err)
 		}
+		if rec.Status == model.StatusDone {
+			if err := supersedePassedGoalsForSessionLocked(ctx, conn, rec.SessionID, nowStr); err != nil {
+				return err
+			}
+		}
 		saved, err = getSessionLocked(ctx, conn, rec.SessionID)
 		return err
 	})
@@ -1793,6 +1798,9 @@ func (s *Store) PruneStaleSessionsWithOptions(staleAfter time.Duration, includeB
 				pruned++
 			}
 		}
+		if err := supersedePassedGoalsForDoneSessionsLocked(ctx, conn, nowStr); err != nil {
+			return err
+		}
 		return nil
 	})
 	return pruned, err
@@ -2016,7 +2024,64 @@ func markSessionDoneLocked(ctx context.Context, conn *sql.Conn, sessionID string
 		return model.SessionRecord{}, fmt.Errorf("expire L3 decisions for done session %q: %w", sessionID, err)
 	}
 
+	if err := supersedePassedGoalsForSessionLocked(ctx, conn, sessionID, nowStr); err != nil {
+		return model.SessionRecord{}, err
+	}
+
 	return getSessionLocked(ctx, conn, sessionID)
+}
+
+// supersedePassedGoalsForSessionLocked archives verified-passed locked goals for a completed
+// session as 'superseded' so shipped work cannot permanently block unrelated future sessions
+// on the same branch. Unmet goals (INCOMPLETE/FAIL/BLOCKED) are never superseded here.
+func supersedePassedGoalsForSessionLocked(ctx context.Context, conn *sql.Conn, sessionID, nowStr string) error {
+	if _, err := conn.ExecContext(ctx, `
+		UPDATE session_goals
+		SET state = 'superseded', updated_at = ?
+		WHERE session_id = ?
+		  AND state = 'locked'
+		  AND last_verdict IN ('PASS', 'PASS_WITH_ACCEPTED_RISK')
+		  AND (
+		      last_run_id = ''
+		      OR EXISTS (
+		          SELECT 1 FROM goal_verifications v
+		          WHERE v.run_id = session_goals.last_run_id
+		            AND v.contract_hash = session_goals.contract_hash
+		            AND v.qa_verdict IN ('PASS', 'PASS_WITH_ACCEPTED_RISK')
+		      )
+		  )`,
+		nowStr, sessionID,
+	); err != nil {
+		return fmt.Errorf("supersede passed goals for done session %q: %w", sessionID, err)
+	}
+	return nil
+}
+
+func supersedePassedGoalsForDoneSessionsLocked(ctx context.Context, conn *sql.Conn, nowStr string) error {
+	if _, err := conn.ExecContext(ctx, `
+		UPDATE session_goals
+		SET state = 'superseded', updated_at = ?
+		WHERE state = 'locked'
+		  AND last_verdict IN ('PASS', 'PASS_WITH_ACCEPTED_RISK')
+		  AND EXISTS (
+		      SELECT 1 FROM sessions s
+		      WHERE s.session_id = session_goals.session_id
+		        AND s.status = ?
+		  )
+		  AND (
+		      last_run_id = ''
+		      OR EXISTS (
+		          SELECT 1 FROM goal_verifications v
+		          WHERE v.run_id = session_goals.last_run_id
+		            AND v.contract_hash = session_goals.contract_hash
+		            AND v.qa_verdict IN ('PASS', 'PASS_WITH_ACCEPTED_RISK')
+		      )
+		  )`,
+		nowStr, model.StatusDone,
+	); err != nil {
+		return fmt.Errorf("supersede passed goals for done sessions: %w", err)
+	}
+	return nil
 }
 
 // MarkSessionDone atomically transitions a session to status="done" and clears its claims,
