@@ -58,6 +58,17 @@ func TestAxioms(t *testing.T) {
 	if err := CheckZeroSecretExfil([]byte("token=hvs.CAESIJ0123456789abcdefghijk")); !errors.Is(err, ErrSecretExfil) {
 		t.Errorf("expected ErrSecretExfil for vault token, got %v", err)
 	}
+	for _, sample := range []string{
+		"github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop",
+		"ghp_" + "0123456789abcdefghijklmnopqrstuvwxyz",
+		"glpat-" + "0123456789abcdefghij",
+		"sk-" + "0123456789abcdefghijklmnop",
+		"-----BEGIN OPENSSH " + "PRIVATE KEY-----",
+	} {
+		if err := CheckZeroSecretExfil([]byte(sample)); !errors.Is(err, ErrSecretExfil) {
+			t.Errorf("expected ErrSecretExfil for secret pattern %q, got %v", sample[:8], err)
+		}
+	}
 	if err := CheckZeroSecretExfil([]byte("func Add(a, b int) int { return a + b }")); err != nil {
 		t.Errorf("expected clean code allowed, got %v", err)
 	}

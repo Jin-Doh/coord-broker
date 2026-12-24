@@ -34,8 +34,11 @@ type EvaluateRunOptions struct {
 	Independence                    string // default: separate-verification-context (command runner)
 	FreshnessTTL                    time.Duration
 	SkipExecution                   bool          // if true, only evaluate supplied external evidence without spawning commands
-	ReuseCarriedCommandObservations bool          // if true, carry forward command observations bound to the exact same snapshot without spawning subprocesses
-	CarriedObservations             []Observation // prior observations eligible for carry-forward when ReuseCarriedCommandObservations is true
+	ReuseCarriedCommandObservations bool             // if true, carry forward command observations bound to the exact same snapshot without spawning subprocesses
+	CarriedObservations             []Observation    // prior observations eligible for carry-forward when ReuseCarriedCommandObservations is true
+	PrevRun                         *VerificationRun // optional prior run on the same branch for diff-aware non-command carry-forward
+	DiffChangedFiles                []string         // normalized changed file paths between PrevRun.HeadSHA and snap.HeadSHA
+	DiffKnown                       bool             // true only when git diff succeeded (fail-closed otherwise)
 }
 
 func randomID(prefix string) string {
@@ -125,14 +128,16 @@ func ExecuteAndEvaluate(
 		// 3. Otherwise, if ExecKind == command and not SkipExecution, execute the command directly.
 		// 4. Otherwise, evaluate any external evidence (even if stale/missing -> REJECTED -> INCOMPLETE/BLOCKED).
 		var (
-			obs           *Observation
-			claimedPass   bool
-			claimedFail   bool
-			claimedBlock  bool
-			missingPrereq bool
+			obs             *Observation
+			claimedPass     bool
+			claimedFail     bool
+			claimedBlock    bool
+			missingPrereq   bool
+			carryFwdSuffix  string
 		)
 
 		ext, hasExt := extByOb[ob.ID]
+		hasExtForCurSnap := hasExt && ext.SnapshotID == snap.SnapshotID
 		// For command obligations, ONLY trusted external-authority producers (ci/human/external-system with
 		// independent-producer or external-approval) may satisfy the obligation externally; self/harness
 		// claims NEVER skip real command execution.
@@ -147,10 +152,22 @@ func ExecuteAndEvaluate(
 			hasCarried &&
 			!(extMayOverrideCmd && ext.SnapshotID == snap.SnapshotID)
 
-		useExt := !useCarried && hasExt && (ob.ExecKind != ExecKindCommand || opts.SkipExecution || extMayOverrideCmd)
+		var scopeCarriedObs Observation
+		var useScopeCarryFwd bool
+		if !useCarried && !hasExtForCurSnap && ob.ExecKind != ExecKindCommand {
+			scopeCarriedObs, carryFwdSuffix, useScopeCarryFwd = canCarryForwardNonCommand(ob, opts.PrevRun, snap, goal, opts.DiffChangedFiles, opts.DiffKnown)
+		}
+
+		useExt := !useCarried && !useScopeCarryFwd && hasExt && (ob.ExecKind != ExecKindCommand || opts.SkipExecution || extMayOverrideCmd)
 
 		if useCarried {
 			o := carried
+			obs = &o
+			claimedPass = o.ExitStatus == ExitPassed
+			claimedFail = o.ExitStatus == ExitFailed
+			claimedBlock = o.ExitStatus == ExitBlocked
+		} else if useScopeCarryFwd {
+			o := scopeCarriedObs
 			obs = &o
 			claimedPass = o.ExitStatus == ExitPassed
 			claimedFail = o.ExitStatus == ExitFailed
@@ -212,6 +229,9 @@ func ExecuteAndEvaluate(
 		evaluations = append(evaluations, eval)
 
 		obOutcome := resolveObligationOutcome(ob, *obs, eval, claimedFail, claimedBlock, goal.Assurance, snap.Clean)
+		if carryFwdSuffix != "" && eval.Status == EvalAccepted && !strings.Contains(obOutcome.Summary, carryFwdSuffix) {
+			obOutcome.Summary += carryFwdSuffix
+		}
 		outcomes = append(outcomes, obOutcome)
 
 		if ob.Mandatory {
@@ -908,4 +928,154 @@ func ComputeAwaitingApproval(goal GoalContract, outcomes []ObligationOutcome, op
 		return false, nil
 	}
 	return true, awaitingIDs
+}
+
+func canCarryForwardNonCommand(
+	ob Obligation,
+	prevRun *VerificationRun,
+	snap SnapshotState,
+	goal GoalContract,
+	diffChangedFiles []string,
+	diffKnown bool,
+) (Observation, string, bool) {
+	if ob.ExecKind == ExecKindCommand || !diffKnown || prevRun == nil {
+		return Observation{}, "", false
+	}
+	if !snap.Clean || prevRun.ContractHash != goal.ContractHash {
+		return Observation{}, "", false
+	}
+	if prevRun.HeadSHA == "" || prevRun.HeadSHA == snap.HeadSHA {
+		return Observation{}, "", false
+	}
+	if prevRun.VerifiedBranch != "" && snap.Branch != "" && prevRun.VerifiedBranch != snap.Branch {
+		return Observation{}, "", false
+	}
+
+	var prevOutcome *ObligationOutcome
+	for i := range prevRun.Outcomes {
+		if prevRun.Outcomes[i].ObligationID == ob.ID {
+			prevOutcome = &prevRun.Outcomes[i]
+			break
+		}
+	}
+	if prevOutcome == nil || prevOutcome.Outcome != VerdictPass {
+		return Observation{}, "", false
+	}
+
+	if len(ob.ScopePaths) > 0 {
+		for _, cf := range diffChangedFiles {
+			if pathOverlapsAnyScope(cf, ob.ScopePaths) {
+				return Observation{}, "", false
+			}
+		}
+	} else {
+		for _, cf := range diffChangedFiles {
+			if !isNonFunctionalChangeFile(cf) {
+				return Observation{}, "", false
+			}
+		}
+	}
+
+	var matched *Observation
+	for i := range prevRun.Observations {
+		cand := &prevRun.Observations[i]
+		if prevOutcome.EvidenceID != "" && cand.ObservationID == prevOutcome.EvidenceID {
+			matched = cand
+			break
+		}
+	}
+	if matched == nil {
+		for i := range prevRun.Observations {
+			cand := &prevRun.Observations[i]
+			if cand.ObligationID == ob.ID && cand.ExitStatus == ExitPassed {
+				if matched == nil || cand.FinishedAt.After(matched.FinishedAt) {
+					matched = cand
+				}
+			}
+		}
+	}
+	if matched == nil {
+		return Observation{}, "", false
+	}
+
+	prevSHA8 := prevRun.HeadSHA
+	if len(prevSHA8) > 8 {
+		prevSHA8 = prevSHA8[:8]
+	}
+	suffix := fmt.Sprintf(" (carried forward: unchanged scope since %s)", prevSHA8)
+
+	carried := *matched
+	carried.ObservationID = randomID("obs-cf")
+	carried.SnapshotID = snap.SnapshotID
+	carried.OutputExcerpt = appendAuditSuffix(carried.OutputExcerpt, suffix)
+	if len(carried.ContentHash) != 64 {
+		carried.ContentHash = sha256HexStr(carried.ObligationID + "|" + carried.SnapshotID + "|" + carried.OutputExcerpt)
+	}
+	return carried, suffix, true
+}
+
+func pathOverlapsAnyScope(changedFile string, scopePaths []string) bool {
+	cf := normalizeScopePath(changedFile)
+	for _, sp := range scopePaths {
+		norm := normalizeScopePath(sp)
+		if norm == "" || norm == "." {
+			return true
+		}
+		if cf == norm || strings.HasPrefix(cf, norm+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonFunctionalChangeFile(path string) bool {
+	norm := strings.ToLower(normalizeScopePath(path))
+	if norm == "" || norm == "." {
+		return false
+	}
+	base := filepath.Base(norm)
+	ext := filepath.Ext(norm)
+
+	// Documentation files (text/media only — never exempt executable code placed under docs/).
+	if strings.HasPrefix(base, "readme") || strings.HasPrefix(base, "changelog") || base == "license" {
+		return true
+	}
+	switch ext {
+	case ".md", ".mdx", ".txt", ".rst":
+		return true
+	case ".png", ".svg", ".jpg", ".jpeg", ".webp", ".gif", ".pdf":
+		if strings.HasPrefix(norm, "docs/") {
+			return true
+		}
+	}
+	// Formatting / editor / git metadata config.
+	switch base {
+	case ".editorconfig", ".gitignore", ".gitattributes", ".prettierrc", ".prettierrc.json", ".prettierrc.yaml", ".prettierrc.yml", ".prettierignore":
+		return true
+	}
+	// Test-only files.
+	if strings.HasSuffix(base, "_test.go") ||
+		strings.HasSuffix(base, ".test.ts") || strings.HasSuffix(base, ".test.tsx") ||
+		strings.HasSuffix(base, ".spec.ts") || strings.HasSuffix(base, ".spec.tsx") ||
+		strings.HasSuffix(base, ".test.js") || strings.HasSuffix(base, ".test.jsx") ||
+		strings.HasSuffix(base, ".spec.js") || strings.HasSuffix(base, ".spec.jsx") ||
+		strings.HasSuffix(base, "_test.py") || (strings.HasPrefix(base, "test_") && ext == ".py") {
+		return true
+	}
+	return false
+}
+
+func appendAuditSuffix(excerpt, suffix string) string {
+	excerpt = strings.TrimSpace(excerpt)
+	if strings.Contains(excerpt, suffix) {
+		return truncateOutput(excerpt)
+	}
+	if len(excerpt)+len(suffix) <= maxOutputExcerptBytes {
+		return excerpt + suffix
+	}
+	keep := maxOutputExcerptBytes - len(suffix)
+	if keep <= 0 {
+		return suffix
+	}
+	return excerpt[:keep] + suffix
 }

@@ -1138,7 +1138,7 @@ func TestGateF_8_WaiverTier0NonBypassAndMarkSessionDoneNonResurrection(t *testin
 		Branch:        "feat/sib-b",
 		BaseCommitSHA: headSHA,
 		Status:        model.StatusImplementing,
-		ClaimedPaths:  []string{"internal/feature/shared.go", "AGENTS.md", "core/internal/auth/x.go"},
+		ClaimedPaths:  []string{"internal/feature/shared.go", "AGENTS.md", ".github/workflows/release.yml"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1160,13 +1160,13 @@ func TestGateF_8_WaiverTier0NonBypassAndMarkSessionDoneNonResurrection(t *testin
 	if _, err := st.CreatePairPathWaiver(repo, "sess-a", "sess-b", "AGENTS.md", "adversarial tier0 waiver", "control-room", time.Hour); err != nil {
 		t.Fatalf("CreatePairPathWaiver(AGENTS.md): %v", err)
 	}
-	if _, err := st.CreatePairPathWaiver(repo, "sess-a", "sess-b", "core/internal/auth", "adversarial tier0 auth waiver", "control-room", time.Hour); err != nil {
-		t.Fatalf("CreatePairPathWaiver(core/internal/auth): %v", err)
+	if _, err := st.CreatePairPathWaiver(repo, "sess-a", "sess-b", ".github/workflows", "adversarial tier0 workflow waiver", "control-room", time.Hour); err != nil {
+		t.Fatalf("CreatePairPathWaiver(.github/workflows): %v", err)
 	}
 
 	// Under COORD_SWARM_BOT=1:
 	// 1. Normal sibling path IS unblocked by the active waiver.
-	// 2. Tier-0 paths (AGENTS.md, core/internal/auth/x.go) are NEVER waived!
+	// 2. Tier-0 paths (AGENTS.md, .github/workflows/release.yml) are NEVER waived!
 	t.Setenv("COORD_SWARM_BOT", "1")
 	resAfterNormal, err := hooks.CheckEditGuard(ctx, st, normalTarget, repo, "sess-a")
 	if err != nil {
@@ -1176,7 +1176,7 @@ func TestGateF_8_WaiverTier0NonBypassAndMarkSessionDoneNonResurrection(t *testin
 		t.Fatalf("expected normal sibling overlap ALLOWED with active waiver, got blocked=%+v", resAfterNormal.Blocked)
 	}
 
-	for _, tier0Rel := range []string{"AGENTS.md", "core/internal/auth/x.go"} {
+	for _, tier0Rel := range []string{"AGENTS.md", ".github/workflows/release.yml"} {
 		resT0, err := hooks.CheckEditGuard(ctx, st, filepath.Join(repo, tier0Rel), repo, "sess-a")
 		if err != nil {
 			t.Fatalf("CheckEditGuard(%s): %v", tier0Rel, err)

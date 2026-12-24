@@ -255,8 +255,9 @@ func isControlRoomEvent(threadID, sender string) bool {
 
 // RecipientState describes optional pre-send inspection of the target conversation.
 type RecipientState struct {
-	Known     bool
-	RunState  string // RUN_STATE_IDLE | RUN_STATE_RUNNING | RUN_STATE_CANCELLING
+	Known      bool
+	NotFound   bool
+	RunState   string // RUN_STATE_IDLE | RUN_STATE_RUNNING | RUN_STATE_CANCELLING
 	IsSubagent bool
 }
 
@@ -315,7 +316,18 @@ func (r *AgentAPIRunner) InspectRecipient(ctx context.Context, recipientID strin
 		return RecipientState{}
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return RecipientState{NotFound: true}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errBody struct {
+			Code string `json:"code"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&errBody)
+		if strings.EqualFold(strings.TrimSpace(errBody.Code), "not_found") {
+			return RecipientState{NotFound: true}
+		}
+		// Transient 5xx/auth/etc.: do not treat as permanently missing in LS.
 		return RecipientState{}
 	}
 	var parsed struct {
@@ -949,10 +961,26 @@ func DrainPending(ctx context.Context, st *store.Store, cfg Config, runner Runne
 			continue
 		}
 
-		// Optional pre-send inspection of target conversation (skip if subagent; inject urgent notice if RUNNING).
+		// Re-check recipient session status right before inspection/dispatch to prevent ghost wakes to done sessions.
+		if sess, sErr := st.GetSession(claimed.RecipientSession); sErr == nil && strings.TrimSpace(sess.Status) == model.StatusDone {
+			ev, _ := finalizeEvent(ctx, st, cfg, claimed.EventID, StatusSkipped, "recipient_done", "")
+			result.Skipped++
+			result.Events = append(result.Events, ev)
+			continue
+		}
+
+		// Optional pre-send inspection of target conversation (skip if subagent; inject urgent notice if RUNNING;
+		// skip if LS explicitly reports conversation not_found, e.g. finished headless agy -p session,
+		// while allowing retries on transient LS 5xx/timeout blips where NotFound is false).
 		inspectCtx, inspectCancel := context.WithTimeout(ctx, 2*time.Second)
 		rstate := runner.InspectRecipient(inspectCtx, claimed.RecipientSession)
 		inspectCancel()
+		if rstate.NotFound && EnvReady() {
+			ev, _ := finalizeEvent(ctx, st, cfg, claimed.EventID, StatusSkipped, "recipient_not_in_ls", "")
+			result.Skipped++
+			result.Events = append(result.Events, ev)
+			continue
+		}
 		if rstate.Known {
 			if rstate.IsSubagent {
 				ev, _ := finalizeEvent(ctx, st, cfg, claimed.EventID, StatusSkipped, "recipient_is_subagent", "")

@@ -249,6 +249,7 @@ func initSchema(db *sql.DB) error {
 			updated_at TEXT NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_handoff_jobs_updated ON handoff_jobs(updated_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_handoff_jobs_status ON handoff_jobs(status, updated_at DESC);`,
 		`CREATE TABLE IF NOT EXISTS overseer_notes (
 			id TEXT PRIMARY KEY,
 			session_id TEXT NOT NULL,
@@ -2224,4 +2225,98 @@ func (s *Store) ListHandoffJobs(limit int) ([]model.HandoffJob, error) {
 		out = []model.HandoffJob{}
 	}
 	return out, nil
+}
+
+// ListHandoffJobsByStatuses returns all handoff jobs whose status matches any entry in statuses.
+func (s *Store) ListHandoffJobsByStatuses(statuses []string) ([]model.HandoffJob, error) {
+	cleaned := make([]string, 0, len(statuses))
+	for _, st := range statuses {
+		if trimmed := strings.TrimSpace(st); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 {
+		return []model.HandoffJob{}, nil
+	}
+	placeholders := make([]string, len(cleaned))
+	args := make([]any, len(cleaned))
+	for i, st := range cleaned {
+		placeholders[i] = "?"
+		args[i] = st
+	}
+	ctx := context.Background()
+	query := fmt.Sprintf(`
+		SELECT id, tenant_id, room_id, thread_id, target, payload_json, status, result_json, local_session_id, updated_at
+		FROM handoff_jobs
+		WHERE status IN (%s)
+		ORDER BY updated_at DESC, id ASC`, strings.Join(placeholders, ", "))
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list handoff jobs by status: %w", err)
+	}
+	defer func() {
+		_ = rows.Close()
+	}()
+
+	out := make([]model.HandoffJob, 0)
+	for rows.Next() {
+		job, err := scanHandoffJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, job)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FindActiveHandoffByIdempotencyKey looks up any running or dispatched handoff job
+// with the given idempotency key directly in SQLite without row-limit truncation.
+func (s *Store) FindActiveHandoffByIdempotencyKey(idemKey string) (string, bool, error) {
+	k := strings.TrimSpace(idemKey)
+	if k == "" {
+		return "", false, nil
+	}
+	ctx := context.Background()
+	var id string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id FROM handoff_jobs
+		WHERE status IN ('running', 'dispatched')
+		  AND (
+			(json_valid(payload_json) AND TRIM(COALESCE(json_extract(payload_json, '$.idempotency_key'), '')) = ?)
+			OR
+			(result_json <> '' AND json_valid(result_json) AND TRIM(COALESCE(json_extract(result_json, '$.idempotency_key'), '')) = ?)
+		  )
+		LIMIT 1`, k, k).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("find active handoff by idempotency key: %w", err)
+	}
+	return id, true, nil
+}
+
+// CountPatchAndMRTicketSummons counts persisted patch_and_mr handoff jobs for ticketID
+// excluding excludeJobID (so requeuing the same job ID does not self-block).
+func (s *Store) CountPatchAndMRTicketSummons(ticketID, excludeJobID string) (int, error) {
+	t := strings.TrimSpace(ticketID)
+	if t == "" {
+		return 0, nil
+	}
+	ctx := context.Background()
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM handoff_jobs
+		WHERE id <> ?
+		  AND json_valid(payload_json)
+		  AND LOWER(TRIM(COALESCE(json_extract(payload_json, '$.mode'), ''))) = 'patch_and_mr'
+		  AND TRIM(COALESCE(json_extract(payload_json, '$.ticket_id'), '')) = ?`,
+		strings.TrimSpace(excludeJobID), t).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count ticket summons for %s: %w", t, err)
+	}
+	return count, nil
 }

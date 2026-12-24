@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,27 +25,58 @@ import (
 )
 
 const (
-	defaultLimit             = 20
-	maxBodyBytes             = 2 * 1024 * 1024
-	defaultHeartbeatInterval = 30 * time.Second
-	agyPrintTimeout          = "10m"
-	agyPatchPrintTimeout     = "25m"
-	maxAgyOutputBytes        = 256 * 1024
-	maxSummaryRunes          = 4000
+	defaultLimit               = 20
+	maxBodyBytes               = 2 * 1024 * 1024
+	defaultHeartbeatInterval   = 30 * time.Second
+	heartbeatRequestTimeout    = 10 * time.Second
+	defaultLeaseTTL            = 10 * time.Minute
+	leaseAbortFraction         = 0.7
+	defaultHTTPTimeout         = 30 * time.Second
+	defaultPrintTimeout        = 10 * time.Minute
+	defaultPatchTimeout        = 25 * time.Minute
+	defaultLSWatchMaxTTL       = 45 * time.Minute
+	defaultLSIdleTimeout       = 3 * time.Minute
+	defaultLSStartupGrace      = 60 * time.Second
+	defaultClaimedBy           = "antigravity"
+	agyPrintTimeout            = "10m"
+	agyPatchPrintTimeout       = "25m"
+	maxAgyOutputBytes          = 256 * 1024
+	maxSummaryRunes            = 4000
+	permanentFailRetryAttempts = 3
+	maxStoredAsyncErrors       = 64
 
-	// Fork-Bomb Hard Caps.
-	maxConcurrentLegions    = 3
-	maxWorktrees            = 2
-	minDispatchInterval     = 30 * time.Second
-	maxSpawnDepth           = 1
-	maxAutoSummonsPerTicket = 1
+	// Fork-Bomb Hard Caps & Defaults.
+	defaultMaxConcurrentLegions = 3
+	defaultMaxWorktrees         = 2
+	defaultMaxLSDispatches      = 4
+	defaultMinDispatchInterval  = 30 * time.Second
+	maxSpawnDepth               = 1 // Hard invariant — never externalized.
+	maxAutoSummonsPerTicket     = 1
 
 	taintTrustedMaster     = "trusted_master"
 	taintCustomerUser      = "customer_user"
 	taintUntrustedExternal = "untrusted_external"
 )
 
-var errHandoffRevoked = errors.New("handoff lease revoked (HTTP 409)")
+var (
+	errHandoffRevoked         = errors.New("handoff lease revoked (HTTP 409)")
+	errHandoffCompletedRemote = fmt.Errorf("%w: already completed", errHandoffRevoked)
+)
+
+// tier0ProtectedPaths lists default high-risk paths protected during autonomous headless patches.
+var tier0ProtectedPaths = []string{
+	"AGENTS.md",
+	"core/.golangci.yml",
+	"core/internal/auth/",
+	"internal/policy/rules.go",
+	"internal/qa/self_qa.go",
+	"core/db/migrations/",
+	"tools/licensecheck/",
+	"tools/stackgen/",
+	".gitlab-ci.yml",
+	"deploy/quadlet/",
+	"quality-ratchet.json",
+}
 
 var allowedEnvKeys = map[string]struct{}{
 	"PATH":            {},
@@ -120,43 +152,162 @@ func resolveExecutableAgyBin(raw string) (string, bool) {
 	return found, true
 }
 
-
 var defaultTargets = []string{"local-agy", "coord-broker", "audit", "code", "antigravity"}
 
 // Config configures the Master Pull handoff bridge.
 type Config struct {
-	MasterURL         string
-	AuthToken         string
-	LSAddress         string
-	CSRFToken         string
-	ErgoBin           string
-	AgyBin             string
-	AllowHeadlessPatch bool
-	Targets            []string
-	HTTPClient        *http.Client
-	HeartbeatInterval time.Duration
-	Now               func() time.Time
+	MasterURL           string
+	AuthToken           string
+	LSAddress           string
+	CSRFToken           string
+	ErgoBin             string
+	AgyBin              string
+	AllowHeadlessPatch  bool
+	Targets             []string
+	HTTPClient          *http.Client
+	HTTPTimeout         time.Duration
+	HeartbeatInterval   time.Duration
+	MaxLegions          int
+	MaxWorktrees        int
+	MaxLSDispatches     int
+	MinDispatchInterval time.Duration
+	PrintTimeout        time.Duration
+	PatchTimeout        time.Duration
+	ClaimedBy           string
+	LSWatchMaxTTL       time.Duration
+	LSIdleTimeout       time.Duration
+	LSStartupGrace      time.Duration
+	ExtraEnvKeys        []string
+	Now                 func() time.Time
 	// ClaimFn is an optional local atomic claim hook invoked before executing a job.
 	// Returning (false, nil) skips the job cleanly without error.
 	ClaimFn func(ctx context.Context, jobID string) (bool, error)
 }
 
+// ConfigFromEnv populates a Config from COORD_BRIDGE_* environment variables
+// with built-in safe defaults.
+func ConfigFromEnv() Config {
+	targets := envCSV("COORD_BRIDGE_TARGETS")
+	if len(targets) == 0 {
+		targets = append([]string(nil), defaultTargets...)
+	}
+	return Config{
+		MasterURL:           strings.TrimSpace(os.Getenv("COORD_BRIDGE_URL")),
+		AuthToken:           strings.TrimSpace(os.Getenv("COORD_BRIDGE_TOKEN")),
+		LSAddress:           strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS")),
+		CSRFToken:           strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN")),
+		ErgoBin:             DefaultWorkerBin(),
+		AgyBin:              DefaultAgyBin(),
+		AllowHeadlessPatch:  os.Getenv("COORD_ALLOW_HEADLESS_PATCH") == "1",
+		Targets:             targets,
+		HTTPTimeout:         envDuration("COORD_BRIDGE_HTTP_TIMEOUT", defaultHTTPTimeout),
+		HeartbeatInterval:   envDuration("COORD_BRIDGE_HEARTBEAT_INTERVAL", defaultHeartbeatInterval),
+		MaxLegions:          envInt("COORD_BRIDGE_MAX_LEGIONS", defaultMaxConcurrentLegions),
+		MaxWorktrees:        envInt("COORD_BRIDGE_MAX_WORKTREES", defaultMaxWorktrees),
+		MaxLSDispatches:     envInt("COORD_BRIDGE_MAX_LS_DISPATCHES", defaultMaxLSDispatches),
+		MinDispatchInterval: envDuration("COORD_BRIDGE_MIN_DISPATCH_INTERVAL", defaultMinDispatchInterval),
+		PrintTimeout:        envDuration("COORD_BRIDGE_PRINT_TIMEOUT", defaultPrintTimeout),
+		PatchTimeout:        envDuration("COORD_BRIDGE_PATCH_TIMEOUT", defaultPatchTimeout),
+		ClaimedBy:           envString("COORD_BRIDGE_CLAIMED_BY", defaultClaimedBy),
+		LSWatchMaxTTL:       envDuration("COORD_BRIDGE_LS_MAX_WATCH_TTL", defaultLSWatchMaxTTL),
+		LSIdleTimeout:       envDuration("COORD_BRIDGE_LS_IDLE_TIMEOUT", defaultLSIdleTimeout),
+		LSStartupGrace:      defaultLSStartupGrace,
+		ExtraEnvKeys:        envCSV("COORD_BRIDGE_EXTRA_ENV_KEYS"),
+	}
+}
+
+func envInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func envDuration(key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
+}
+
+func envString(key, fallback string) string {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		return raw
+	}
+	return fallback
+}
+
+func envCSV(key string) []string {
+	return ParseCSV(os.Getenv(key))
+}
+
+// ParseCSV splits a comma-separated string into trimmed non-empty tokens.
+func ParseCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
 // Bridge pulls pending ACP handoffs from Master and dispatches them locally.
 type Bridge struct {
-	store             *store.Store
-	cfg               Config
-	targets           map[string]struct{}
-	client            *http.Client
-	heartbeatInterval time.Duration
-	nowFn             func() time.Time
+	store               *store.Store
+	cfg                 Config
+	targets             map[string]struct{}
+	allowedEnv          map[string]struct{}
+	client              *http.Client
+	heartbeatInterval   time.Duration
+	maxLegions          int
+	maxWorktrees        int
+	maxLSDispatches     int
+	minDispatchInterval time.Duration
+	printTimeout        time.Duration
+	patchTimeout        time.Duration
+	claimedBy           string
+	lsWatchMaxTTL       time.Duration
+	lsIdleTimeout       time.Duration
+	lsStartupGrace      time.Duration
+	nowFn               func() time.Time
 
-	mu              sync.Mutex
-	activeLegions   int
-	activeWorktrees int
-	lastDispatch    time.Time
-	seenIdemKeys    map[string]struct{}
-	idemLoaded      bool
-	ticketSummons   map[string]int
+	execBaseCtx  context.Context
+	execCancel   context.CancelFunc
+	watchBaseCtx context.Context
+	watchCancel  context.CancelFunc
+	execWG       sync.WaitGroup
+	watchWG      sync.WaitGroup
+
+	mu                 sync.Mutex
+	activeLegions      int
+	activeWorktrees    int
+	activeLSDispatches int
+	lastDispatch       time.Time
+	inflight           map[string]bool
+	activeIdemKeys     map[string]string
+	idemLoaded         bool
+	ticketSummons      map[string]map[string]struct{}
+	watchers           map[string]context.CancelFunc
+	watcherIDs         map[string]uint64
+	watcherSeq         uint64
+
+	errMu     sync.Mutex
+	asyncErrs []error
 }
 
 type remoteHandoffJob struct {
@@ -217,13 +368,21 @@ type claimHandoffRequest struct {
 type claimHandoffResponse struct {
 	OK           bool  `json:"ok"`
 	FencingToken int64 `json:"fencing_token,omitempty"`
+	LeaseTTLSec  int   `json:"lease_ttl_sec,omitempty"`
 	Handoff      struct {
 		FencingToken int64 `json:"fencing_token,omitempty"`
+		LeaseTTLSec  int   `json:"lease_ttl_sec,omitempty"`
 	} `json:"handoff"`
 }
 
+type claimResult struct {
+	FencingToken int64
+	LeaseTTL     time.Duration
+}
+
 type heartbeatHandoffRequest struct {
-	FencingToken int64 `json:"fencing_token"`
+	FencingToken int64  `json:"fencing_token"`
+	ProgressNote string `json:"progress_note,omitempty"`
 }
 
 type completeHandoffRequest struct {
@@ -236,7 +395,14 @@ type completeHandoffRequest struct {
 }
 
 type errorResultPayload struct {
-	Error string `json:"error"`
+	Error        string `json:"error"`
+	FencingToken int64  `json:"fencing_token,omitempty"`
+}
+
+type runningResultPayload struct {
+	Mode           string `json:"mode,omitempty"`
+	FencingToken   int64  `json:"fencing_token,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 type dispatchResultPayload struct {
@@ -244,16 +410,33 @@ type dispatchResultPayload struct {
 	LocalSessionID string `json:"local_session_id,omitempty"`
 	LSStatus       int    `json:"ls_status,omitempty"`
 	FencingToken   int64  `json:"fencing_token,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	LeaseTTLSec    int    `json:"lease_ttl_sec,omitempty"`
+	DispatchedAt   string `json:"dispatched_at,omitempty"`
 }
 
-// New creates a Bridge bound to st and cfg.
+type jobReservation struct {
+	jobID            string
+	isLS             bool
+	isWorktree       bool
+	reservedDispatch bool
+	prevLastDispatch time.Time
+	newLastDispatch  time.Time
+	idemKey          string
+	reservedIdem     bool
+}
+
+// New creates a Bridge bound to st and cfg. Zero-valued fields fall back to
+// COORD_BRIDGE_* environment variables and then built-in defaults.
 func New(st *store.Store, cfg Config) *Bridge {
+	envDefaults := ConfigFromEnv()
+
 	if strings.TrimSpace(cfg.ErgoBin) == "" {
 		cfg.ErgoBin = DefaultWorkerBin()
 	}
 	targets := cfg.Targets
 	if len(targets) == 0 {
-		targets = defaultTargets
+		targets = envDefaults.Targets
 	}
 	targetSet := make(map[string]struct{}, len(targets))
 	for _, t := range targets {
@@ -262,40 +445,186 @@ func New(st *store.Store, cfg Config) *Bridge {
 			targetSet[k] = struct{}{}
 		}
 	}
+
+	httpTimeout := cfg.HTTPTimeout
+	if httpTimeout <= 0 {
+		httpTimeout = envDefaults.HTTPTimeout
+	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{Timeout: httpTimeout}
 	}
+
 	hbInterval := cfg.HeartbeatInterval
 	if hbInterval <= 0 {
-		hbInterval = defaultHeartbeatInterval
+		hbInterval = envDefaults.HeartbeatInterval
 	}
+	maxLegions := cfg.MaxLegions
+	if maxLegions <= 0 {
+		maxLegions = envDefaults.MaxLegions
+	}
+	maxWorktrees := cfg.MaxWorktrees
+	if maxWorktrees <= 0 {
+		maxWorktrees = envDefaults.MaxWorktrees
+	}
+	maxLSDispatches := cfg.MaxLSDispatches
+	if maxLSDispatches <= 0 {
+		maxLSDispatches = envDefaults.MaxLSDispatches
+	}
+	minDispatch := cfg.MinDispatchInterval
+	if minDispatch <= 0 {
+		minDispatch = envDefaults.MinDispatchInterval
+	}
+	printTimeout := cfg.PrintTimeout
+	if printTimeout <= 0 {
+		printTimeout = envDefaults.PrintTimeout
+	}
+	patchTimeout := cfg.PatchTimeout
+	if patchTimeout <= 0 {
+		patchTimeout = envDefaults.PatchTimeout
+	}
+	claimedBy := strings.TrimSpace(cfg.ClaimedBy)
+	if claimedBy == "" {
+		claimedBy = envDefaults.ClaimedBy
+	}
+	lsWatchMaxTTL := cfg.LSWatchMaxTTL
+	if lsWatchMaxTTL <= 0 {
+		lsWatchMaxTTL = envDefaults.LSWatchMaxTTL
+	}
+	lsIdleTimeout := cfg.LSIdleTimeout
+	if lsIdleTimeout <= 0 {
+		lsIdleTimeout = envDefaults.LSIdleTimeout
+	}
+	lsStartupGrace := cfg.LSStartupGrace
+	if lsStartupGrace <= 0 {
+		lsStartupGrace = defaultLSStartupGrace
+	}
+
+	extraKeys := cfg.ExtraEnvKeys
+	if len(extraKeys) == 0 {
+		extraKeys = envDefaults.ExtraEnvKeys
+	}
+	envAllow := make(map[string]struct{}, len(allowedEnvKeys)+len(extraKeys))
+	for k := range allowedEnvKeys {
+		envAllow[k] = struct{}{}
+	}
+	for _, rawKey := range extraKeys {
+		k := strings.TrimSpace(rawKey)
+		// COORD_SWARM_BOT and COORD_ROLE are hard invariants and cannot be passed through from host env.
+		if k == "" || k == "COORD_SWARM_BOT" || k == "COORD_ROLE" {
+			continue
+		}
+		envAllow[k] = struct{}{}
+	}
+
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+
+	execBaseCtx, execCancel := context.WithCancel(context.Background())
+	watchBaseCtx, watchCancel := context.WithCancel(context.Background())
+
 	return &Bridge{
-		store:             st,
-		cfg:               cfg,
-		targets:           targetSet,
-		client:            client,
-		heartbeatInterval: hbInterval,
-		nowFn:             nowFn,
-		seenIdemKeys:      make(map[string]struct{}),
-		ticketSummons:     make(map[string]int),
+		store:               st,
+		cfg:                 cfg,
+		targets:             targetSet,
+		allowedEnv:          envAllow,
+		client:              client,
+		heartbeatInterval:   hbInterval,
+		maxLegions:          maxLegions,
+		maxWorktrees:        maxWorktrees,
+		maxLSDispatches:     maxLSDispatches,
+		minDispatchInterval: minDispatch,
+		printTimeout:        printTimeout,
+		patchTimeout:        patchTimeout,
+		claimedBy:           claimedBy,
+		lsWatchMaxTTL:       lsWatchMaxTTL,
+		lsIdleTimeout:       lsIdleTimeout,
+		lsStartupGrace:      lsStartupGrace,
+		nowFn:               nowFn,
+		execBaseCtx:         execBaseCtx,
+		execCancel:          execCancel,
+		watchBaseCtx:        watchBaseCtx,
+		watchCancel:         watchCancel,
+		inflight:            make(map[string]bool),
+		activeIdemKeys:      make(map[string]string),
+		ticketSummons:       make(map[string]map[string]struct{}),
+		watchers:            make(map[string]context.CancelFunc),
+		watcherIDs:          make(map[string]uint64),
 	}
 }
 
-// PollOnce pulls up to 20 pending handoffs from Master mem-gw, claims each via CAS,
-// executes unseen matching jobs with heartbeats and safety caps, persists results in
-// the local store, and reports status back via fenced complete.
+// WaitExec waits for all active worker goroutines spawned by PollOnce to finish
+// and returns any asynchronous execution/reporting errors recorded since the previous call.
+func (b *Bridge) WaitExec() error {
+	b.execWG.Wait()
+	b.errMu.Lock()
+	errs := b.asyncErrs
+	b.asyncErrs = nil
+	b.errMu.Unlock()
+	return errors.Join(errs...)
+}
+
+// CancelWatchers cancels all detached LS conversation watchers without cancelling execution workers.
+func (b *Bridge) CancelWatchers() {
+	b.watchCancel()
+}
+
+// WaitWatchers blocks until all detached LS conversation watchers exit.
+func (b *Bridge) WaitWatchers() {
+	b.watchWG.Wait()
+}
+
+// ShutdownAndWait cancels both execution workers and LS watchers, waiting up to
+// timeout for all goroutines to drain cleanly before store closure.
+func (b *Bridge) ShutdownAndWait(timeout time.Duration) bool {
+	b.execCancel()
+	b.watchCancel()
+	done := make(chan struct{})
+	go func() {
+		b.execWG.Wait()
+		b.watchWG.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func (b *Bridge) recordAsyncErr(err error) {
+	if err == nil {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "coord-broker bridge async error: %v\n", err)
+	b.errMu.Lock()
+	if len(b.asyncErrs) >= maxStoredAsyncErrors {
+		copy(b.asyncErrs, b.asyncErrs[1:])
+		b.asyncErrs[len(b.asyncErrs)-1] = err
+	} else {
+		b.asyncErrs = append(b.asyncErrs, err)
+	}
+	b.errMu.Unlock()
+}
+
+// PollOnce pulls up to 20 pending handoffs from Master mem-gw, atomically reserves
+// local capacity before CAS claim, and dispatches accepted jobs into the async worker pool.
 func (b *Bridge) PollOnce(ctx context.Context) (int, error) {
 	masterURL := strings.TrimRight(strings.TrimSpace(b.cfg.MasterURL), "/")
 	if masterURL == "" {
 		return 0, errors.New("bridge: MasterURL is required")
 	}
 
-	b.loadPersistedIdemKeys()
+	b.loadActiveIdemKeys()
 
 	jobs, err := b.fetchHandoffs(ctx, masterURL)
 	if err != nil {
@@ -315,122 +644,252 @@ func (b *Bridge) PollOnce(ctx context.Context) (int, error) {
 		if !b.matchesTarget(job.Target) {
 			continue
 		}
-		isRequeuedDispatched := false
+		if b.isInflight(job.ID) {
+			continue
+		}
+
+		isRequeued := false
 		if b.store != nil {
-			if existing, err := b.store.GetHandoffJob(job.ID); err == nil {
-				var prev struct {
-					FencingToken int64 `json:"fencing_token"`
-				}
-				_ = json.Unmarshal(existing.Result, &prev)
-				if existing.Status != "dispatched" || rjob.FencingToken <= 0 || rjob.FencingToken <= prev.FencingToken {
+			if existing, getErr := b.store.GetHandoffJob(job.ID); getErr == nil {
+				if !isRequeueAcceptable(existing, rjob.FencingToken) {
 					continue
 				}
-				isRequeuedDispatched = true
+				isRequeued = true
 			}
 		}
 
 		var payload handoffPayload
 		if err := json.Unmarshal(job.Payload, &payload); err != nil {
-			b.recordLocalFailure(job, fmt.Errorf("decode handoff payload %s: %w", job.ID, err))
-			processed++
+			n, rejErr := b.rejectPermanentValidationFailure(ctx, masterURL, rjob, fmt.Errorf("decode handoff payload %s: %w", job.ID, err))
+			processed += n
+			if rejErr != nil {
+				reportErrs = append(reportErrs, rejErr)
+			}
 			continue
 		}
 		normalizeHandoffPayload(&payload)
 
 		idemKey := firstNonEmpty(rjob.IdempotencyKey, payload.IdempotencyKey)
-		if !isRequeuedDispatched && idemKey != "" && b.isIdemKeySeen(idemKey) {
+		if !isRequeued && idemKey != "" && b.isIdemKeyActive(idemKey, job.ID) {
 			continue
 		}
 
 		mode := strings.ToLower(strings.TrimSpace(payload.Mode))
 		taint := effectiveTaint(rjob.TaintLevel, payload.TaintLevel)
-		if (mode == "patch_and_mr" || mode == "censor_review") && taint != taintTrustedMaster && strings.TrimSpace(b.cfg.LSAddress) == "" {
-			b.recordLocalFailure(job, fmt.Errorf("handoff %s rejected: %s requires taint_level=%q (got %q)", job.ID, mode, taintTrustedMaster, taint))
-			processed++
+		if (mode == "patch_and_mr" || mode == "censor_review") && taint != taintTrustedMaster {
+			n, rejErr := b.rejectPermanentValidationFailure(ctx, masterURL, rjob, fmt.Errorf("handoff %s rejected: %s requires taint_level=%q (got %q)", job.ID, mode, taintTrustedMaster, taint))
+			processed += n
+			if rejErr != nil {
+				reportErrs = append(reportErrs, rejErr)
+			}
 			continue
 		}
-		if (mode == "censor_review" || (mode == "patch_and_mr" && b.cfg.AllowHeadlessPatch)) && taint == taintTrustedMaster && strings.TrimSpace(b.cfg.LSAddress) == "" {
+
+		useHeadlessAgy := false
+		if strings.TrimSpace(b.cfg.LSAddress) == "" && (mode == "censor_review" || (mode == "patch_and_mr" && b.cfg.AllowHeadlessPatch)) {
 			if _, ok := resolveExecutableAgyBin(b.cfg.AgyBin); !ok {
 				retryErr := fmt.Errorf("bridge: LSAddress is empty and no executable AgyBin configured for %s handoff %s; will retry when Antigravity LS or agy CLI is available", mode, job.ID)
 				fmt.Fprintf(os.Stderr, "%v\n", retryErr)
 				reportErrs = append(reportErrs, retryErr)
 				continue
 			}
+			useHeadlessAgy = true
 		}
-		if mode == "patch_and_mr" {
-			if !b.canDispatchSpawnNow() {
-				continue
-			}
-		} else if !b.canAcquireLegionSlot(false) {
+
+		isLS := (mode == "patch_and_mr" || mode == "censor_review") && !useHeadlessAgy && strings.TrimSpace(b.cfg.LSAddress) != ""
+		isWorktree := mode == "patch_and_mr" && !isLS
+		rateLimited := mode == "patch_and_mr"
+
+		// Pre-claim atomic reservation of inflight, capacity slot, lastDispatch, and activeIdemKey.
+		res, reserved := b.tryReserveForClaim(job.ID, idemKey, isRequeued, isLS, isWorktree, rateLimited)
+		if !reserved {
 			continue
 		}
 
 		if b.cfg.ClaimFn != nil {
 			ok, claimErr := b.cfg.ClaimFn(ctx, job.ID)
 			if claimErr != nil {
+				b.rollbackReservation(res)
 				reportErrs = append(reportErrs, fmt.Errorf("handoff %s local claim: %s", job.ID, b.redact(claimErr.Error())))
 				continue
 			}
 			if !ok {
+				b.rollbackReservation(res)
 				continue
 			}
 		}
 
-
-		fencingToken, claimed, err := b.claimHandoff(ctx, masterURL, job.ID)
+		claimRes, claimed, err := b.claimHandoff(ctx, masterURL, job.ID)
 		if err != nil {
+			b.rollbackReservation(res)
 			reportErrs = append(reportErrs, fmt.Errorf("handoff %s claim: %s", job.ID, b.redact(err.Error())))
 			continue
 		}
 		if !claimed {
-			// HTTP 409 CAS conflict: another worker claimed it; skip cleanly.
+			// HTTP 409 CAS conflict or paused: roll back reservations and skip cleanly.
+			b.rollbackReservation(res)
 			continue
 		}
+		fencingToken := claimRes.FencingToken
 		if fencingToken <= 0 {
 			fencingToken = rjob.FencingToken
 		}
-
-		if idemKey != "" {
-			b.markIdemKeySeen(idemKey)
+		leaseTTL := claimRes.LeaseTTL
+		if leaseTTL <= 0 {
+			leaseTTL = defaultLeaseTTL
 		}
 
-		// Acquire slot after successful CAS claim.
-		if !b.tryReserveSlot(mode == "patch_and_mr") {
-			// Slot saturated concurrently; report failure cleanly so lease isn't orphaned.
-			failRes, _ := json.Marshal(errorResultPayload{Error: "fork-bomb cap: concurrent legion limit reached"})
-			b.recordAndCompleteFailure(ctx, masterURL, job, fencingToken, failRes, "fork-bomb cap: concurrent legion limit reached")
-			processed++
-			continue
+		if isRequeued {
+			// Stop any stale LS watcher still tracking an older fencing token for this job.
+			b.cancelLSWatcher(job.ID)
 		}
 
-		reportFailed, revoked, err := b.processJob(ctx, masterURL, rjob, payload, fencingToken)
-		b.releaseSlot(mode == "patch_and_mr")
-		if revoked {
-			processed++
-			continue
-		}
-		if err != nil {
-			if reportFailed {
-				reportErrs = append(reportErrs, fmt.Errorf("handoff %s: %s", job.ID, b.redact(err.Error())))
-			} else {
-				redactedErr := b.redact(err.Error())
-				failRes, _ := json.Marshal(errorResultPayload{Error: redactedErr})
-				b.recordAndCompleteFailure(ctx, masterURL, job, fencingToken, failRes, redactedErr)
-			}
-		}
 		processed++
+		b.execWG.Add(1)
+		go func(rjob remoteHandoffJob, payload handoffPayload, res *jobReservation, fencingToken int64, leaseTTL time.Duration) {
+			defer b.execWG.Done()
+
+			jobCtx, cancelJob := context.WithCancel(ctx)
+			stopAfter := context.AfterFunc(b.execBaseCtx, cancelJob)
+			defer func() {
+				stopAfter()
+				cancelJob()
+			}()
+
+			handedOffToWatcher := false
+			defer func() {
+				b.mu.Lock()
+				delete(b.inflight, res.jobID)
+				b.mu.Unlock()
+				if !handedOffToWatcher {
+					if res.isLS {
+						b.releaseLSSlot()
+					} else {
+						b.releaseSlot(res.isWorktree)
+					}
+					b.clearActiveIdemKey(res.idemKey, res.jobID)
+				}
+			}()
+
+			reportFailed, revoked, watched, execErr := b.processJobWithLease(jobCtx, masterURL, rjob, payload, fencingToken, leaseTTL, res.isLS)
+			handedOffToWatcher = watched
+			if revoked {
+				return
+			}
+			if execErr != nil {
+				if reportFailed {
+					b.recordAsyncErr(fmt.Errorf("handoff %s: %s", rjob.ID, b.redact(execErr.Error())))
+				} else {
+					redactedErr := b.redact(execErr.Error())
+					failRes := mustMarshalJSON(errorResultPayload{Error: redactedErr, FencingToken: fencingToken})
+					b.recordAndCompleteFailure(jobCtx, masterURL, rjob.HandoffJob, fencingToken, failRes, redactedErr)
+				}
+			}
+		}(rjob, payload, res, fencingToken, leaseTTL)
 	}
 	return processed, errors.Join(reportErrs...)
 }
 
-func (b *Bridge) recordLocalFailure(job model.HandoffJob, err error) {
-	failRes, _ := json.Marshal(errorResultPayload{Error: b.redact(err.Error())})
-	job.Status = "failed"
+func isRequeueAcceptable(existing model.HandoffJob, remoteToken int64) bool {
+	switch existing.Status {
+	case "running", "revoked", "heartbeat_lost", "report_failed", "dispatched":
+	default:
+		return false
+	}
+	if remoteToken <= 0 {
+		return false
+	}
+	var prev struct {
+		FencingToken int64 `json:"fencing_token"`
+	}
+	_ = json.Unmarshal(existing.Result, &prev)
+	return remoteToken > prev.FencingToken
+}
+
+func (b *Bridge) rejectPermanentValidationFailure(ctx context.Context, masterURL string, rjob remoteHandoffJob, reasonErr error) (int, error) {
+	job := rjob.HandoffJob
+
+	b.mu.Lock()
+	if b.inflight[job.ID] {
+		b.mu.Unlock()
+		return 0, nil
+	}
+	b.inflight[job.ID] = true
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		delete(b.inflight, job.ID)
+		b.mu.Unlock()
+	}()
+
+	claimRes, claimed, claimErr := b.claimHandoff(ctx, masterURL, job.ID)
+	if claimErr != nil {
+		return 0, fmt.Errorf("handoff %s claim: %s", job.ID, b.redact(claimErr.Error()))
+	}
+	if !claimed {
+		// HTTP 409 or paused: skip cleanly so Master/other worker retains ownership.
+		return 0, nil
+	}
+
+	fencingToken := claimRes.FencingToken
+	if fencingToken <= 0 {
+		fencingToken = rjob.FencingToken
+	}
+
+	redactedErr := b.redact(reasonErr.Error())
+	failRes := mustMarshalJSON(errorResultPayload{
+		Error:        redactedErr,
+		FencingToken: fencingToken,
+	})
+
+	var lastErr error
+	for attempt := 0; attempt < permanentFailRetryAttempts; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(attempt) * 50 * time.Millisecond
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				lastErr = ctx.Err()
+				attempt = permanentFailRetryAttempts
+				continue
+			case <-timer.C:
+			}
+		}
+		err := b.completeHandoff(ctx, masterURL, job.ID, completeHandoffRequest{
+			Summary:      redactedErr,
+			Status:       "failed",
+			FencingToken: fencingToken,
+		})
+		if err == nil {
+			job.Status = "failed"
+			job.Result = failRes
+			job.UpdatedAt = b.nowFn()
+			if b.store != nil {
+				_ = b.store.UpsertHandoffJob(job)
+			}
+			return 1, nil
+		}
+		if errors.Is(err, errHandoffRevoked) {
+			job.Status = revokedLocalStatus(err)
+			job.Result = failRes
+			job.UpdatedAt = b.nowFn()
+			if b.store != nil {
+				_ = b.store.UpsertHandoffJob(job)
+			}
+			return 1, nil
+		}
+		lastErr = err
+	}
+
+	// Still failing after retries: persist report_failed so requeue with bumped fencing_token retries it.
+	job.Status = "report_failed"
 	job.Result = failRes
 	job.UpdatedAt = b.nowFn()
 	if b.store != nil {
 		_ = b.store.UpsertHandoffJob(job)
 	}
+	return 1, fmt.Errorf("handoff %s permanent validation report failed: %s", job.ID, b.redact(lastErr.Error()))
 }
 
 func (b *Bridge) recordAndCompleteFailure(ctx context.Context, masterURL string, job model.HandoffJob, fencingToken int64, failRes json.RawMessage, summary string) {
@@ -440,7 +899,9 @@ func (b *Bridge) recordAndCompleteFailure(ctx context.Context, masterURL string,
 		FencingToken: fencingToken,
 	})
 	if errors.Is(err, errHandoffRevoked) {
-		job.Status = "revoked"
+		job.Status = revokedLocalStatus(err)
+	} else if err != nil {
+		job.Status = "report_failed"
 	} else {
 		job.Status = "failed"
 	}
@@ -498,15 +959,15 @@ func (b *Bridge) fetchHandoffs(ctx context.Context, masterURL string) ([]remoteH
 	return env.Items, nil
 }
 
-func (b *Bridge) claimHandoff(ctx context.Context, masterURL, id string) (int64, bool, error) {
+func (b *Bridge) claimHandoff(ctx context.Context, masterURL, id string) (claimResult, bool, error) {
 	endpoint := fmt.Sprintf("%s/v1/mem-gw/handoffs/%s/claim", masterURL, url.PathEscape(id))
-	data, err := json.Marshal(claimHandoffRequest{ClaimedBy: "antigravity"})
+	data, err := json.Marshal(claimHandoffRequest{ClaimedBy: b.claimedBy})
 	if err != nil {
-		return 0, false, fmt.Errorf("marshal claim handoff: %w", err)
+		return claimResult{}, false, fmt.Errorf("marshal claim handoff: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
 	if err != nil {
-		return 0, false, fmt.Errorf("build claim handoff request: %s", b.redact(err.Error()))
+		return claimResult{}, false, fmt.Errorf("build claim handoff request: %s", b.redact(err.Error()))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -516,18 +977,22 @@ func (b *Bridge) claimHandoff(ctx context.Context, masterURL, id string) (int64,
 
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return 0, false, fmt.Errorf("claim handoff failed: %s", b.redact(err.Error()))
+		return claimResult{}, false, fmt.Errorf("claim handoff failed: %s", b.redact(err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 	if err != nil {
-		return 0, false, fmt.Errorf("read claim handoff response: %s", b.redact(err.Error()))
+		return claimResult{}, false, fmt.Errorf("read claim handoff response: %s", b.redact(err.Error()))
 	}
-	if resp.StatusCode == http.StatusConflict {
-		return 0, false, nil
+	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusLocked {
+		return claimResult{}, false, nil
+	}
+	if (resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusServiceUnavailable) &&
+		strings.Contains(strings.ToLower(string(body)), "paused") {
+		return claimResult{}, false, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, false, fmt.Errorf("claim handoff HTTP %d: %s", resp.StatusCode, b.redact(strings.TrimSpace(string(body))))
+		return claimResult{}, false, fmt.Errorf("claim handoff HTTP %d: %s", resp.StatusCode, b.redact(strings.TrimSpace(string(body))))
 	}
 	var parsed claimHandoffResponse
 	if len(bytes.TrimSpace(body)) > 0 {
@@ -537,16 +1002,32 @@ func (b *Bridge) claimHandoff(ctx context.Context, masterURL, id string) (int64,
 	if token <= 0 {
 		token = parsed.FencingToken
 	}
-	return token, true, nil
+	leaseTTL := defaultLeaseTTL
+	if parsed.LeaseTTLSec > 0 {
+		leaseTTL = time.Duration(parsed.LeaseTTLSec) * time.Second
+	} else if parsed.Handoff.LeaseTTLSec > 0 {
+		leaseTTL = time.Duration(parsed.Handoff.LeaseTTLSec) * time.Second
+	}
+	return claimResult{FencingToken: token, LeaseTTL: leaseTTL}, true, nil
 }
 
 func (b *Bridge) sendHeartbeat(ctx context.Context, masterURL, id string, fencingToken int64) error {
+	return b.sendHeartbeatWithNote(ctx, masterURL, id, fencingToken, "")
+}
+
+func (b *Bridge) sendHeartbeatWithNote(ctx context.Context, masterURL, id string, fencingToken int64, progressNote string) error {
+	hbCtx, cancel := context.WithTimeout(ctx, heartbeatRequestTimeout)
+	defer cancel()
+
 	endpoint := fmt.Sprintf("%s/v1/mem-gw/handoffs/%s/heartbeat", masterURL, url.PathEscape(id))
-	data, err := json.Marshal(heartbeatHandoffRequest{FencingToken: fencingToken})
+	data, err := json.Marshal(heartbeatHandoffRequest{
+		FencingToken: fencingToken,
+		ProgressNote: strings.TrimSpace(progressNote),
+	})
 	if err != nil {
 		return fmt.Errorf("marshal heartbeat: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(hbCtx, http.MethodPost, endpoint, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("build heartbeat request: %s", b.redact(err.Error()))
 	}
@@ -560,9 +1041,12 @@ func (b *Bridge) sendHeartbeat(ctx context.Context, masterURL, id string, fencin
 		return fmt.Errorf("heartbeat failed: %s", b.redact(err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
 	if resp.StatusCode == http.StatusConflict {
+		if strings.Contains(strings.ToLower(string(body)), "completed") {
+			return errHandoffCompletedRemote
+		}
 		return errHandoffRevoked
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -571,9 +1055,32 @@ func (b *Bridge) sendHeartbeat(ctx context.Context, masterURL, id string, fencin
 	return nil
 }
 
-func (b *Bridge) startHeartbeatLoop(parentCtx context.Context, masterURL, id string, fencingToken int64) (context.Context, *atomic.Bool, func()) {
+func leaseAbortCutoff(leaseTTL time.Duration) time.Duration {
+	if leaseTTL <= 0 {
+		leaseTTL = defaultLeaseTTL
+	}
+	cutoff := time.Duration(float64(leaseTTL) * leaseAbortFraction)
+	if cutoff <= 0 {
+		cutoff = time.Second
+	}
+	return cutoff
+}
+
+func revokedLocalStatus(err error) string {
+	if errors.Is(err, errHandoffCompletedRemote) {
+		return "completed"
+	}
+	return "revoked"
+}
+
+func (b *Bridge) startHeartbeatLoop(parentCtx context.Context, masterURL, id string, fencingToken int64, leaseTTL time.Duration) (context.Context, *atomic.Bool, *atomic.Bool, func()) {
 	execCtx, cancelExec := context.WithCancel(parentCtx)
-	var revoked atomic.Bool
+	var (
+		revoked       atomic.Bool
+		heartbeatLost atomic.Bool
+	)
+	abortCutoff := leaseAbortCutoff(leaseTTL)
+	lastHeartbeatOK := b.nowFn()
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -588,8 +1095,23 @@ func (b *Bridge) startHeartbeatLoop(parentCtx context.Context, masterURL, id str
 			case <-execCtx.Done():
 				return
 			case <-ticker.C:
-				if err := b.sendHeartbeat(execCtx, masterURL, id, fencingToken); errors.Is(err, errHandoffRevoked) {
+				err := b.sendHeartbeat(execCtx, masterURL, id, fencingToken)
+				if err == nil {
+					lastHeartbeatOK = b.nowFn()
+					continue
+				}
+				if errors.Is(err, errHandoffRevoked) {
 					revoked.Store(true)
+					cancelExec()
+					return
+				}
+				sinceOK := b.nowFn().Sub(lastHeartbeatOK)
+				fmt.Fprintf(os.Stderr, "coord-broker bridge heartbeat_error handoff_id=%s fencing_token=%d elapsed_since_ok=%s cutoff=%s err=%s\n",
+					id, fencingToken, sinceOK.Round(time.Second), abortCutoff, b.redact(err.Error()))
+				if sinceOK >= abortCutoff {
+					heartbeatLost.Store(true)
+					fmt.Fprintf(os.Stderr, "coord-broker bridge heartbeat_abort handoff_id=%s fencing_token=%d elapsed_since_ok=%s cutoff=%s\n",
+						id, fencingToken, sinceOK.Round(time.Second), abortCutoff)
 					cancelExec()
 					return
 				}
@@ -601,49 +1123,60 @@ func (b *Bridge) startHeartbeatLoop(parentCtx context.Context, masterURL, id str
 		cancelExec()
 		wg.Wait()
 	}
-	return execCtx, &revoked, stop
+	return execCtx, &revoked, &heartbeatLost, stop
 }
 
 func (b *Bridge) processJob(ctx context.Context, masterURL string, rjob remoteHandoffJob, payload handoffPayload, fencingToken int64) (reportFailed bool, revoked bool, err error) {
+	reportFailed, revoked, _, err = b.processJobWithLease(ctx, masterURL, rjob, payload, fencingToken, defaultLeaseTTL, false)
+	return reportFailed, revoked, err
+}
+
+func (b *Bridge) processJobWithLease(ctx context.Context, masterURL string, rjob remoteHandoffJob, payload handoffPayload, fencingToken int64, leaseTTL time.Duration, lsSlotReserved bool) (reportFailed bool, revoked bool, handedOffToWatcher bool, err error) {
 	job := rjob.HandoffJob
 
 	if payload.SpawnDepth > maxSpawnDepth {
-		return false, false, fmt.Errorf("handoff %s rejected: spawn_depth %d exceeds maxSpawnDepth %d", job.ID, payload.SpawnDepth, maxSpawnDepth)
+		return false, false, false, fmt.Errorf("handoff %s rejected: spawn_depth %d exceeds maxSpawnDepth %d", job.ID, payload.SpawnDepth, maxSpawnDepth)
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(payload.Mode))
 	taint := effectiveTaint(rjob.TaintLevel, payload.TaintLevel)
 	if (mode == "patch_and_mr" || mode == "censor_review") && taint != taintTrustedMaster {
-		return false, false, fmt.Errorf("handoff %s rejected: %s requires taint_level=%q (got %q)", job.ID, mode, taintTrustedMaster, taint)
+		return false, false, false, fmt.Errorf("handoff %s rejected: %s requires taint_level=%q (got %q)", job.ID, mode, taintTrustedMaster, taint)
 	}
 	useHeadlessAgy := false
 	if strings.TrimSpace(b.cfg.LSAddress) == "" && (mode == "censor_review" || (mode == "patch_and_mr" && b.cfg.AllowHeadlessPatch)) {
 		if _, ok := resolveExecutableAgyBin(b.cfg.AgyBin); !ok {
 			retryErr := fmt.Errorf("bridge: LSAddress is empty and no executable AgyBin configured for %s handoff %s; will retry when Antigravity LS or agy CLI is available", mode, job.ID)
 			fmt.Fprintf(os.Stderr, "%v\n", retryErr)
-			return true, false, retryErr
+			return true, false, false, retryErr
 		}
 		useHeadlessAgy = true
 	}
 
 	ticketID := firstNonEmpty(rjob.TicketID, payload.TicketID)
-	if mode == "patch_and_mr" && ticketID != "" && !b.consumeTicketSummon(ticketID) {
-		return false, false, fmt.Errorf("handoff %s rejected: ticket %q exceeds maxAutoSummonsPerTicket %d", job.ID, ticketID, maxAutoSummonsPerTicket)
+	if mode == "patch_and_mr" && ticketID != "" && !b.consumeTicketSummon(ticketID, job.ID) {
+		return false, false, false, fmt.Errorf("handoff %s rejected: ticket %q exceeds maxAutoSummonsPerTicket %d", job.ID, ticketID, maxAutoSummonsPerTicket)
 	}
 
 	if err := validatePayloadPaths(payload); err != nil {
-		return false, false, fmt.Errorf("handoff %s rejected: %w", job.ID, err)
+		return false, false, false, fmt.Errorf("handoff %s rejected: %w", job.ID, err)
 	}
 
+	idemKey := firstNonEmpty(rjob.IdempotencyKey, payload.IdempotencyKey)
 	job.Status = "running"
+	job.Result = mustMarshalJSON(runningResultPayload{
+		Mode:           mode,
+		FencingToken:   fencingToken,
+		IdempotencyKey: idemKey,
+	})
 	job.UpdatedAt = b.nowFn()
 	if b.store != nil {
 		if err := b.store.UpsertHandoffJob(job); err != nil {
-			return false, false, fmt.Errorf("record running handoff %s: %w", job.ID, err)
+			return false, false, false, fmt.Errorf("record running handoff %s: %w", job.ID, err)
 		}
 	}
 
-	execCtx, revokedFlag, stopHB := b.startHeartbeatLoop(ctx, masterURL, job.ID, fencingToken)
+	execCtx, revokedFlag, heartbeatLostFlag, stopHB := b.startHeartbeatLoop(ctx, masterURL, job.ID, fencingToken, leaseTTL)
 	var (
 		resJSON         json.RawMessage
 		localSessionID  string
@@ -655,11 +1188,10 @@ func (b *Bridge) processJob(ctx context.Context, masterURL string, rjob remoteHa
 	case "audit_only":
 		resJSON, err = b.runAuditOnly(execCtx, payload)
 	case "patch_and_mr":
-		b.markDispatched()
 		if useHeadlessAgy {
 			resJSON, headlessSummary, headlessMRURL, headlessSHA, err = b.runHeadlessPatchAndMR(execCtx, job, payload, fencingToken)
 		} else {
-			localSessionID, resJSON, err = b.runPatchAndMR(execCtx, job, payload)
+			localSessionID, resJSON, err = b.runPatchAndMR(execCtx, job, payload, fencingToken)
 		}
 	case "censor_review":
 		if useHeadlessAgy {
@@ -672,41 +1204,79 @@ func (b *Bridge) processJob(ctx context.Context, masterURL string, rjob remoteHa
 	}
 	stopHB()
 
-	if revokedFlag.Load() {
+	if heartbeatLostFlag.Load() {
 		job.Status = "revoked"
+		job.Result = mustMarshalJSON(errorResultPayload{
+			Error:        "heartbeat_lost",
+			FencingToken: fencingToken,
+		})
 		job.LocalSessionID = localSessionID
 		job.UpdatedAt = b.nowFn()
 		if b.store != nil {
 			_ = b.store.UpsertHandoffJob(job)
 		}
-		return false, true, nil
+		return false, true, false, nil
+	}
+	if revokedFlag.Load() {
+		job.Status = "revoked"
+		job.Result = attachResultMeta(job.Result, fencingToken, "")
+		job.LocalSessionID = localSessionID
+		job.UpdatedAt = b.nowFn()
+		if b.store != nil {
+			_ = b.store.UpsertHandoffJob(job)
+		}
+		return false, true, false, nil
 	}
 	if err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 
 	redactedRes := json.RawMessage(b.redact(string(resJSON)))
-	if mode == "censor_review" && !useHeadlessAgy {
-		// Leave Master handoff in 'sent' status with its active fencing_token
-		// so the Breaker/Censor conversation reports PASS/FAIL directly via
-		// the remote handoff completion tool.
+	// Non-headless LS dispatches (both patch_and_mr and censor_review) remain 'sent' on Master
+	// and 'dispatched' locally while the Antigravity session completes via complete_handoff.
+	if (mode == "censor_review" || mode == "patch_and_mr") && !useHeadlessAgy {
 		var disp dispatchResultPayload
 		_ = json.Unmarshal(redactedRes, &disp)
+		disp.Mode = mode
+		disp.LocalSessionID = localSessionID
 		disp.FencingToken = fencingToken
+		disp.IdempotencyKey = idemKey
+		disp.LeaseTTLSec = int(leaseTTL / time.Second)
+		dispatchedAt := b.nowFn()
+		disp.DispatchedAt = dispatchedAt.Format(time.RFC3339)
 		if updated, merr := json.Marshal(disp); merr == nil {
 			redactedRes = updated
 		}
 		job.Status = "dispatched"
 		job.Result = redactedRes
 		job.LocalSessionID = localSessionID
-		job.UpdatedAt = b.nowFn()
+		job.UpdatedAt = dispatchedAt
 		if b.store != nil {
 			if err := b.store.UpsertHandoffJob(job); err != nil {
-				return false, false, fmt.Errorf("persist dispatched handoff %s: %w", job.ID, err)
+				return false, false, false, fmt.Errorf("persist dispatched handoff %s: %w", job.ID, err)
 			}
 		}
-		return false, false, nil
+		if strings.TrimSpace(localSessionID) != "" {
+			if !lsSlotReserved {
+				// Direct processJob invocation (outside PollOnce): account for watcher slot before starting.
+				b.mu.Lock()
+				b.activeLSDispatches++
+				b.mu.Unlock()
+			}
+			b.startLSWatcher(lsWatcherParams{
+				masterURL:      masterURL,
+				job:            job,
+				localSessionID: localSessionID,
+				fencingToken:   fencingToken,
+				idemKey:        idemKey,
+				leaseTTL:       leaseTTL,
+				startedAt:      dispatchedAt,
+			})
+			return false, false, true, nil
+		}
+		return false, false, false, nil
 	}
+
 	summary := buildCompletionSummary(mode, localSessionID, redactedRes)
 	if useHeadlessAgy && strings.TrimSpace(headlessSummary) != "" {
 		summary = b.redact(headlessSummary)
@@ -719,31 +1289,31 @@ func (b *Bridge) processJob(ctx context.Context, masterURL string, rjob remoteHa
 		FencingToken:   fencingToken,
 		LocalSessionID: localSessionID,
 	})
-	job.Result = redactedRes
+	job.Result = attachResultMeta(redactedRes, fencingToken, "")
 	job.LocalSessionID = localSessionID
 	job.UpdatedAt = b.nowFn()
 	if errors.Is(completeErr, errHandoffRevoked) {
-		job.Status = "revoked"
+		job.Status = revokedLocalStatus(completeErr)
 		if b.store != nil {
 			_ = b.store.UpsertHandoffJob(job)
 		}
-		return false, true, nil
+		return false, true, false, nil
 	}
 	if completeErr != nil {
 		job.Status = "report_failed"
 		if b.store != nil {
 			_ = b.store.UpsertHandoffJob(job)
 		}
-		return true, false, completeErr
+		return true, false, false, completeErr
 	}
 
 	job.Status = "completed"
 	if b.store != nil {
 		if err := b.store.UpsertHandoffJob(job); err != nil {
-			return false, false, fmt.Errorf("persist completed handoff %s: %w", job.ID, err)
+			return false, false, false, fmt.Errorf("persist completed handoff %s: %w", job.ID, err)
 		}
 	}
-	return false, false, nil
+	return false, false, false, nil
 }
 
 func (b *Bridge) runAuditOnly(ctx context.Context, payload handoffPayload) (json.RawMessage, error) {
@@ -761,7 +1331,8 @@ func (b *Bridge) runAuditOnly(ctx context.Context, payload handoffPayload) (json
 	}
 
 	cmd := exec.CommandContext(ctx, b.cfg.ErgoBin, args...)
-	cmd.Env = scrubbedEnv(os.Environ())
+	cmd.Env = b.scrubbedEnvWithRole(os.Environ(), "maker")
+	configureProcessGroup(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -789,7 +1360,7 @@ func (b *Bridge) runAuditOnly(ctx context.Context, payload handoffPayload) (json
 	return json.RawMessage(wrapped), nil
 }
 
-func (b *Bridge) runPatchAndMR(ctx context.Context, job model.HandoffJob, payload handoffPayload) (string, json.RawMessage, error) {
+func (b *Bridge) runPatchAndMR(ctx context.Context, job model.HandoffJob, payload handoffPayload, fencingToken int64) (string, json.RawMessage, error) {
 	title := strings.TrimSpace(payload.Title)
 	if title == "" {
 		title = fmt.Sprintf("Handoff %s", job.ID)
@@ -799,7 +1370,7 @@ func (b *Bridge) runPatchAndMR(ctx context.Context, job model.HandoffJob, payloa
 		"patch_and_mr",
 		title,
 		[]string{"coord:handoff", "coord:idem:" + job.ID},
-		buildPatchAndMRPrompt(job, payload),
+		buildPatchAndMRPrompt(job, payload, fencingToken),
 	)
 }
 
@@ -857,9 +1428,9 @@ func (b *Bridge) runHeadlessCensorReview(ctx context.Context, job model.HandoffJ
 
 	useServer := ensureWarmAgyServer(ctx, agyPath)
 	prompt := buildHeadlessCensorReviewPrompt(job, payload, fencingToken)
-	cmd := exec.CommandContext(ctx, agyPath, buildHeadlessCensorArgs(prompt, useServer)...)
-	cmd.Env = scrubbedEnvWithRole(os.Environ(), "breaker")
-	cmd.WaitDelay = 2 * time.Second
+	cmd := exec.CommandContext(ctx, agyPath, buildHeadlessCensorArgsWithTimeout(prompt, useServer, b.printTimeout)...)
+	cmd.Env = b.scrubbedEnvWithRole(os.Environ(), "breaker")
+	configureProcessGroup(cmd)
 	if dir := strings.TrimSpace(payload.RepoRoot); dir != "" {
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
 			cmd.Dir = dir
@@ -870,6 +1441,9 @@ func (b *Bridge) runHeadlessCensorReview(ctx context.Context, job model.HandoffJ
 	stderr := &limitedBuffer{max: maxAgyOutputBytes}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	defer func() {
+		b.markHeadlessSessionDone("", extractAgyConversationID(stdout.String(), stderr.String()), job.LocalSessionID)
+	}()
 
 	if err := cmd.Run(); err != nil {
 		detail := strings.TrimSpace(stderr.String())
@@ -942,12 +1516,9 @@ func truncateSummary(s string) string {
 }
 
 func (b *Bridge) dispatchLSConversation(ctx context.Context, mode, title string, tags []string, structuredPrompt string) (string, json.RawMessage, error) {
-	lsAddr := strings.TrimRight(strings.TrimSpace(b.cfg.LSAddress), "/")
+	lsAddr := normalizeLSAddress(b.cfg.LSAddress)
 	if lsAddr == "" {
 		return "", nil, fmt.Errorf("bridge: LSAddress is required for %s handoffs", mode)
-	}
-	if !strings.HasPrefix(lsAddr, "http://") && !strings.HasPrefix(lsAddr, "https://") {
-		lsAddr = "http://" + lsAddr
 	}
 	endpoint := lsAddr + "/product.v1.ConversationService/CreateConversation"
 
@@ -1028,9 +1599,12 @@ func (b *Bridge) completeHandoff(ctx context.Context, masterURL, id string, body
 		return fmt.Errorf("complete handoff failed: %s", b.redact(err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
 	if resp.StatusCode == http.StatusConflict {
+		if strings.Contains(strings.ToLower(string(respBody)), "completed") {
+			return errHandoffCompletedRemote
+		}
 		return errHandoffRevoked
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1039,7 +1613,7 @@ func (b *Bridge) completeHandoff(ctx context.Context, masterURL, id string, body
 	return nil
 }
 
-func (b *Bridge) loadPersistedIdemKeys() {
+func (b *Bridge) loadActiveIdemKeys() {
 	b.mu.Lock()
 	if b.idemLoaded || b.store == nil {
 		b.idemLoaded = true
@@ -1049,7 +1623,7 @@ func (b *Bridge) loadPersistedIdemKeys() {
 	b.idemLoaded = true
 	b.mu.Unlock()
 
-	jobs, err := b.store.ListHandoffJobs(500)
+	jobs, err := b.store.ListHandoffJobsByStatuses([]string{"running", "dispatched"})
 	if err != nil {
 		return
 	}
@@ -1057,81 +1631,180 @@ func (b *Bridge) loadPersistedIdemKeys() {
 	defer b.mu.Unlock()
 	for _, j := range jobs {
 		var p handoffPayload
-		if err := json.Unmarshal(j.Payload, &p); err == nil {
-			if k := strings.TrimSpace(p.IdempotencyKey); k != "" {
-				b.seenIdemKeys[k] = struct{}{}
-			}
-			if strings.ToLower(strings.TrimSpace(p.Mode)) == "patch_and_mr" {
-				if t := strings.TrimSpace(p.TicketID); t != "" {
-					b.ticketSummons[t]++
-				}
+		_ = json.Unmarshal(j.Payload, &p)
+		var r struct {
+			IdempotencyKey string `json:"idempotency_key"`
+		}
+		_ = json.Unmarshal(j.Result, &r)
+		if k := firstNonEmpty(r.IdempotencyKey, p.IdempotencyKey); k != "" {
+			if _, exists := b.activeIdemKeys[k]; !exists {
+				b.activeIdemKeys[k] = j.ID
 			}
 		}
 	}
 }
 
-func (b *Bridge) isIdemKeySeen(key string) bool {
+func (b *Bridge) isInflight(jobID string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	_, ok := b.seenIdemKeys[strings.TrimSpace(key)]
-	return ok
+	return b.inflight[jobID]
 }
 
-func (b *Bridge) markIdemKeySeen(key string) {
+func (b *Bridge) isIdemKeyActive(key, selfJobID string) bool {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return false
+	}
+	b.mu.Lock()
+	owner, ok := b.activeIdemKeys[k]
+	b.mu.Unlock()
+	if ok && owner != selfJobID {
+		return true
+	}
+	if b.store != nil {
+		dbOwner, found, err := b.store.FindActiveHandoffByIdempotencyKey(k)
+		if err == nil && found && dbOwner != selfJobID {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Bridge) clearActiveIdemKey(key, jobID string) {
 	k := strings.TrimSpace(key)
 	if k == "" {
 		return
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.seenIdemKeys[k] = struct{}{}
+	if b.activeIdemKeys[k] == jobID {
+		delete(b.activeIdemKeys, k)
+	}
+	b.mu.Unlock()
 }
 
-func (b *Bridge) consumeTicketSummon(ticketID string) bool {
+func (b *Bridge) tryReserveForClaim(jobID, idemKey string, isRequeued, isLS, isWorktree, rateLimited bool) (*jobReservation, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.inflight[jobID] {
+		return nil, false
+	}
+	k := strings.TrimSpace(idemKey)
+	if !isRequeued && k != "" {
+		if owner, ok := b.activeIdemKeys[k]; ok && owner != jobID {
+			return nil, false
+		}
+	}
+	now := b.nowFn()
+	if rateLimited && !b.lastDispatch.IsZero() && now.Sub(b.lastDispatch) < b.minDispatchInterval {
+		return nil, false
+	}
+	if isLS {
+		if b.activeLSDispatches >= b.maxLSDispatches {
+			return nil, false
+		}
+	} else {
+		if b.activeLegions >= b.maxLegions {
+			return nil, false
+		}
+		if isWorktree && b.activeWorktrees >= b.maxWorktrees {
+			return nil, false
+		}
+	}
+
+	res := &jobReservation{
+		jobID:      jobID,
+		isLS:       isLS,
+		isWorktree: isWorktree,
+		idemKey:    k,
+	}
+	b.inflight[jobID] = true
+	if isLS {
+		b.activeLSDispatches++
+	} else {
+		b.activeLegions++
+		if isWorktree {
+			b.activeWorktrees++
+		}
+	}
+	if rateLimited {
+		res.reservedDispatch = true
+		res.prevLastDispatch = b.lastDispatch
+		res.newLastDispatch = now
+		b.lastDispatch = now
+	}
+	if k != "" {
+		b.activeIdemKeys[k] = jobID
+		res.reservedIdem = true
+	}
+	return res, true
+}
+
+func (b *Bridge) rollbackReservation(res *jobReservation) {
+	if res == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.inflight, res.jobID)
+	if res.isLS {
+		if b.activeLSDispatches > 0 {
+			b.activeLSDispatches--
+		}
+	} else {
+		if b.activeLegions > 0 {
+			b.activeLegions--
+		}
+		if res.isWorktree && b.activeWorktrees > 0 {
+			b.activeWorktrees--
+		}
+	}
+	if res.reservedDispatch && b.lastDispatch.Equal(res.newLastDispatch) {
+		b.lastDispatch = res.prevLastDispatch
+	}
+	if res.reservedIdem && b.activeIdemKeys[res.idemKey] == res.jobID {
+		delete(b.activeIdemKeys, res.idemKey)
+	}
+}
+
+func (b *Bridge) consumeTicketSummon(ticketID, jobID string) bool {
 	t := strings.TrimSpace(ticketID)
 	if t == "" {
 		return true
 	}
+	if b.store != nil {
+		dbCount, err := b.store.CountPatchAndMRTicketSummons(t, jobID)
+		if err == nil && dbCount >= maxAutoSummonsPerTicket {
+			return false
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.ticketSummons[t] >= maxAutoSummonsPerTicket {
+	set := b.ticketSummons[t]
+	otherCount := 0
+	for existingID := range set {
+		if existingID != jobID {
+			otherCount++
+		}
+	}
+	if otherCount >= maxAutoSummonsPerTicket {
 		return false
 	}
-	b.ticketSummons[t]++
-	return true
-}
-
-func (b *Bridge) canAcquireLegionSlot(isWorktree bool) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.activeLegions >= maxConcurrentLegions {
-		return false
+	if set == nil {
+		set = make(map[string]struct{})
+		b.ticketSummons[t] = set
 	}
-	if isWorktree && b.activeWorktrees >= maxWorktrees {
-		return false
-	}
-	return true
-}
-
-func (b *Bridge) canDispatchSpawnNow() bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.activeLegions >= maxConcurrentLegions || b.activeWorktrees >= maxWorktrees {
-		return false
-	}
-	if !b.lastDispatch.IsZero() && b.nowFn().Sub(b.lastDispatch) < minDispatchInterval {
-		return false
-	}
+	set[jobID] = struct{}{}
 	return true
 }
 
 func (b *Bridge) tryReserveSlot(isWorktree bool) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.activeLegions >= maxConcurrentLegions {
+	if b.activeLegions >= b.maxLegions {
 		return false
 	}
-	if isWorktree && b.activeWorktrees >= maxWorktrees {
+	if isWorktree && b.activeWorktrees >= b.maxWorktrees {
 		return false
 	}
 	b.activeLegions++
@@ -1139,12 +1812,6 @@ func (b *Bridge) tryReserveSlot(isWorktree bool) bool {
 		b.activeWorktrees++
 	}
 	return true
-}
-
-func (b *Bridge) markDispatched() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.lastDispatch = b.nowFn()
 }
 
 func (b *Bridge) releaseSlot(isWorktree bool) {
@@ -1155,6 +1822,24 @@ func (b *Bridge) releaseSlot(isWorktree bool) {
 	}
 	if isWorktree && b.activeWorktrees > 0 {
 		b.activeWorktrees--
+	}
+}
+
+func (b *Bridge) tryReserveLSSlot() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.activeLSDispatches >= b.maxLSDispatches {
+		return false
+	}
+	b.activeLSDispatches++
+	return true
+}
+
+func (b *Bridge) releaseLSSlot() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.activeLSDispatches > 0 {
+		b.activeLSDispatches--
 	}
 }
 
@@ -1269,17 +1954,32 @@ func formatRawEvidence(raw json.RawMessage) string {
 }
 
 func scrubbedEnv(base []string) []string {
-	return scrubbedEnvWithRole(base, "maker")
+	return scrubbedEnvWithAllowlist(base, allowedEnvKeys, "maker")
 }
 
 func scrubbedEnvWithRole(base []string, role string) []string {
-	out := make([]string, 0, len(allowedEnvKeys)+2)
+	return scrubbedEnvWithAllowlist(base, allowedEnvKeys, role)
+}
+
+func (b *Bridge) scrubbedEnvWithRole(base []string, role string) []string {
+	allow := b.allowedEnv
+	if len(allow) == 0 {
+		allow = allowedEnvKeys
+	}
+	return scrubbedEnvWithAllowlist(base, allow, role)
+}
+
+func scrubbedEnvWithAllowlist(base []string, allow map[string]struct{}, role string) []string {
+	out := make([]string, 0, len(allow)+2)
 	for _, entry := range base {
 		k, _, ok := strings.Cut(entry, "=")
 		if !ok {
 			continue
 		}
-		if _, allow := allowedEnvKeys[k]; !allow {
+		if k == "COORD_SWARM_BOT" || k == "COORD_ROLE" {
+			continue
+		}
+		if _, ok := allow[k]; !ok {
 			continue
 		}
 		out = append(out, entry)
@@ -1287,7 +1987,6 @@ func scrubbedEnvWithRole(base []string, role string) []string {
 	out = append(out, "COORD_SWARM_BOT=1", "COORD_ROLE="+role)
 	return out
 }
-
 
 func taintRank(t string) int {
 	switch strings.ToLower(strings.TrimSpace(t)) {
@@ -1326,6 +2025,40 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func mustMarshalJSON(v any) json.RawMessage {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return json.RawMessage(data)
+}
+
+func attachResultMeta(raw json.RawMessage, fencingToken int64, idemKey string) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err == nil && obj != nil {
+			if fencingToken > 0 {
+				obj["fencing_token"] = json.RawMessage(strconv.FormatInt(fencingToken, 10))
+			}
+			if k := strings.TrimSpace(idemKey); k != "" {
+				if _, exists := obj["idempotency_key"]; !exists {
+					if enc, merr := json.Marshal(k); merr == nil {
+						obj["idempotency_key"] = enc
+					}
+				}
+			}
+			if updated, merr := json.Marshal(obj); merr == nil {
+				return updated
+			}
+		}
+	}
+	return mustMarshalJSON(runningResultPayload{
+		FencingToken:   fencingToken,
+		IdempotencyKey: strings.TrimSpace(idemKey),
+	})
+}
+
 func buildCompletionSummary(mode, localSessionID string, redactedRes json.RawMessage) string {
 	if mode == "patch_and_mr" && localSessionID != "" {
 		return "dispatched Antigravity session " + localSessionID
@@ -1334,15 +2067,12 @@ func buildCompletionSummary(mode, localSessionID string, redactedRes json.RawMes
 	if s == "" {
 		return "handoff completed"
 	}
-	if len(s) > 4000 {
-		s = s[:4000]
-	}
-	return s
+	return truncateSummary(s)
 }
 
-func buildPatchAndMRPrompt(job model.HandoffJob, payload handoffPayload) string {
+func buildPatchAndMRPrompt(job model.HandoffJob, payload handoffPayload, fencingToken int64) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "[coord-broker handoff id=%s target=%s mode=patch_and_mr]\n", job.ID, job.Target)
+	fmt.Fprintf(&sb, "[coord-broker handoff id=%s target=%s mode=patch_and_mr fencing_token=%d]\n", job.ID, job.Target, fencingToken)
 	if strings.TrimSpace(payload.RepoRoot) != "" {
 		fmt.Fprintf(&sb, "Repository: %s\n", payload.RepoRoot)
 	}
@@ -1353,8 +2083,9 @@ func buildPatchAndMRPrompt(job model.HandoffJob, payload handoffPayload) string 
 	sb.WriteString("1. This spawned session runs with COORD_SWARM_BOT=1 and COORD_ROLE=maker.\n")
 	sb.WriteString("2. First call `coord_register_session` with your session_id, worktree_path, and claimed_paths before editing any file.\n")
 	sb.WriteString("3. Coordinate via `coord_coordinate_session` if sibling sessions touch overlapping paths or resources.\n")
-	sb.WriteString("4. Do NOT edit, write, or stage Tier-0 Constitution paths (`AGENTS.md`, `core/.golangci.yml`, `core/internal/auth/`, `.gitlab-ci.yml`, `.github/workflows/`, `quality-ratchet.json`, `core/db/migrations/`), any `COORD_PROTECTED_PATHS`, or `evals/golden_replay/**`.\n")
+	sb.WriteString("4. Do NOT edit, write, or stage Tier-0 Constitution paths (`" + strings.Join(tier0ProtectedPaths, "`, `") + "`, `.github/workflows/`), any `COORD_PROTECTED_PATHS`, or `evals/golden_replay/**`.\n")
 	sb.WriteString("5. Do NOT auto-merge any MR and do NOT auto-deploy to staging or production without explicit human approval.\n")
+	fmt.Fprintf(&sb, "6. When finished, report completion (summary, mr_url, commit_sha) via `complete_handoff` passing handoff_id=%q and fencing_token=%d.\n", job.ID, fencingToken)
 	sb.WriteString("\nTask:\n")
 	sb.WriteString(strings.TrimSpace(payload.Prompt))
 	return sb.String()

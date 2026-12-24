@@ -1258,3 +1258,626 @@ func TestAutoFinalAuditBypassAndInProcessAuditConfinement(t *testing.T) {
 		}
 	}
 }
+
+func TestIndependentSubagentAutoAttestation(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempGitRepo(t)
+
+	goal, err := LockGoal(ctx, st, GoalContract{
+		SessionID:      "impl-session-1",
+		RepoRoot:       repo,
+		Branch:         "main",
+		Summary:        "Release change requiring independent adversarial ZT QA",
+		Assurance:      AssuranceRelease,
+		AutoFinalAudit: true,
+		Basis: []BasisItem{
+			{ID: "B-1", Kind: "requirement", Origin: "explicit", Text: "main.go declares func main"},
+		},
+		Obligations: []Obligation{
+			{
+				ID:              "OBL-CMD",
+				BasisIDs:        []string{"B-1"},
+				Summary:         "Check func main exists",
+				RiskLevel:       RiskR2,
+				Mandatory:       true,
+				ExecKind:        ExecKindCommand,
+				MinIndependence: IndSeparateContext,
+				Executable:      "grep",
+				Argv:            []string{"-q", "func main", "main.go"},
+				RequireCleanWT:  true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal: %v", err)
+	}
+	snap, err := ComputeSnapshot(ctx, repo)
+	if err != nil {
+		t.Fatalf("ComputeSnapshot: %v", err)
+	}
+
+	// 1. Anonymous caller cannot claim independent-producer.
+	if _, err := RecordExternalEvidenceWithCaller(ctx, st, ExternalEvidence{
+		GoalID:           goal.GoalID,
+		ObligationID:     OblIDAutoAdversarialZTQA,
+		SnapshotID:       snap.SnapshotID,
+		ProducerKind:     ProducerExternal,
+		ProducerIdentity: "subagent",
+		Independence:     IndIndependentProduce,
+		ExecKind:         ExecKindReview,
+		ExecIdentity:     "zt-qa",
+		ExitStatus:       ExitPassed,
+		Verdict:          VerdictPass,
+		Summary:          "reviewed",
+	}, "", false); !errors.Is(err, ErrUnauthorizedAuthority) {
+		t.Fatalf("expected ErrUnauthorizedAuthority for empty caller, got %v", err)
+	}
+
+	// 2. Self-grading by implementing session is strictly blocked.
+	if _, err := RecordExternalEvidenceWithCaller(ctx, st, ExternalEvidence{
+		GoalID:           goal.GoalID,
+		ObligationID:     OblIDAutoAdversarialZTQA,
+		SnapshotID:       snap.SnapshotID,
+		ProducerKind:     ProducerHarness,
+		ProducerIdentity: "impl-session-1",
+		Independence:     IndIndependentProduce,
+		ExecKind:         ExecKindReview,
+		ExecIdentity:     "zt-qa",
+		ExitStatus:       ExitPassed,
+		Verdict:          VerdictPass,
+		Summary:          "self approval attempt",
+	}, "impl-session-1", false); !errors.Is(err, ErrUnauthorizedAuthority) {
+		t.Fatalf("expected ErrUnauthorizedAuthority for self-grading, got %v", err)
+	}
+
+	// 3. Distinct subagent still cannot claim external-approval or human/ci producer.
+	for _, bad := range []struct {
+		producer string
+		ind      string
+	}{
+		{ProducerExternal, IndExternalApproval},
+		{ProducerHuman, IndIndependentProduce},
+		{ProducerCI, IndIndependentProduce},
+	} {
+		if _, err := RecordExternalEvidenceWithCaller(ctx, st, ExternalEvidence{
+			GoalID:           goal.GoalID,
+			ObligationID:     OblIDAutoAdversarialZTQA,
+			SnapshotID:       snap.SnapshotID,
+			ProducerKind:     bad.producer,
+			ProducerIdentity: "qa-sub-1",
+			Independence:     bad.ind,
+			ExecKind:         ExecKindReview,
+			ExecIdentity:     "zt-qa",
+			ExitStatus:       ExitPassed,
+			Verdict:          VerdictPass,
+			Summary:          "should fail",
+		}, "qa-sub-1", false); !errors.Is(err, ErrUnauthorizedAuthority) {
+			t.Fatalf("expected ErrUnauthorizedAuthority for %s/%s, got %v", bad.producer, bad.ind, err)
+		}
+	}
+
+	// 3b. Distinct subagent MUST NOT override a command obligation (must run coord_goal_verify).
+	if _, err := RecordExternalEvidenceWithCaller(ctx, st, ExternalEvidence{
+		GoalID:           goal.GoalID,
+		ObligationID:     "OBL-CMD",
+		SnapshotID:       snap.SnapshotID,
+		ProducerKind:     ProducerExternal,
+		ProducerIdentity: "qa-sub-1",
+		Independence:     IndIndependentProduce,
+		ExecKind:         ExecKindCommand,
+		ExecIdentity:     "override-attempt",
+		ExitStatus:       ExitPassed,
+		Verdict:          VerdictPass,
+		Summary:          "trying to skip command execution",
+	}, "qa-sub-1", false); !errors.Is(err, ErrUnauthorizedAuthority) {
+		t.Fatalf("expected ErrUnauthorizedAuthority when subagent overrides command obligation, got %v", err)
+	}
+
+	// 4. Distinct independent subagent can attest OBL-AUTO-ADVERSARIAL-ZT-QA -> PASS without human click.
+	ev, err := RecordExternalEvidenceWithCaller(ctx, st, ExternalEvidence{
+		GoalID:           goal.GoalID,
+		ObligationID:     OblIDAutoAdversarialZTQA,
+		SnapshotID:       snap.SnapshotID,
+		ProducerKind:     ProducerExternal,
+		ProducerIdentity: "ux-zero-trust-redteam",
+		Independence:     IndIndependentProduce,
+		ExecKind:         ExecKindReview,
+		ExecIdentity:     "final-zt-qa",
+		ExitStatus:       ExitPassed,
+		Verdict:          VerdictPass,
+		Summary:          "No P0/P1 defects found on final clean snapshot",
+	}, "qa-sub-999", false)
+	if err != nil {
+		t.Fatalf("expected distinct subagent attestation allowed, got %v", err)
+	}
+	if !strings.Contains(ev.ProducerIdentity, "qa-sub-999") {
+		t.Fatalf("expected ProducerIdentity to record caller session id, got %q", ev.ProducerIdentity)
+	}
+
+	run, err := RunVerification(ctx, st, goal.GoalID, repo, EvaluateRunOptions{})
+	if err != nil {
+		t.Fatalf("RunVerification: %v", err)
+	}
+	if run.QAVerdict != VerdictPass || !run.ReleaseReady {
+		t.Fatalf("expected PASS + release_ready=true, got verdict=%s ready=%t rationale=%s outcomes=%+v",
+			run.QAVerdict, run.ReleaseReady, run.Rationale, run.Outcomes)
+	}
+}
+
+func TestDiffAwareScopeCarryForward(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempGitRepo(t)
+
+	// Backward compatibility: empty ScopePaths produces same hash as omitted.
+	h1 := ComputeContractHash(AssuranceLocal, []BasisItem{{ID: "B-1", Text: "t"}}, []Obligation{
+		{ID: "O-1", BasisIDs: []string{"B-1"}, Summary: "s", Mandatory: true, ExecKind: ExecKindReview},
+	})
+	h2 := ComputeContractHash(AssuranceLocal, []BasisItem{{ID: "B-1", Text: "t"}}, []Obligation{
+		{ID: "O-1", BasisIDs: []string{"B-1"}, Summary: "s", Mandatory: true, ExecKind: ExecKindReview, ScopePaths: []string{}},
+	})
+	if h1 != h2 {
+		t.Fatalf("empty ScopePaths changed ContractHash: %s vs %s", h1, h2)
+	}
+
+	// Create ui/ and api/ files and commit.
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "ui"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "ui", "app.js"), []byte("console.log('ui')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "api", "handler.go"), []byte("package api\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "add ui and api")
+
+	goal, err := LockGoal(ctx, st, GoalContract{
+		SessionID: "sess-cf",
+		RepoRoot:  repo,
+		Branch:    "main",
+		Summary:   "Scope carry-forward test",
+		Assurance: AssuranceLocal,
+		Basis:     []BasisItem{{ID: "B-1", Kind: "requirement", Origin: "explicit", Text: "verify ui and api"}},
+		Obligations: []Obligation{
+			{
+				ID:              "OBL-CMD",
+				BasisIDs:        []string{"B-1"},
+				Summary:         "cmd always re-runs",
+				RiskLevel:       RiskR2,
+				Mandatory:       true,
+				ExecKind:        ExecKindCommand,
+				MinIndependence: IndSeparateContext,
+				Executable:      "grep",
+				Argv:            []string{"-q", "func main", "main.go"},
+				ScopePaths:      []string{"ui/"},
+			},
+			{
+				ID:              "OBL-UI-REVIEW",
+				BasisIDs:        []string{"B-1"},
+				Summary:         "UI review",
+				RiskLevel:       RiskR2,
+				Mandatory:       true,
+				ExecKind:        ExecKindReview,
+				MinIndependence: IndIndependentProduce,
+				ScopePaths:      []string{"ui/"},
+			},
+			{
+				ID:              "OBL-API-REVIEW",
+				BasisIDs:        []string{"B-1"},
+				Summary:         "API review",
+				RiskLevel:       RiskR2,
+				Mandatory:       true,
+				ExecKind:        ExecKindReview,
+				MinIndependence: IndIndependentProduce,
+				ScopePaths:      []string{"api/"},
+			},
+			{
+				ID:              "OBL-GLOBAL-REVIEW",
+				BasisIDs:        []string{"B-1"},
+				Summary:         "Unscoped review",
+				RiskLevel:       RiskR2,
+				Mandatory:       true,
+				ExecKind:        ExecKindReview,
+				MinIndependence: IndIndependentProduce,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal: %v", err)
+	}
+	snap1, err := ComputeSnapshot(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, obID := range []string{"OBL-UI-REVIEW", "OBL-API-REVIEW", "OBL-GLOBAL-REVIEW"} {
+		if _, err := RecordExternalEvidence(ctx, st, ExternalEvidence{
+			GoalID:           goal.GoalID,
+			ObligationID:     obID,
+			SnapshotID:       snap1.SnapshotID,
+			ProducerKind:     ProducerHuman,
+			ProducerIdentity: "operator",
+			Independence:     IndIndependentProduce,
+			ExecKind:         ExecKindReview,
+			ExecIdentity:     "review/" + obID,
+			ExitStatus:       ExitPassed,
+			Verdict:          VerdictPass,
+			Summary:          "initial pass",
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run1, err := RunVerification(ctx, st, goal.GoalID, repo, EvaluateRunOptions{})
+	if err != nil {
+		t.Fatalf("RunVerification run1: %v", err)
+	}
+	if run1.QAVerdict != VerdictPass {
+		t.Fatalf("expected run1 PASS, got %s (%s)", run1.QAVerdict, run1.Rationale)
+	}
+
+	// Commit a change ONLY inside api/.
+	if err := os.WriteFile(filepath.Join(repo, "api", "handler.go"), []byte("package api\n// changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "api/handler.go")
+	runGit("commit", "-m", "touch api only")
+
+	run2, err := RunVerification(ctx, st, goal.GoalID, repo, EvaluateRunOptions{})
+	if err != nil {
+		t.Fatalf("RunVerification run2: %v", err)
+	}
+	outcomes := make(map[string]ObligationOutcome, len(run2.Outcomes))
+	for _, oc := range run2.Outcomes {
+		outcomes[oc.ObligationID] = oc
+	}
+	obsByID := make(map[string]Observation, len(run2.Observations))
+	for _, ob := range run2.Observations {
+		obsByID[ob.ObligationID] = ob
+	}
+
+	// OBL-UI-REVIEW must be carried forward with audit suffix.
+	prevSHA8 := snap1.HeadSHA[:8]
+	wantSuffix := "(carried forward: unchanged scope since " + prevSHA8 + ")"
+	if outcomes["OBL-UI-REVIEW"].Outcome != VerdictPass || !strings.Contains(outcomes["OBL-UI-REVIEW"].Summary, wantSuffix) {
+		t.Fatalf("expected OBL-UI-REVIEW carried forward PASS with %q, got %+v", wantSuffix, outcomes["OBL-UI-REVIEW"])
+	}
+	// OBL-CMD must re-run (never carried forward even though ScopePaths is ui/).
+	if strings.Contains(obsByID["OBL-CMD"].OutputExcerpt, "carried forward") {
+		t.Fatalf("expected OBL-CMD to re-run, not carry forward: %+v", obsByID["OBL-CMD"])
+	}
+	// OBL-API-REVIEW overlapped api/handler.go -> must NOT carry forward.
+	if outcomes["OBL-API-REVIEW"].Outcome == VerdictPass {
+		t.Fatalf("expected OBL-API-REVIEW invalidated due to overlap, got %+v", outcomes["OBL-API-REVIEW"])
+	}
+	// OBL-GLOBAL-REVIEW has empty ScopePaths and functional .go file changed -> must NOT carry forward.
+	if outcomes["OBL-GLOBAL-REVIEW"].Outcome == VerdictPass {
+		t.Fatalf("expected OBL-GLOBAL-REVIEW invalidated due to functional change, got %+v", outcomes["OBL-GLOBAL-REVIEW"])
+	}
+
+	// Pure docs/test-only commit should allow empty-ScopePaths OBL-UI-REVIEW to stay carried forward.
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# docs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "docs only")
+
+	// Re-approve global review on run2's snapshot first, then verify docs-only commit carries it forward.
+	snap2, err := ComputeSnapshot(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runDoc := ExecuteAndEvaluate(ctx, goal, snap2, nil, nil, nil, EvaluateRunOptions{
+		PrevRun:          &run1,
+		DiffChangedFiles: []string{"README.md", "api/handler_test.go"},
+		DiffKnown:        true,
+	}, time.Now().UTC())
+	docOut := make(map[string]ObligationOutcome, len(runDoc.Outcomes))
+	for _, oc := range runDoc.Outcomes {
+		docOut[oc.ObligationID] = oc
+	}
+	if docOut["OBL-GLOBAL-REVIEW"].Outcome != VerdictPass || !strings.Contains(docOut["OBL-GLOBAL-REVIEW"].Summary, "carried forward") {
+		t.Fatalf("expected OBL-GLOBAL-REVIEW carried forward on docs+test diff, got %+v", docOut["OBL-GLOBAL-REVIEW"])
+	}
+	// Fail-closed when DiffKnown=false.
+	runUnknown := ExecuteAndEvaluate(ctx, goal, snap2, nil, nil, nil, EvaluateRunOptions{
+		PrevRun:          &run1,
+		DiffChangedFiles: []string{"README.md"},
+		DiffKnown:        false,
+	}, time.Now().UTC())
+	for _, oc := range runUnknown.Outcomes {
+		if oc.ObligationID == "OBL-UI-REVIEW" && oc.Outcome == VerdictPass {
+			t.Fatalf("expected fail-closed when DiffKnown=false, got PASS for OBL-UI-REVIEW")
+		}
+	}
+}
+
+func TestDeliveryGateSameSessionLinkedWorktreeBugB4(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempGitRepo(t)
+
+	wtDir := filepath.Join(t.TempDir(), "wt-feat")
+	cmd := exec.Command("git", "-C", repo, "worktree", "add", "-b", "feat/b4", wtDir, "HEAD")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add failed: %v (%s)", err, string(out))
+	}
+
+	// Modify and commit inside linked worktree only.
+	if err := os.WriteFile(filepath.Join(wtDir, "feature.go"), []byte("package main\nfunc feat() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "feature.go"}, {"commit", "-m", "feat commit"}} {
+		c := exec.Command("git", append([]string{"-C", wtDir}, args...)...)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+
+	goal, err := LockGoal(ctx, st, GoalContract{
+		SessionID:    "sess-b4",
+		RepoRoot:     repo,
+		WorktreePath: wtDir,
+		Branch:       "feat/b4",
+		Summary:      "Linked worktree goal",
+		Assurance:    AssuranceLocal,
+		Basis:        []BasisItem{{ID: "B-1", Kind: "requirement", Origin: "explicit", Text: "feat exists"}},
+		Obligations: []Obligation{
+			{
+				ID:              "OBL-1",
+				BasisIDs:        []string{"B-1"},
+				Summary:         "grep feat",
+				RiskLevel:       RiskR2,
+				Mandatory:       true,
+				ExecKind:        ExecKindCommand,
+				MinIndependence: IndSeparateContext,
+				Executable:      "grep",
+				Argv:            []string{"-q", "func feat", "feature.go"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal: %v", err)
+	}
+	if _, err := RunVerification(ctx, st, goal.GoalID, wtDir, EvaluateRunOptions{}); err != nil {
+		t.Fatalf("RunVerification: %v", err)
+	}
+
+	// Same session passing main repo root CWD with AllowCrossSession=true and no ExpectedSHA (Bug B4).
+	gateSame, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         "sess-b4",
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil {
+		t.Fatalf("EvaluateDeliveryGateWithOptions same session: %v", err)
+	}
+	if !gateSame.Allowed {
+		t.Fatalf("expected Bug B4 fixed (same session resolves bound linked worktree), got blocked: %s", gateSame.Reason)
+	}
+
+	// Different session passing main repo root CWD must NOT be silently redirected to sess-b4's linked worktree.
+	gateOther, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         "sess-other",
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil {
+		t.Fatalf("EvaluateDeliveryGateWithOptions other session: %v", err)
+	}
+	if !gateOther.Allowed {
+		// Expected: repo is on main, goal is on feat/b4, so repoGoal query won't even include feat/b4.
+		t.Logf("other session blocked as expected: %s", gateOther.Reason)
+	}
+	// If another session explicitly matches branch on main repo root, verify sameSession guard directly.
+	if _, err := st.DB().ExecContext(ctx, `UPDATE session_goals SET branch = 'main' WHERE goal_id = ?`, goal.GoalID); err != nil {
+		t.Fatal(err)
+	}
+	gateCross, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         "sess-other",
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil {
+		t.Fatalf("EvaluateDeliveryGateWithOptions cross session: %v", err)
+	}
+	if gateCross.Allowed {
+		t.Fatalf("expected cross-session caller on main repo root NOT to borrow sess-b4's linked worktree snapshot")
+	}
+}
+
+func TestApproveAllAwaitingObligations(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempGitRepo(t)
+
+	goal, err := LockGoal(ctx, st, GoalContract{
+		SessionID: "sess-batch",
+		RepoRoot:  repo,
+		Branch:    "main",
+		Summary:   "Batch approval goal",
+		Assurance: AssuranceLocal,
+		Basis:     []BasisItem{{ID: "B-1", Kind: "requirement", Origin: "explicit", Text: "verify"}},
+		Obligations: []Obligation{
+			{
+				ID:              "OBL-CMD",
+				BasisIDs:        []string{"B-1"},
+				Summary:         "cmd",
+				RiskLevel:       RiskR2,
+				Mandatory:       true,
+				ExecKind:        ExecKindCommand,
+				MinIndependence: IndSeparateContext,
+				Executable:      "grep",
+				Argv:            []string{"-q", "func main", "main.go"},
+			},
+			{
+				ID:              "OBL-REV-1",
+				BasisIDs:        []string{"B-1"},
+				Summary:         "review 1",
+				RiskLevel:       RiskR3,
+				Mandatory:       true,
+				ExecKind:        ExecKindReview,
+				MinIndependence: IndIndependentProduce,
+			},
+			{
+				ID:              "OBL-APR-2",
+				BasisIDs:        []string{"B-1"},
+				Summary:         "approval 2",
+				RiskLevel:       RiskR3,
+				Mandatory:       true,
+				ExecKind:        ExecKindApproval,
+				MinIndependence: IndExternalApproval,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal: %v", err)
+	}
+	run, err := RunVerification(ctx, st, goal.GoalID, repo, EvaluateRunOptions{})
+	if err != nil {
+		t.Fatalf("RunVerification: %v", err)
+	}
+	if run.QAVerdict == VerdictPass {
+		t.Fatalf("expected non-PASS before batch approval")
+	}
+
+	// Stale snapshot must fail.
+	if _, _, err := ApproveAllAwaitingObligations(ctx, st, goal.GoalID, "stale-snap", goal.ContractHash, "operator", "nope"); err == nil {
+		t.Fatal("expected error for stale snapshot")
+	}
+
+	// Open defect must block batch approval.
+	def, err := RecordDefect(ctx, st, DefectRecord{
+		GoalID:   goal.GoalID,
+		Summary:  "open blocker",
+		Severity: "S1",
+		Priority: "P0",
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ApproveAllAwaitingObligations(ctx, st, goal.GoalID, run.SnapshotID, goal.ContractHash, "operator", "nope"); err == nil {
+		t.Fatal("expected error when open defect exists")
+	}
+	if _, err := RecordDefect(ctx, st, DefectRecord{
+		DefectID: def.DefectID,
+		GoalID:   goal.GoalID,
+		Summary:  "resolved",
+		Status:   DefectClosed,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	res, approvedIDs, err := ApproveAllAwaitingObligations(ctx, st, goal.GoalID, run.SnapshotID, goal.ContractHash, "operator", "batch ok")
+	if err != nil {
+		t.Fatalf("ApproveAllAwaitingObligations: %v", err)
+	}
+	if len(approvedIDs) != 2 || approvedIDs[0] != "OBL-REV-1" || approvedIDs[1] != "OBL-APR-2" {
+		t.Fatalf("unexpected approvedIDs: %v", approvedIDs)
+	}
+	if res.Run.QAVerdict != VerdictPass {
+		t.Fatalf("expected PASS after batch approval, got %s (%s)", res.Run.QAVerdict, res.Run.Rationale)
+	}
+}
+
+func TestEnsureAutoGoal(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// 1. Go + web/package.json (with bun.lock) repo.
+	repo := initTempGitRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/demo\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "internal", "foo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "internal", "foo", "foo.go"), []byte("package foo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "web"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "web", "bun.lock"), []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "web", "package.json"), []byte(`{"scripts":{"typecheck":"tsc --noEmit","test":"echo \"Error: no test specified\" && exit 1","build":"vite build"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	g, created, err := EnsureAutoGoal(ctx, st, AutoGoalRequest{
+		SessionID:         "auto-sess-1",
+		RepoRoot:          repo,
+		WorktreePath:      repo,
+		Branch:            "main",
+		TouchedFiles:      []string{"internal/foo/foo.go", "web/app.ts"},
+		UserPromptSummary: "Implement foo helper and web client",
+	})
+	if err != nil {
+		t.Fatalf("EnsureAutoGoal: %v", err)
+	}
+	if !created {
+		t.Fatalf("expected created=true")
+	}
+	if g.Assurance != AssuranceLocal {
+		t.Fatalf("expected local assurance, got %s", g.Assurance)
+	}
+	ids := make(map[string]Obligation, len(g.Obligations))
+	for _, ob := range g.Obligations {
+		ids[ob.ID] = ob
+	}
+	for _, want := range []string{"OBL-AUTO-GO-VET", "OBL-AUTO-GO-TEST", "OBL-AUTO-WEB-TYPECHECK", "OBL-AUTO-WEB-BUILD", OblIDAutoHardcodingAudit} {
+		if _, ok := ids[want]; !ok {
+			t.Fatalf("missing synthesized obligation %s (got %v)", want, ids)
+		}
+	}
+	if _, ok := ids["OBL-AUTO-WEB-TEST"]; ok {
+		t.Fatalf("expected placeholder npm test script to be skipped")
+	}
+	if ids["OBL-AUTO-WEB-TYPECHECK"].Executable != "bun" || ids["OBL-AUTO-WEB-TYPECHECK"].Workdir != "web" {
+		t.Fatalf("expected bun runner in web workdir, got %+v", ids["OBL-AUTO-WEB-TYPECHECK"])
+	}
+	if got := strings.Join(ids["OBL-AUTO-GO-TEST"].Argv, " "); got != "test -count=1 ./internal/foo" {
+		t.Fatalf("expected scoped go test args, got %q", got)
+	}
+
+	// Idempotent second call returns created=false with same GoalID.
+	g2, created2, err := EnsureAutoGoal(ctx, st, AutoGoalRequest{
+		SessionID: "auto-sess-1",
+		RepoRoot:  repo,
+	})
+	if err != nil {
+		t.Fatalf("second EnsureAutoGoal: %v", err)
+	}
+	if created2 || g2.GoalID != g.GoalID {
+		t.Fatalf("expected idempotent return (%s, false), got (%s, %t)", g.GoalID, g2.GoalID, created2)
+	}
+
+	// 2. .coord-goal.json overrides heuristic synthesis.
+	cfgRepo := initTempGitRepo(t)
+	cfgJSON := `{"summary":"Custom goal","basis":[{"id":"B-CFG","kind":"requirement","origin":"explicit","text":"cfg"}],"obligations":[{"id":"OBL-CFG","basis_ids":["B-CFG"],"summary":"grep main","risk_level":"R2","mandatory":true,"exec_kind":"command","executable":"grep","argv":["-q","func main","main.go"]}]}`
+	if err := os.WriteFile(filepath.Join(cfgRepo, ".coord-goal.json"), []byte(cfgJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gc, createdC, err := EnsureAutoGoal(ctx, st, AutoGoalRequest{
+		SessionID: "auto-sess-cfg",
+		RepoRoot:  cfgRepo,
+	})
+	if err != nil || !createdC {
+		t.Fatalf("EnsureAutoGoal .coord-goal.json failed: created=%t err=%v", createdC, err)
+	}
+	if gc.Summary != "Custom goal" {
+		t.Fatalf("expected custom summary from .coord-goal.json, got %q", gc.Summary)
+	}
+}

@@ -8,8 +8,10 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Jin-Doh/coord-broker/internal/model"
@@ -19,6 +21,38 @@ const (
 	agyServerProbeTimeout = 5 * time.Second
 	agyServerStartTimeout = 15 * time.Second
 )
+
+// configureProcessGroup isolates child commands into their own process group so
+// cancelling ctx kills the entire process tree (-pid) and leaves no orphans.
+func configureProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = 2 * time.Second
+	}
+}
+
+func formatDurationCompact(d time.Duration) string {
+	if d <= 0 {
+		return "0s"
+	}
+	if d >= time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%dm", int64(d/time.Minute))
+	}
+	if d >= time.Second && d%time.Second == 0 {
+		return fmt.Sprintf("%ds", int64(d/time.Second))
+	}
+	return d.String()
+}
 
 type headlessPatchOutput struct {
 	Summary         string          `json:"summary,omitempty"`
@@ -43,6 +77,7 @@ func isAgyServerActive(ctx context.Context, agyPath string) bool {
 	pctx, cancel := context.WithTimeout(ctx, agyServerProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(pctx, agyPath, "server", "status")
+	configureProcessGroup(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return false
@@ -64,6 +99,7 @@ func ensureWarmAgyServer(ctx context.Context, agyPath string) bool {
 	sctx, cancel := context.WithTimeout(ctx, agyServerStartTimeout)
 	defer cancel()
 	startCmd := exec.CommandContext(sctx, agyPath, "server", "start")
+	configureProcessGroup(startCmd)
 	if err := startCmd.Run(); err != nil {
 		return false
 	}
@@ -147,12 +183,19 @@ func wrapHeadlessCensorPrompt(prompt string) string {
 }
 
 func buildHeadlessCensorArgs(prompt string, useServer bool) []string {
+	return buildHeadlessCensorArgsWithTimeout(prompt, useServer, defaultPrintTimeout)
+}
+
+func buildHeadlessCensorArgsWithTimeout(prompt string, useServer bool, timeout time.Duration) []string {
+	if timeout <= 0 {
+		timeout = defaultPrintTimeout
+	}
 	args := []string{
 		"-p", wrapHeadlessCensorPrompt(prompt),
 		"--output-format", "json",
 		"--mode", "plan",
 		"--sandbox",
-		"--print-timeout", agyPrintTimeout,
+		"--print-timeout", formatDurationCompact(timeout),
 	}
 	// agy 1.6.1 rejects --server with -p and warns --mode has no effect with --disable-slash-commands.
 	// Only add --effort medium when a warm shared daemon is active.
@@ -162,24 +205,192 @@ func buildHeadlessCensorArgs(prompt string, useServer bool) []string {
 	return args
 }
 
-func buildHeadlessPatchArgs(prompt string, _ bool) []string {
+func buildHeadlessPatchArgs(prompt string, useServer bool) []string {
+	return buildHeadlessPatchArgsWithTimeout(prompt, useServer, defaultPatchTimeout)
+}
+
+func buildHeadlessPatchArgsWithTimeout(prompt string, _ bool, timeout time.Duration) []string {
+	if timeout <= 0 {
+		timeout = defaultPatchTimeout
+	}
 	return []string{
 		"-p", prompt,
 		"--output-format", "json",
 		"--mode", "auto",
 		"--dangerously-skip-permissions",
-		"--print-timeout", agyPatchPrintTimeout,
+		"--print-timeout", formatDurationCompact(timeout),
 	}
 }
 
 func buildHeadlessPatchPrompt(job model.HandoffJob, payload handoffPayload, fencingToken int64) string {
+	return buildHeadlessPatchPromptWithWorktree(job, payload, fencingToken, "")
+}
+
+func buildHeadlessPatchPromptWithWorktree(job model.HandoffJob, payload handoffPayload, fencingToken int64, worktreePath string) string {
 	var sb strings.Builder
-	sb.WriteString(buildPatchAndMRPrompt(job, payload))
+	sb.WriteString(buildPatchAndMRPrompt(job, payload, fencingToken))
+	if wt := strings.TrimSpace(worktreePath); wt != "" {
+		fmt.Fprintf(&sb, "\n\nIsolated worktree: %s\n", wt)
+		sb.WriteString("You are running inside an isolated detached git worktree so your edits do NOT collide with interactive sessions in the main workspace. Pass this exact path as `worktree_path` to `coord_register_session` and create/checkout a new feature branch here before committing.\n")
+	}
 	fmt.Fprintf(&sb, "\n\nFencing token: %d\n", fencingToken)
 	sb.WriteString("Push an explicit non-main feature branch to origin (e.g. `git push -u origin <branch>`), open a GitLab Merge Request via `gitlab_create_merge_request` (never merge), and mark your coord-broker session `status=\"done\"` via `coord_register_session` before returning.\n")
 	sb.WriteString("Return ONLY a valid JSON object containing: summary, mr_url, commit_sha, evidence_kind, evidence_urls, evidence_summary, changed_files, before_text, after_text, playbook_rule, html_preview, file_ids, metrics.\n")
 	sb.WriteString("Never auto-merge or auto-deploy.")
 	return sb.String()
+}
+
+func extractAgyConversationID(outputs ...string) string {
+	for _, out := range outputs {
+		candidate := extractJSONObject(strings.TrimSpace(out))
+		if candidate == "" || !json.Valid([]byte(candidate)) {
+			continue
+		}
+		var parsed struct {
+			ConversationID      string `json:"conversation_id"`
+			ConversationIDCamel string `json:"conversationId"`
+		}
+		if err := json.Unmarshal([]byte(candidate), &parsed); err != nil {
+			continue
+		}
+		if id := firstNonEmpty(parsed.ConversationID, parsed.ConversationIDCamel); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func (b *Bridge) markHeadlessSessionDone(worktreePath string, sessionIDs ...string) {
+	if b == nil || b.store == nil {
+		return
+	}
+	seen := make(map[string]struct{}, len(sessionIDs))
+	for _, raw := range sessionIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		_, _ = b.store.MarkSessionDone(id)
+	}
+	if wt := strings.TrimSpace(worktreePath); wt != "" {
+		cleanWT := filepath.Clean(wt)
+		if active, err := b.store.ListActiveSessions("", false); err == nil {
+			for _, sess := range active {
+				if sess.WorktreePath == "" {
+					continue
+				}
+				if filepath.Clean(sess.WorktreePath) == cleanWT {
+					if _, dup := seen[sess.SessionID]; !dup {
+						seen[sess.SessionID] = struct{}{}
+						_, _ = b.store.MarkSessionDone(sess.SessionID)
+					}
+				}
+			}
+		}
+	}
+}
+
+func sanitizeWorktreeSlug(jobID string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(jobID) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+			if b.Len() >= 12 {
+				break
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return "job"
+	}
+	return b.String()
+}
+
+func prepareIsolatedHandoffWorktree(ctx context.Context, repoRoot, jobID string, runSucceeded *bool) (string, func(), bool) {
+	repo := strings.TrimSpace(repoRoot)
+	if repo == "" {
+		return "", nil, false
+	}
+	info, err := os.Stat(repo)
+	if err != nil || !info.IsDir() {
+		return "", nil, false
+	}
+
+	probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer probeCancel()
+	revCmd := exec.CommandContext(probeCtx, "git", "-C", repo, "rev-parse", "--verify", "HEAD")
+	configureProcessGroup(revCmd)
+	headBytes, err := revCmd.Output()
+	if err != nil {
+		return "", nil, false
+	}
+	baseHEAD := strings.TrimSpace(string(headBytes))
+
+	baseDir := filepath.Join(os.TempDir(), "coord-broker-handoffs")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return "", nil, false
+	}
+	wtDir := filepath.Join(baseDir, fmt.Sprintf("handoff-%s-%d", sanitizeWorktreeSlug(jobID), time.Now().UTC().UnixNano()))
+
+	addCtx, addCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer addCancel()
+	addCmd := exec.CommandContext(addCtx, "git", "-C", repo, "worktree", "add", "--detach", wtDir, "HEAD")
+	configureProcessGroup(addCmd)
+	if out, err := addCmd.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "coord-broker bridge: isolated worktree add failed for job=%s repo=%s: %v (%s)\n", jobID, repo, err, strings.TrimSpace(string(out)))
+		return "", nil, false
+	}
+
+	cleanup := func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cleanCancel()
+
+		succeeded := runSucceeded != nil && *runSucceeded
+		if !succeeded && hasDirtyOrUnpushedWorktree(cleanCtx, wtDir, baseHEAD) {
+			fmt.Fprintf(os.Stderr, "coord-broker bridge: preserving dirty/unpushed handoff worktree %s (job=%s)\n", wtDir, jobID)
+			return
+		}
+
+		rmCmd := exec.CommandContext(cleanCtx, "git", "-C", repo, "worktree", "remove", "--force", wtDir)
+		configureProcessGroup(rmCmd)
+		if err := rmCmd.Run(); err != nil {
+			_ = os.RemoveAll(wtDir)
+			pruneCmd := exec.CommandContext(cleanCtx, "git", "-C", repo, "worktree", "prune")
+			configureProcessGroup(pruneCmd)
+			_ = pruneCmd.Run()
+		}
+	}
+	return wtDir, cleanup, true
+}
+
+func hasDirtyOrUnpushedWorktree(ctx context.Context, wtDir, baseHEAD string) bool {
+	statusCmd := exec.CommandContext(ctx, "git", "-C", wtDir, "status", "--porcelain")
+	configureProcessGroup(statusCmd)
+	if out, err := statusCmd.Output(); err == nil && len(strings.TrimSpace(string(out))) > 0 {
+		return true
+	}
+	headCmd := exec.CommandContext(ctx, "git", "-C", wtDir, "rev-parse", "--verify", "HEAD")
+	configureProcessGroup(headCmd)
+	curBytes, err := headCmd.Output()
+	if err != nil {
+		return false
+	}
+	curHEAD := strings.TrimSpace(string(curBytes))
+	if curHEAD == "" || curHEAD == baseHEAD {
+		return false
+	}
+	// If HEAD moved away from baseHEAD, check whether any remote tracking branch contains curHEAD.
+	remCmd := exec.CommandContext(ctx, "git", "-C", wtDir, "branch", "-r", "--contains", curHEAD)
+	configureProcessGroup(remCmd)
+	remOut, err := remCmd.Output()
+	if err != nil {
+		return true
+	}
+	return len(strings.TrimSpace(string(remOut))) == 0
 }
 
 func parseHeadlessPatchEnvelope(redactedOut string) (raw json.RawMessage, summary, mrURL, commitSHA string) {
@@ -251,20 +462,36 @@ func (b *Bridge) runHeadlessPatchAndMR(ctx context.Context, job model.HandoffJob
 	if !ensureWarmAgyServer(ctx, agyPath) {
 		return nil, "", "", "", fmt.Errorf("bridge: warm agy server unavailable for patch_and_mr handoff %s; refusing cold headless patch", job.ID)
 	}
-	prompt := buildHeadlessPatchPrompt(job, payload, fencingToken)
-	cmd := exec.CommandContext(ctx, agyPath, buildHeadlessPatchArgs(prompt, true)...)
-	cmd.Env = scrubbedEnvWithRole(os.Environ(), "maker")
-	cmd.WaitDelay = 2 * time.Second
-	if dir := strings.TrimSpace(payload.RepoRoot); dir != "" {
+	var (
+		workDir      string
+		isolatedWT   string
+		runSucceeded bool
+	)
+	if wtDir, cleanupWT, ok := prepareIsolatedHandoffWorktree(ctx, payload.RepoRoot, job.ID, &runSucceeded); ok {
+		isolatedWT = wtDir
+		workDir = wtDir
+		defer cleanupWT()
+	} else if dir := strings.TrimSpace(payload.RepoRoot); dir != "" {
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
-			cmd.Dir = dir
+			workDir = dir
 		}
+	}
+
+	prompt := buildHeadlessPatchPromptWithWorktree(job, payload, fencingToken, isolatedWT)
+	cmd := exec.CommandContext(ctx, agyPath, buildHeadlessPatchArgsWithTimeout(prompt, true, b.patchTimeout)...)
+	cmd.Env = b.scrubbedEnvWithRole(os.Environ(), "maker")
+	configureProcessGroup(cmd)
+	if workDir != "" {
+		cmd.Dir = workDir
 	}
 
 	stdout := &limitedBuffer{max: maxAgyOutputBytes}
 	stderr := &limitedBuffer{max: maxAgyOutputBytes}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	defer func() {
+		b.markHeadlessSessionDone(isolatedWT, extractAgyConversationID(stdout.String(), stderr.String()), job.LocalSessionID)
+	}()
 
 	if err := cmd.Run(); err != nil {
 		detail := strings.TrimSpace(firstNonEmpty(stderr.String(), stdout.String(), err.Error()))
@@ -287,5 +514,6 @@ func (b *Bridge) runHeadlessPatchAndMR(ctx context.Context, job model.HandoffJob
 	if merr := validateMRURL(mrURL); merr != nil {
 		return nil, "", "", "", fmt.Errorf("agy patch_and_mr rejected (%w): %s", merr, truncateSummary(summary))
 	}
+	runSucceeded = true
 	return raw, summary, mrURL, commitSHA, nil
 }

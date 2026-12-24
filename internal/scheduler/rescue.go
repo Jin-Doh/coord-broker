@@ -86,42 +86,206 @@ func EvaluateRescue(in RescueInput) RescueDecision {
 }
 
 var (
-	rePipelineURL = regexp.MustCompile(`/pipelines/(\d{3,})`)
-	rePipelineTxt = regexp.MustCompile(`(?i)\bpipeline[\s#:=]+(\d{3,})\b`)
-	reJobURL      = regexp.MustCompile(`/jobs/(\d{3,})`)
-	reJobTxt      = regexp.MustCompile(`(?i)\bjob[\s#:=]+(\d{3,})\b`)
-	reMRURL       = regexp.MustCompile(`/merge_requests/(\d+)`)
-	reMRTxt       = regexp.MustCompile(`(?i)\b(?:mr|merge[ _]request)[\s!#:=]+(\d+)\b`)
-	reMRBang      = regexp.MustCompile(`(?:^|\s)!(\d+)\b`)
-	reDeployCmd   = regexp.MustCompile(`(?i)\b(kubectl\s+rollout|helm\s+upgrade|terraform\s+apply|podman\s+(?:pull|auto-update)|systemctl\s+(?:--user\s+)?restart)\b|(?:^|[;&|]\s*)(?:\./|scripts/|deploy/)deploy[-_a-z0-9./]*\b`)
-	reReadOnlyCmd = regexp.MustCompile(`(?i)^\s*(?:git\s+(?:-C\s+\S+\s+)?(?:status|grep|log|diff|show|branch|rev-parse|fetch|ls-files)|ls|ll|cat|head|tail|wc|grep|egrep|fgrep|rg|find|echo|printf|pwd|stat|file|which)\b`)
+	rePipelineURL     = regexp.MustCompile(`/pipelines/(\d{3,})`)
+	rePipelineCreated = regexp.MustCompile(`(?i)\b(?:created|triggered|started|running|queued)\s+pipeline[\s#:=]+(\d{3,})\b`)
+	rePipelineTxt     = regexp.MustCompile(`(?i)\bpipeline[\s#:=]+(\d{3,})\b`)
+	reJobURL          = regexp.MustCompile(`/jobs/(\d{3,})`)
+	reJobCreated      = regexp.MustCompile(`(?i)\b(?:created|triggered|started|running|queued)\s+job[\s#:=]+(\d{3,})\b`)
+	reJobTxt          = regexp.MustCompile(`(?i)\bjob[\s#:=]+(\d{3,})\b`)
+	reMRURL           = regexp.MustCompile(`/merge_requests/(\d+)`)
+	reMRCreated       = regexp.MustCompile(`(?i)\b(?:created|opened|updated)\s+(?:mr|merge[ _]request)[\s!#:=]+(\d+)\b`)
+	reMRTxt           = regexp.MustCompile(`(?i)\b(?:mr|merge[ _]request)[\s!#:=]+(\d+)\b`)
+	reMRBang          = regexp.MustCompile(`(?:^|\s)!(\d+)\b`)
+	reGitLabMutateCmd = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:glab\s+(?:mr\s+(?:create|merge|approve|reopen|update)|ci\s+(?:run|retry|trigger)|pipeline\s+(?:run|retry|trigger)))\b`)
+	reDeployCmd       = regexp.MustCompile(`(?i)\b(kubectl\s+rollout|helm\s+upgrade|terraform\s+apply|podman\s+(?:pull|auto-update)|systemctl\s+(?:--user\s+)?restart)\b|(?:^|[;&|]\s*)(?:\./|scripts/|deploy/)deploy[-_a-z0-9./]*\b`)
+	reReadOnlyCmd     = regexp.MustCompile(`(?i)^\s*(?:git\s+(?:-C\s+\S+\s+)?(?:status|grep|log|diff|show|branch|rev-parse|fetch|ls-files)|ls|ll|cat|head|tail|wc|grep|egrep|fgrep|rg|fd|jq|awk|sed|sort|uniq|cut|tr|diff|find|echo|printf|pwd|stat|file|which)\b`)
+	reCoordReadOnly   = regexp.MustCompile(`(?i)^\s*(?:\S*/)?coord-broker\s+(?:status|goal\s+status|train\s+status|invariant\s+list|snapshot\s+list|mesh\s+status)\b`)
+	rePythonFilterCmd = regexp.MustCompile(`(?i)^\s*(?:\S*/)?python3?(?:\.\d+)?\s+(?:-c\b|-m\s+json\.tool\b)`)
+	rePythonUnsafe    = regexp.MustCompile(`(?i)\b(?:subprocess|os\.system|os\.popen|os\.exec|urllib|requests\.|http\.client|socket\.|shutil\.|glab|curl|kubectl|helm|terraform)\b`)
+	reAwkUnsafe       = regexp.MustCompile(`(?i)\bsystem\s*\(`)
+	reSedInPlaceFlag  = regexp.MustCompile(`(?i)(?:^|\s)(?:--in-place(?:=[^\s]*)?|-[a-z]*i[^\s]*)`)
+	reMutatingCLIWord = regexp.MustCompile(`(?i)\b(?:glab|curl|wget|kubectl|helm|terraform|deploy)\b`)
 )
 
-func isReadOnlyShellCommand(cmdLine string) bool {
-	// Any command substitution, process substitution, backtick, redirection, or find -exec cannot be treated as pure read-only.
-	if strings.Contains(cmdLine, "$(") || strings.Contains(cmdLine, "<(") || strings.Contains(cmdLine, "`") ||
-		strings.Contains(cmdLine, ">") || strings.Contains(cmdLine, "-exec") {
-		// Allow benign stderr-only redirection `2>/dev/null` by stripping it before checking `>`.
-		cleaned := regexp.MustCompile(`\b2>\s*/dev/null\b`).ReplaceAllString(cmdLine, "")
-		if strings.Contains(cleaned, "$(") || strings.Contains(cleaned, "<(") || strings.Contains(cleaned, "`") ||
-			strings.Contains(cleaned, ">") || strings.Contains(cleaned, "-exec") {
+// splitShellSegmentsQuoteAware splits cmdLine on shell control operators (&&, ||, ;, |, &, \n)
+// outside of single/double quotes and reports whether unquoted command substitution, process
+// substitution, backticks, or non-benign output redirections are present.
+func splitShellSegmentsQuoteAware(cmdLine string) (segments []string, hasUnsafeShellOp bool) {
+	// Strip benign `2>/dev/null` and `2>&1` redirections before scanning.
+	cleaned := regexp.MustCompile(`\b2>\s*(?:/dev/null|&1)\b`).ReplaceAllString(cmdLine, "")
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	flush := func() {
+		if t := strings.TrimSpace(cur.String()); t != "" {
+			segments = append(segments, t)
+		}
+		cur.Reset()
+	}
+
+	for i := 0; i < len(cleaned); i++ {
+		c := cleaned[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			cur.WriteByte(c)
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+			} else if c == '`' || (c == '$' && i+1 < len(cleaned) && cleaned[i+1] == '(') {
+				hasUnsafeShellOp = true
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		// Unquoted context.
+		switch c {
+		case '\'':
+			inSingle = true
+			cur.WriteByte(c)
+		case '"':
+			inDouble = true
+			cur.WriteByte(c)
+		case '`', '>':
+			hasUnsafeShellOp = true
+			cur.WriteByte(c)
+		case '$', '<':
+			if i+1 < len(cleaned) && cleaned[i+1] == '(' {
+				hasUnsafeShellOp = true
+			}
+			cur.WriteByte(c)
+		case '\n', ';':
+			flush()
+		case '|', '&':
+			flush()
+			if i+1 < len(cleaned) && cleaned[i+1] == c {
+				i++
+			}
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	flush()
+	return segments, hasUnsafeShellOp
+}
+
+func isReadOnlySegment(seg string) bool {
+	if reCoordReadOnly.MatchString(seg) {
+		return true
+	}
+	if rePythonFilterCmd.MatchString(seg) {
+		// Allow python3/python inline read-only pipe filters when no mutating/external call is present.
+		return !rePythonUnsafe.MatchString(seg)
+	}
+	if !reReadOnlyCmd.MatchString(seg) {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(seg))
+	if strings.HasPrefix(lower, "find") && strings.Contains(lower, "-exec") {
+		return false
+	}
+	if strings.HasPrefix(lower, "awk") && reAwkUnsafe.MatchString(seg) {
+		return false
+	}
+	if strings.HasPrefix(lower, "sed") {
+		// Strip quoted script bodies before checking for -i / --in-place flags.
+		unquoted := stripQuotedBodies(seg)
+		if reSedInPlaceFlag.MatchString(unquoted) {
 			return false
 		}
 	}
-	// Split on &&, ||, ;, |, &, and \n so piped/backgrounded commands are never misclassified as read-only.
-	parts := regexp.MustCompile(`(?:&&|\|\||;|\||&|\n)`).Split(cmdLine, -1)
+	return true
+}
+
+func stripQuotedBodies(s string) string {
+	var b strings.Builder
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if c == '\'' {
+			inSingle = true
+			continue
+		}
+		if c == '"' {
+			inDouble = true
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func isReadOnlyShellCommand(cmdLine string) bool {
+	segments, hasUnsafeShellOp := splitShellSegmentsQuoteAware(cmdLine)
+	if hasUnsafeShellOp || len(segments) == 0 {
+		return false
+	}
+	hasPython := false
 	checked := 0
-	for _, p := range parts {
-		t := strings.TrimSpace(p)
-		if t == "" || t == "true" || strings.HasPrefix(t, "#") {
+	for _, seg := range segments {
+		if seg == "" || seg == "true" || strings.HasPrefix(seg, "#") {
 			continue
 		}
 		checked++
-		if !reReadOnlyCmd.MatchString(t) {
+		if rePythonFilterCmd.MatchString(seg) {
+			hasPython = true
+		}
+		if !isReadOnlySegment(seg) {
 			return false
 		}
 	}
-	return checked > 0
+	if checked == 0 {
+		return false
+	}
+	// Extra safety: if a python filter is present, verify no non-python segment mentions deploy/glab/curl commands.
+	if hasPython {
+		for _, seg := range segments {
+			if rePythonFilterCmd.MatchString(seg) {
+				continue
+			}
+			if reMutatingCLIWord.MatchString(stripQuotedBodies(seg)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ExtractInferredPendingExternal passively extracts async external references from a tool command
@@ -133,35 +297,52 @@ func ExtractInferredPendingExternal(cmdLine string, exitCode int, output string,
 	if isReadOnlyShellCommand(cmdLine) {
 		return nil
 	}
-	combined := cmdLine + "\n" + output
 	// Only infer on successful command or explicit non-fatal launch/status check.
 	if exitCode != 0 && !strings.Contains(strings.ToLower(output), "pipeline") && !strings.Contains(strings.ToLower(output), "job") {
 		return nil
 	}
 
-	if m := rePipelineURL.FindStringSubmatch(combined); len(m) == 2 {
+	// (a) Infer from explicit full URLs or explicit creation output in command output ONLY
+	// (never match arbitrary inline code/filter text in cmdLine).
+	if m := rePipelineURL.FindStringSubmatch(output); len(m) == 2 {
 		return &model.PendingExternal{Kind: "gitlab-pipeline", Ref: m[1], Note: "inferred from tool output", StartedAt: now}
 	}
-	if m := rePipelineTxt.FindStringSubmatch(combined); len(m) == 2 {
+	if m := rePipelineCreated.FindStringSubmatch(output); len(m) == 2 {
 		return &model.PendingExternal{Kind: "gitlab-pipeline", Ref: m[1], Note: "inferred from tool output", StartedAt: now}
 	}
-	if m := reJobURL.FindStringSubmatch(combined); len(m) == 2 {
+	if m := reJobURL.FindStringSubmatch(output); len(m) == 2 {
 		return &model.PendingExternal{Kind: "gitlab-job", Ref: m[1], Note: "inferred from tool output", StartedAt: now}
 	}
-	if m := reJobTxt.FindStringSubmatch(combined); len(m) == 2 {
+	if m := reJobCreated.FindStringSubmatch(output); len(m) == 2 {
 		return &model.PendingExternal{Kind: "gitlab-job", Ref: m[1], Note: "inferred from tool output", StartedAt: now}
 	}
-	if m := reMRURL.FindStringSubmatch(combined); len(m) == 2 {
+	if m := reMRURL.FindStringSubmatch(output); len(m) == 2 {
 		return &model.PendingExternal{Kind: "gitlab-mr", Ref: m[1], Note: "inferred from tool output", StartedAt: now}
 	}
-	if m := reMRTxt.FindStringSubmatch(combined); len(m) == 2 {
+	if m := reMRCreated.FindStringSubmatch(output); len(m) == 2 {
 		return &model.PendingExternal{Kind: "gitlab-mr", Ref: m[1], Note: "inferred from tool output", StartedAt: now}
 	}
-	if strings.Contains(strings.ToLower(cmdLine), "glab mr") || strings.Contains(strings.ToLower(cmdLine), "mr ") {
-		if m := reMRBang.FindStringSubmatch(combined); len(m) == 2 {
-			return &model.PendingExternal{Kind: "gitlab-mr", Ref: m[1], Note: "inferred from mr command", StartedAt: now}
+
+	// (b) Explicit mutating GitLab CLI commands (glab mr create/merge, glab ci run, etc.):
+	// match structured text/!N references from their output (or explicit glab mr arg).
+	if reGitLabMutateCmd.MatchString(cmdLine) {
+		if m := rePipelineTxt.FindStringSubmatch(output); len(m) == 2 {
+			return &model.PendingExternal{Kind: "gitlab-pipeline", Ref: m[1], Note: "inferred from glab output", StartedAt: now}
+		}
+		if m := reJobTxt.FindStringSubmatch(output); len(m) == 2 {
+			return &model.PendingExternal{Kind: "gitlab-job", Ref: m[1], Note: "inferred from glab output", StartedAt: now}
+		}
+		if m := reMRTxt.FindStringSubmatch(output); len(m) == 2 {
+			return &model.PendingExternal{Kind: "gitlab-mr", Ref: m[1], Note: "inferred from glab output", StartedAt: now}
+		}
+		if m := reMRBang.FindStringSubmatch(output); len(m) == 2 {
+			return &model.PendingExternal{Kind: "gitlab-mr", Ref: m[1], Note: "inferred from glab mr output", StartedAt: now}
+		}
+		if m := reMRBang.FindStringSubmatch(stripQuotedBodies(cmdLine)); len(m) == 2 {
+			return &model.PendingExternal{Kind: "gitlab-mr", Ref: m[1], Note: "inferred from glab mr command", StartedAt: now}
 		}
 	}
+
 	if reDeployCmd.MatchString(cmdLine) {
 		return &model.PendingExternal{Kind: "deploy", Ref: strings.TrimSpace(cmdLine), Note: "inferred deploy operation", StartedAt: now}
 	}

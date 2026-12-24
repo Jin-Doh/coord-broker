@@ -352,46 +352,39 @@ func runHook(ctx context.Context, args []string) error {
 
 func runBridge(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("bridge", flag.ContinueOnError)
-	dbPath := fs.String("db", "", "SQLite DB path")
-	masterURL := fs.String("master-url", os.Getenv("COORD_BRIDGE_URL"), "Remote handoff bridge base URL")
-	authToken := fs.String("token", os.Getenv("COORD_BRIDGE_TOKEN"), "Bearer token for remote handoff bridge API (defaults to COORD_BRIDGE_TOKEN)")
-	once := fs.Bool("once", false, "Run one poll iteration and exit")
-	interval := fs.Duration("interval", 15*time.Second, "Poll interval")
-	ergoBin := fs.String("ergo-bin", bridge.DefaultWorkerBin(), "Path to optional opencode-acp-mcp worker binary")
-	agyBin := fs.String("agy-bin", bridge.DefaultAgyBin(), "Path to optional agy CLI binary for headless READ-ONLY censor_review (defaults to COORD_AGY_BIN or ~/.local/bin/agy)")
+	opts := registerBridgeFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if strings.TrimSpace(*masterURL) == "" {
+	if strings.TrimSpace(*opts.masterURL) == "" {
 		return errors.New("--master-url (or COORD_BRIDGE_URL) is required")
 	}
 
-	st, err := store.Open(*dbPath)
+	st, err := store.Open(*opts.dbPath)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = st.Close() }()
 
-	br := bridge.New(st, bridge.Config{
-		MasterURL: *masterURL,
-		AuthToken: *authToken,
-		LSAddress: os.Getenv("ANTIGRAVITY_LS_ADDRESS"),
-		CSRFToken: os.Getenv("ANTIGRAVITY_CSRF_TOKEN"),
-		ErgoBin:   *ergoBin,
-		AgyBin:             *agyBin,
-		AllowHeadlessPatch: os.Getenv("COORD_ALLOW_HEADLESS_PATCH") == "1",
-	})
+	br := bridge.New(st, opts.buildConfig())
 
-	if *once {
+	if *opts.once {
 		n, pollErr := br.PollOnce(ctx)
-		if pollErr != nil {
-			return pollErr
+		execErr := br.WaitExec()
+		br.CancelWatchers()
+		br.WaitWatchers()
+		if err := errors.Join(pollErr, execErr); err != nil {
+			return err
 		}
 		fmt.Printf("{\"processed\":%d}\n", n)
 		return nil
 	}
 
-	ticker := time.NewTicker(*interval)
+	if rehydrated := br.RehydrateDispatchedWatchers(ctx); rehydrated > 0 {
+		fmt.Fprintf(os.Stderr, "coord-broker bridge rehydrated %d dispatched LS watcher(s)\n", rehydrated)
+	}
+
+	ticker := time.NewTicker(*opts.interval)
 	defer ticker.Stop()
 	for {
 		n, pollErr := br.PollOnce(ctx)
@@ -402,6 +395,9 @@ func runBridge(ctx context.Context, args []string) error {
 		}
 		select {
 		case <-ctx.Done():
+			if !br.ShutdownAndWait(15 * time.Second) {
+				fmt.Fprintf(os.Stderr, "coord-broker bridge shutdown timed out after 15s\n")
+			}
 			return nil
 		case <-ticker.C:
 		}

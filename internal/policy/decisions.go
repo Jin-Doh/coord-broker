@@ -7,16 +7,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Jin-Doh/coord-broker/internal/crypto"
 	"github.com/Jin-Doh/coord-broker/internal/model"
 	"github.com/Jin-Doh/coord-broker/internal/store"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 const (
 	defaultDecisionTTL = 45 * time.Minute
+
+	// DecisionScopeOneShot is the default single-use CanonicalASTHash approval scope.
+	DecisionScopeOneShot = "one_shot"
+	// DecisionScopeSessionPattern approves matching base+subcommand commands in the same session for 45m.
+	DecisionScopeSessionPattern = "session_pattern"
+	// SessionPatternApprovalTTL is the validity window for an approved session_pattern L3 decision.
+	SessionPatternApprovalTTL = 45 * time.Minute
+
 	decisionSelectCols = `decision_id, kind, tier, repo_uid, session_id, job_id,
 		head_sha, diff_tree_hash, title, evidence_json, status, note, created_at, resolved_at,
 		updated_at, expires_at, hit_count`
@@ -34,6 +44,8 @@ type ResolveDecisionRequest struct {
 	Status               string    `json:"status"` // approved | rejected | downgraded
 	ExpectedDiffTreeHash string    `json:"expected_diff_tree_hash"`
 	Note                 string    `json:"note,omitempty"`
+	Scope                string    `json:"scope,omitempty"`   // "" | "one_shot" | "session_pattern"
+	Pattern              string    `json:"pattern,omitempty"` // optional command pattern override for session_pattern
 	Nonce                string    `json:"nonce,omitempty"`
 	ExpiresAt            time.Time `json:"expires_at,omitempty"`
 	Ed25519Sig           string    `json:"ed25519_sig,omitempty"`
@@ -464,6 +476,12 @@ func (e *Engine) ExpireStaleL3Decisions(ctx context.Context, pendingTTL, approve
 			expired += n
 		}
 
+		sessionPatternTTL := SessionPatternApprovalTTL
+		if approvedTTL > sessionPatternTTL {
+			sessionPatternTTL = approvedTTL
+		}
+		sessionPatternCutoff := FormatTimestamp(now.Add(-sessionPatternTTL))
+
 		res2, err := conn.ExecContext(ctx, `
 			UPDATE decision_queue
 			SET status = 'expired',
@@ -476,8 +494,11 @@ func (e *Engine) ExpireStaleL3Decisions(ctx context.Context, pendingTTL, approve
 			WHERE kind = 'L3_MUTATION_APPROVAL'
 			  AND status = 'approved'
 			  AND resolved_at != ''
-			  AND resolved_at < ?`,
-			nowStr, nowStr, approvedCutoff,
+			  AND (
+			      (COALESCE(json_extract(evidence_json, '$.scope'), '') != 'session_pattern' AND resolved_at < ?)
+			      OR (json_extract(evidence_json, '$.scope') = 'session_pattern' AND resolved_at < ?)
+			  )`,
+			nowStr, nowStr, approvedCutoff, sessionPatternCutoff,
 		)
 		if err != nil {
 			return fmt.Errorf("expire stale approved L3 decisions: %w", err)
@@ -497,6 +518,10 @@ func (e *Engine) ResolveDecision(ctx context.Context, req ResolveDecisionRequest
 	case "approved", "rejected", "downgraded":
 	default:
 		return model.DecisionCard{}, fmt.Errorf("invalid decision status %q", req.Status)
+	}
+	scope := normalizeDecisionScope(req.Scope, req.Note)
+	if scope != "" && scope != DecisionScopeOneShot && scope != DecisionScopeSessionPattern {
+		return model.DecisionCard{}, fmt.Errorf("invalid decision scope %q", req.Scope)
 	}
 	now := e.Now()
 	nowStr := FormatTimestamp(now)
@@ -536,14 +561,27 @@ func (e *Engine) ResolveDecision(ctx context.Context, req ResolveDecisionRequest
 			}
 		}
 
+		updatedEvidence := card.Evidence
+		if req.Status == "approved" && scope == DecisionScopeSessionPattern {
+			if card.Kind != "L3_MUTATION_APPROVAL" {
+				return errors.New("session_pattern scope is only valid for L3_MUTATION_APPROVAL decisions")
+			}
+			evWithScope, err := applySessionPatternScope(card.Evidence, req.Pattern)
+			if err != nil {
+				return err
+			}
+			updatedEvidence = evWithScope
+		}
+
 		if _, err := conn.ExecContext(ctx, `
-			UPDATE decision_queue SET status = ?, note = ?, resolved_at = ?, updated_at = ? WHERE decision_id = ?`,
-			req.Status, strings.TrimSpace(req.Note), nowStr, nowStr, card.DecisionID,
+			UPDATE decision_queue SET status = ?, note = ?, evidence_json = ?, resolved_at = ?, updated_at = ? WHERE decision_id = ?`,
+			req.Status, strings.TrimSpace(req.Note), string(updatedEvidence), nowStr, nowStr, card.DecisionID,
 		); err != nil {
 			return err
 		}
 		card.Status = req.Status
 		card.Note = strings.TrimSpace(req.Note)
+		card.Evidence = updatedEvidence
 		r := now
 		u := now
 		card.ResolvedAt = &r
@@ -552,4 +590,330 @@ func (e *Engine) ResolveDecision(ctx context.Context, req ResolveDecisionRequest
 		return nil
 	})
 	return out, err
+}
+
+func normalizeDecisionScope(scope, note string) string {
+	s := strings.ToLower(strings.TrimSpace(scope))
+	if s != "" {
+		return s
+	}
+	lowerNote := strings.ToLower(note)
+	if strings.Contains(lowerNote, "scope=session_pattern") || strings.Contains(lowerNote, "scope:session_pattern") {
+		return DecisionScopeSessionPattern
+	}
+	return ""
+}
+
+func applySessionPatternScope(rawEvidence json.RawMessage, explicitPattern string) (json.RawMessage, error) {
+	evMap := make(map[string]any)
+	if len(rawEvidence) > 0 {
+		_ = json.Unmarshal(rawEvidence, &evMap)
+	}
+	pattern := normalizeCommandPattern(explicitPattern)
+	if pattern == "" {
+		if existing, ok := evMap["pattern"].(string); ok {
+			pattern = normalizeCommandPattern(existing)
+		}
+	}
+	if pattern == "" {
+		if cmdStr, ok := evMap["command"].(string); ok {
+			pattern = ExtractCommandPattern(cmdStr)
+		}
+	}
+	if pattern == "" {
+		return nil, errors.New("session_pattern scope requires a non-empty command pattern")
+	}
+	evMap["scope"] = DecisionScopeSessionPattern
+	evMap["pattern"] = pattern
+	b, err := json.Marshal(evMap)
+	if err != nil {
+		return nil, fmt.Errorf("marshal session_pattern evidence: %w", err)
+	}
+	return b, nil
+}
+
+func normalizeCommandPattern(p string) string {
+	parts := strings.Fields(strings.TrimSpace(p))
+	if len(parts) == 0 {
+		return ""
+	}
+	parts[0] = strings.ToLower(filepath.Base(parts[0]))
+	if len(parts) > 1 {
+		// Preserve case of hostnames/targets if needed? Lowercase consistently for matching.
+		for i := 1; i < len(parts); i++ {
+			parts[i] = strings.ToLower(parts[i])
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// ExtractCommandPattern derives a tight base+subcommand/target prefix (e.g. "ssh oci",
+// "kubectl apply", "helm upgrade", "terraform apply") for a single shell command.
+// Returns "" for multi-command chains/pipelines (other than a leading `cd <dir> && <cmd>`)
+// or unparseable commands so compound commands cannot piggyback on a session_pattern approval.
+func ExtractCommandPattern(cmdLine string) string {
+	src := strings.TrimSpace(cmdLine)
+	if src == "" {
+		return ""
+	}
+	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err := parser.Parse(strings.NewReader(src), "cmd")
+	if err != nil || len(file.Stmts) == 0 {
+		return ""
+	}
+	var calls []*syntax.CallExpr
+	aborted := false
+	syntax.Walk(file, func(n syntax.Node) bool {
+		if aborted || n == nil {
+			return false
+		}
+		switch node := n.(type) {
+		case *syntax.Stmt:
+			for _, r := range node.Redirs {
+				if r == nil {
+					continue
+				}
+				switch r.Op {
+				case syntax.RdrOut, syntax.AppOut, syntax.ClbOut, syntax.RdrAll, syntax.AppAll, syntax.RdrInOut:
+					if litWordString(r.Word) != "/dev/null" {
+						aborted = true
+						return false
+					}
+				}
+			}
+		case *syntax.CmdSubst, *syntax.ProcSubst, *syntax.Subshell:
+			aborted = true
+			return false
+		case *syntax.BinaryCmd:
+			if node.Op == syntax.Pipe || node.Op == syntax.PipeAll {
+				aborted = true
+				return false
+			}
+		case *syntax.CallExpr:
+			if len(node.Args) == 0 {
+				return true
+			}
+			first := litWordString(node.Args[0])
+			if first == "cd" {
+				// Return true so CmdSubst/ProcSubst inside `cd "$(evil)"` is still visited and rejected.
+				return true
+			}
+			calls = append(calls, node)
+			// Return true so CmdSubst/ProcSubst inside CallExpr.Args / CallExpr.Assigns is visited and rejected.
+			return true
+		}
+		return true
+	})
+	if aborted || len(calls) != 1 {
+		return ""
+	}
+	tokens := make([]string, 0, len(calls[0].Args))
+	for _, w := range calls[0].Args {
+		lit := litWordString(w)
+		if lit == "" {
+			// Dynamic/unresolvable token in command/subcommand position; stop collecting prefix tokens.
+			tokens = append(tokens, "")
+			continue
+		}
+		tokens = append(tokens, lit)
+	}
+	return extractPatternFromTokens(tokens)
+}
+
+func litWordString(w *syntax.Word) string {
+	if w == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range w.Parts {
+		switch pt := p.(type) {
+		case *syntax.Lit:
+			b.WriteString(pt.Value)
+		case *syntax.SglQuoted:
+			b.WriteString(pt.Value)
+		case *syntax.DblQuoted:
+			for _, dp := range pt.Parts {
+				lit, ok := dp.(*syntax.Lit)
+				if !ok {
+					return ""
+				}
+				b.WriteString(lit.Value)
+			}
+		default:
+			return ""
+		}
+	}
+	return b.String()
+}
+
+func extractPatternFromTokens(tokens []string) string {
+	// Strip transparent wrappers (`sudo`, `env` with flags/assignments, `command`).
+	i := 0
+	for i < len(tokens) {
+		tok := tokens[i]
+		if tok == "" {
+			return ""
+		}
+		base := strings.ToLower(filepath.Base(tok))
+		if base == "command" {
+			i++
+			continue
+		}
+		if base == "sudo" {
+			i++
+			for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
+				fl := tokens[i]
+				i++
+				if fl == "-u" || fl == "-g" || fl == "-h" || fl == "-p" || fl == "-C" {
+					i++
+				}
+			}
+			continue
+		}
+		if base == "env" {
+			i++
+			for i < len(tokens) {
+				if strings.HasPrefix(tokens[i], "-") {
+					fl := tokens[i]
+					i++
+					if fl == "-u" || fl == "-C" || fl == "-S" {
+						i++
+					}
+					continue
+				}
+				if strings.Contains(tokens[i], "=") {
+					i++
+					continue
+				}
+				break
+			}
+			continue
+		}
+		break
+	}
+	if i >= len(tokens) || tokens[i] == "" {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(tokens[i]))
+	rest := tokens[i+1:]
+
+	switch base {
+	case "ssh", "scp", "sftp":
+		sshValFlags := map[string]bool{
+			"-b": true, "-c": true, "-D": true, "-E": true, "-e": true,
+			"-F": true, "-I": true, "-i": true, "-J": true, "-L": true,
+			"-l": true, "-m": true, "-O": true, "-o": true, "-p": true,
+			"-Q": true, "-R": true, "-S": true, "-W": true, "-w": true,
+		}
+		for j := 0; j < len(rest); j++ {
+			t := rest[j]
+			if t == "" {
+				return ""
+			}
+			if t == "--" {
+				if j+1 < len(rest) && rest[j+1] != "" {
+					return base + " " + strings.ToLower(rest[j+1])
+				}
+				return ""
+			}
+			if strings.HasPrefix(t, "-") {
+				if sshValFlags[t] {
+					j++
+				}
+				continue
+			}
+			return base + " " + strings.ToLower(t)
+		}
+		return ""
+
+	case "kubectl", "helm", "terraform", "tofu", "git", "docker", "podman", "systemctl", "glab", "gh", "gcloud", "aws", "oci", "coord-broker":
+		valFlags := map[string]bool{
+			"-n": true, "--namespace": true, "--context": true, "--kubeconfig": true,
+			"-C": true, "-c": true, "--git-dir": true, "--work-tree": true,
+			"-R": true, "--repo": true, "-H": true, "--host": true,
+			"-chdir": true, "--profile": true, "--region": true, "--project": true,
+		}
+		for j := 0; j < len(rest); j++ {
+			t := rest[j]
+			if t == "" {
+				return ""
+			}
+			if t == "--" {
+				break
+			}
+			if strings.HasPrefix(t, "-") {
+				if valFlags[t] {
+					j++
+				}
+				continue
+			}
+			return base + " " + strings.ToLower(t)
+		}
+		return base
+
+	default:
+		for _, t := range rest {
+			if t == "" {
+				break
+			}
+			if strings.HasPrefix(t, "-") {
+				continue
+			}
+			if !strings.ContainsAny(t, "/:\\") && len(t) <= 32 {
+				return base + " " + strings.ToLower(t)
+			}
+			break
+		}
+		return base
+	}
+}
+
+// HasSessionPatternApproval reports whether sessionID has an active (non-expired within
+// SessionPatternApprovalTTL = 45m) approved L3_MUTATION_APPROVAL decision with
+// scope="session_pattern" whose pattern matches cmdLine.
+func (e *Engine) HasSessionPatternApproval(ctx context.Context, sessionID, cmdLine string) (bool, string, error) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return false, "", nil
+	}
+	cmdPattern := ExtractCommandPattern(cmdLine)
+	if cmdPattern == "" {
+		return false, "", nil
+	}
+	cutoff := FormatTimestamp(e.Now().Add(-SessionPatternApprovalTTL))
+	rows, err := e.st.DB().QueryContext(ctx, `
+		SELECT decision_id, evidence_json
+		FROM decision_queue
+		WHERE kind = 'L3_MUTATION_APPROVAL'
+		  AND status = 'approved'
+		  AND session_id = ?
+		  AND resolved_at != ''
+		  AND resolved_at >= ?
+		  AND json_extract(evidence_json, '$.scope') = 'session_pattern'
+		ORDER BY resolved_at DESC`, sid, cutoff)
+	if err != nil {
+		return false, "", fmt.Errorf("query session_pattern approvals: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var decID, evStr string
+		if err := rows.Scan(&decID, &evStr); err != nil {
+			return false, "", err
+		}
+		var ev struct {
+			Scope   string `json:"scope"`
+			Pattern string `json:"pattern"`
+		}
+		if err := json.Unmarshal([]byte(evStr), &ev); err != nil {
+			continue
+		}
+		if ev.Scope != DecisionScopeSessionPattern {
+			continue
+		}
+		if normalizeCommandPattern(ev.Pattern) == cmdPattern {
+			return true, decID, nil
+		}
+	}
+	return false, "", rows.Err()
 }

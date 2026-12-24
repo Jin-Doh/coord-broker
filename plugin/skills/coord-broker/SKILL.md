@@ -81,8 +81,8 @@ coord-broker status [--repo PATH] [--include-done]
 ## Automatic Lifecycle Hooks
 
 - `SessionStart` / `PreInvocation` — registers heartbeats, checks urgent `session_injections` (bypassing the `%5` mid-turn throttle and debounce), surfaces Overseer notes, unread `invariant_alerts`, conflicts, and stalled siblings.
-- `PreToolUse` (`schedule|edit_file|write_file|run_command|coord_.*|gitlab_create_merge_request|call_mcp_tool`) — enforces Global Kill Switch, Traceknot Delivery Gate on `git push` / MR creation (and optional `COORD_REQUIRE_GOAL=1` on edits), 5s `exec_ticket`, optional AST Hypervisor (`COORD_HYPERVISOR_ENFORCE=1`), `mvcc.GeneratorGuard`, live-filtered Option A sibling conflict guard, and `>60s` blind timer guard.
-- `PostToolUse` (`edit_file|write_file|run_command|call_mcp_tool|.*coord_(coordinate_session|reply_coordination)`) — records edited paths into `touched_paths` (auto-reset on branch switch), emits `ToolEvent` telemetry, passively extracts `pending_external` waits, and opportunistically drains pending `agentapi` auto-wake events after coordination calls.
+- `PreToolUse` (`schedule|edit_file|write_file|run_command|coord_.*|gitlab_create_merge_request|call_mcp_tool`) — enforces Global Kill Switch, Zero-Secret-Exfiltration guard (plaintext secret files, high-confidence tokens in file writes/git commit staged diff/git push diff/non-loopback remote commands), Traceknot Delivery Gate on `git push` / MR creation (auto-locking a default Goal for unverified code edits unless `COORD_DISABLE_AUTO_GOAL=1`, plus optional `COORD_REQUIRE_GOAL=1` on edits), 5s `exec_ticket`, optional AST Hypervisor (`COORD_HYPERVISOR_ENFORCE=1`), `mvcc.GeneratorGuard`, live-filtered Option A sibling conflict guard, and `>60s` blind timer guard.
+- `PostToolUse` (`edit_file|write_file|run_command|call_mcp_tool|.*coord_(coordinate_session|reply_coordination)`) — records edited paths into `touched_paths` (auto-reset on branch switch), heuristically auto-locks a default Traceknot Goal Contract once 2+ code files (or 1 high-risk path) are edited (unless `COORD_DISABLE_AUTO_GOAL=1`), emits `ToolEvent` telemetry, passively extracts `pending_external` waits, and opportunistically drains pending `agentapi` auto-wake events after coordination calls.
 - `Stop` — skips child subagents; prevents false completion claims against unmet locked Traceknot Goal Contracts (while allowing honest `BLOCKED`/`FAIL`/user-wait reports), un-replied coordination threads, and false-wait replies.
 
 ## Notes
@@ -92,4 +92,5 @@ coord-broker status [--repo PATH] [--include-done]
 - Set `COORD_GENERATED_GLOBS` (comma-separated globs) to enable direct-edit blocking on generated output paths in `PreToolUse`.
 - Set `GITLAB_TOKEN` (and optional `GITLAB_API_URL`, `GITLAB_PROJECT`) in your environment when watching GitLab CI resources.
 - Set `COORD_EDITOR` (`rscode`, `vscode`, `cursor`, `windsurf`, `zed`) to choose which local editor opens worktrees and files from the board UI.
+- Set `COORD_DISABLE_AUTO_GOAL=1` to opt out of heuristic Auto-Goal locking on edits and delivery gates.
 - Set `COORD_BROKER_DB` to override the default SQLite path (`~/.local/state/coord-broker/broker.db`).

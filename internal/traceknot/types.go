@@ -131,6 +131,7 @@ type Obligation struct {
 	Workdir           string   `json:"workdir,omitempty"`            // optional repo-relative working dir
 	TimeoutSeconds    int      `json:"timeout_seconds,omitempty"`    // default 120s
 	RequiredArtifacts []string `json:"required_artifacts,omitempty"` // optional repo/abs artifacts that must exist
+	ScopePaths        []string `json:"scope_paths,omitempty"`        // optional repo-relative path prefixes for diff-aware carry-forward
 	RequireCleanWT    bool     `json:"require_clean_wt,omitempty"`
 }
 

@@ -117,13 +117,14 @@ func TestInitializeAndListTools(t *testing.T) {
 	if err := json.Unmarshal(rawList, &listRes); err != nil {
 		t.Fatal(err)
 	}
-	if len(listRes.Tools) != 42 {
-		t.Fatalf("expected 42 tools (22 model + 1 open_board + 19 app-only), got %d", len(listRes.Tools))
+	if len(listRes.Tools) != 43 {
+		t.Fatalf("expected 43 tools (22 model + 1 open_board + 20 app-only), got %d", len(listRes.Tools))
 	}
 	appOnlyExpected := map[string]bool{
 		"coord_app_snapshot":           false,
 		"coord_app_session_detail":     false,
 		"coord_app_approve_obligation": false,
+		"coord_app_approve_goal_batch": false,
 		"coord_app_start_verify":       false,
 		"coord_app_waive_conflict":     false,
 		"coord_app_revoke_waiver":      false,

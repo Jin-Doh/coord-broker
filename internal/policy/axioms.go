@@ -122,8 +122,13 @@ func CheckNoSelfAmendment(touchedPaths []string) error {
 
 var extraSecretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)xox[baprs]-[A-Za-z0-9\-]{16,}`),
-	regexp.MustCompile(`(?i)AKIA[0-9A-Z]{16}`),
-	regexp.MustCompile(`(?i)hvs\.[A-Za-z0-9_\-]{20,}`),
+	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
+	regexp.MustCompile(`hvs\.[A-Za-z0-9_\-]{20,}`),
+	regexp.MustCompile(`ghp_[A-Za-z0-9]{30,}`),
+	regexp.MustCompile(`github_pat_[A-Za-z0-9_]{30,}`),
+	regexp.MustCompile(`glpat-[A-Za-z0-9_\-]{20,}`),
+	regexp.MustCompile(`sk-[A-Za-z0-9_\-]{24,}`),
+	regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----`),
 	regexp.MustCompile(`(?i)bao_token["']?\s*[:=]\s*["']?[A-Za-z0-9._\-]{12,}`),
 }
 

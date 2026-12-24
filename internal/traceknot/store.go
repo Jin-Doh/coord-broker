@@ -276,6 +276,19 @@ func UnlockGoal(ctx context.Context, st *store.Store, goalID, unlockedBy, reason
 // producer_kind="self" and independence="self-check" are permitted so an agent cannot forge
 // CI/human/independent-producer/external-approval receipts.
 func RecordExternalEvidence(ctx context.Context, st *store.Store, ev ExternalEvidence, actorIsOperator bool) (ExternalEvidence, error) {
+	return RecordExternalEvidenceWithCaller(ctx, st, ev, "", actorIsOperator)
+}
+
+// RecordExternalEvidenceWithCaller persists verification evidence with caller-session awareness.
+// Security boundary when actorIsOperator is false:
+//   - Empty callerSessionID or callerSessionID == goal.SessionID (self-grading): STRICTLY only
+//     producer_kind="self" with independence="self-check".
+//   - Distinct callerSessionID != goal.SessionID (independent subagent/verifier conversation) with
+//     non-empty snapshot_id and summary: permits producer_kind="harness-managed" or
+//     "external-system" with independence="separate-verification-context" or
+//     "independent-producer" (never "external-approval", which remains operator-only).
+//     ProducerIdentity is required to record callerSessionID for auditability.
+func RecordExternalEvidenceWithCaller(ctx context.Context, st *store.Store, ev ExternalEvidence, callerSessionID string, actorIsOperator bool) (ExternalEvidence, error) {
 	if st == nil || st.DB() == nil {
 		return ExternalEvidence{}, errors.New("store is required")
 	}
@@ -283,7 +296,11 @@ func RecordExternalEvidence(ctx context.Context, st *store.Store, ev ExternalEvi
 	ev.ObligationID = strings.TrimSpace(ev.ObligationID)
 	ev.SnapshotID = strings.TrimSpace(ev.SnapshotID)
 	ev.ProducerKind = strings.TrimSpace(ev.ProducerKind)
+	ev.ProducerIdentity = strings.TrimSpace(ev.ProducerIdentity)
 	ev.Independence = strings.TrimSpace(ev.Independence)
+	ev.Summary = strings.TrimSpace(ev.Summary)
+	callerSessionID = strings.TrimSpace(callerSessionID)
+
 	if ev.GoalID == "" || ev.ObligationID == "" || ev.SnapshotID == "" {
 		return ExternalEvidence{}, errors.New("goal_id, obligation_id, and snapshot_id are required")
 	}
@@ -294,9 +311,42 @@ func RecordExternalEvidence(ctx context.Context, st *store.Store, ev ExternalEvi
 		return ExternalEvidence{}, fmt.Errorf("invalid independence %q", ev.Independence)
 	}
 	if !actorIsOperator {
-		if ev.ProducerKind != ProducerSelf || ev.Independence != IndSelfCheck {
-			return ExternalEvidence{}, fmt.Errorf("%w: model callers may only submit producer_kind=%q with independence=%q (got producer=%q independence=%q)",
-				ErrUnauthorizedAuthority, ProducerSelf, IndSelfCheck, ev.ProducerKind, ev.Independence)
+		goal, err := GetGoalByID(ctx, st, ev.GoalID)
+		if err != nil {
+			return ExternalEvidence{}, fmt.Errorf("load goal %s for evidence authority check: %w", ev.GoalID, err)
+		}
+		isDistinctCaller := callerSessionID != "" && callerSessionID != strings.TrimSpace(goal.SessionID)
+		if !isDistinctCaller {
+			if ev.ProducerKind != ProducerSelf || ev.Independence != IndSelfCheck {
+				return ExternalEvidence{}, fmt.Errorf("%w: implementing/anonymous callers may only submit producer_kind=%q with independence=%q (got producer=%q independence=%q)",
+					ErrUnauthorizedAuthority, ProducerSelf, IndSelfCheck, ev.ProducerKind, ev.Independence)
+			}
+		} else {
+			isSelfCheck := ev.ProducerKind == ProducerSelf && ev.Independence == IndSelfCheck
+			isAllowedSubagentProducer := ev.ProducerKind == ProducerHarness || ev.ProducerKind == ProducerExternal
+			isAllowedSubagentInd := ev.Independence == IndSeparateContext || ev.Independence == IndIndependentProduce
+			if !isSelfCheck {
+				if ev.Summary == "" {
+					return ExternalEvidence{}, errors.New("summary is required for independent subagent evidence")
+				}
+				if ev.Independence == IndExternalApproval || !isAllowedSubagentProducer || !isAllowedSubagentInd {
+					return ExternalEvidence{}, fmt.Errorf("%w: independent subagent callers may only submit producer_kind in (%q,%q) with independence in (%q,%q) (got producer=%q independence=%q)",
+						ErrUnauthorizedAuthority, ProducerHarness, ProducerExternal, IndSeparateContext, IndIndependentProduce, ev.ProducerKind, ev.Independence)
+				}
+				// Prevent non-operator subagents from bypassing real command execution (e.g. go test / coord-broker audit)
+				// by submitting ProducerExternal + IndIndependentProduce against a command obligation.
+				for _, ob := range goal.Obligations {
+					if ob.ID == ev.ObligationID && ob.ExecKind == ExecKindCommand {
+						return ExternalEvidence{}, fmt.Errorf("%w: independent subagent callers may not attest command obligation %q; run coord_goal_verify instead",
+							ErrUnauthorizedAuthority, ob.ID)
+					}
+				}
+			}
+			if ev.ProducerIdentity == "" {
+				ev.ProducerIdentity = "subagent/" + callerSessionID
+			} else if !strings.Contains(ev.ProducerIdentity, callerSessionID) {
+				ev.ProducerIdentity = fmt.Sprintf("%s (caller=%s)", ev.ProducerIdentity, callerSessionID)
+			}
 		}
 	}
 
@@ -623,6 +673,22 @@ func RunVerification(ctx context.Context, st *store.Store, goalID, worktreePath 
 		return VerificationRun{}, err
 	}
 
+	// Populate diff-aware carry-forward context when a prior verification exists on the same
+	// contract hash & branch and the live worktree is clean. Fail closed if git diff fails.
+	if !opts.DiffKnown && opts.PrevRun == nil && snap.Clean && !opts.SkipExecution && !opts.ReuseCarriedCommandObservations {
+		prevRun, pErr := GetLatestVerification(ctx, st, goal.GoalID)
+		if pErr == nil && prevRun != nil &&
+			prevRun.ContractHash == goal.ContractHash &&
+			prevRun.HeadSHA != "" && prevRun.HeadSHA != snap.HeadSHA &&
+			(prevRun.VerifiedBranch == "" || snap.Branch == "" || prevRun.VerifiedBranch == snap.Branch) {
+			if changedFiles, dErr := gitDiffNameOnly(ctx, snap.WorktreePath, prevRun.HeadSHA, snap.HeadSHA); dErr == nil {
+				opts.PrevRun = prevRun
+				opts.DiffChangedFiles = changedFiles
+				opts.DiffKnown = true
+			}
+		}
+	}
+
 	now := time.Now().UTC()
 	run := ExecuteAndEvaluate(ctx, *goal, snap, extEv, defects, acceptances, opts, now)
 
@@ -813,6 +879,180 @@ func ApproveObligation(ctx context.Context, st *store.Store, req ApproveObligati
 		return ApproveObligationResult{}, err
 	}
 	return ApproveObligationResult{Evidence: ev, Run: run}, nil
+}
+
+// ApproveAllAwaitingObligations atomically records operator-verified approvals for all obligations
+// currently in AwaitingApprovalIDs for goalID, bound strictly to expectedSnapshotID and optional
+// expectedContractHash, then refreshes the goal's verdict via ReevaluateFromLatestRun.
+func ApproveAllAwaitingObligations(
+	ctx context.Context,
+	st *store.Store,
+	goalID, expectedSnapshotID, expectedContractHash, approvedBy, summary string,
+) (ApproveObligationResult, []string, error) {
+	if st == nil || st.DB() == nil {
+		return ApproveObligationResult{}, nil, errors.New("store is required")
+	}
+	goalID = strings.TrimSpace(goalID)
+	expectedSnapshotID = strings.TrimSpace(expectedSnapshotID)
+	expectedContractHash = strings.TrimSpace(expectedContractHash)
+	approvedBy = strings.TrimSpace(approvedBy)
+	summary = strings.TrimSpace(summary)
+
+	if goalID == "" || expectedSnapshotID == "" || approvedBy == "" {
+		return ApproveObligationResult{}, nil, errors.New("goal_id, expected_snapshot_id, and approved_by are required")
+	}
+
+	goal, err := GetGoalByID(ctx, st, goalID)
+	if err != nil {
+		return ApproveObligationResult{}, nil, err
+	}
+	if goal.State != GoalStateLocked {
+		return ApproveObligationResult{}, nil, fmt.Errorf("goal %s has state %q (expected locked)", goal.GoalID, goal.State)
+	}
+	if expectedContractHash != "" && goal.ContractHash != expectedContractHash {
+		return ApproveObligationResult{}, nil, fmt.Errorf("contract_hash mismatch for goal %s (expected %s, current %s)",
+			goal.GoalID, shortHash(expectedContractHash), shortHash(goal.ContractHash))
+	}
+
+	latest, lErr := GetLatestVerification(ctx, st, goal.GoalID)
+	if lErr != nil {
+		return ApproveObligationResult{}, nil, fmt.Errorf("load latest verification for goal %s: %w", goal.GoalID, lErr)
+	}
+
+	wt := resolveGoalWorktree(st, goal, latest, "")
+	snap, err := ComputeSnapshot(ctx, wt)
+	if err != nil {
+		return ApproveObligationResult{}, nil, err
+	}
+	if goal.RepoRoot != "" && canonicalRepoPath(snap.RepoRoot) != canonicalRepoPath(goal.RepoRoot) {
+		return ApproveObligationResult{}, nil, fmt.Errorf("worktree repo %q does not match goal repo %q", snap.RepoRoot, goal.RepoRoot)
+	}
+	if strings.TrimSpace(goal.Branch) != "" && strings.TrimSpace(snap.Branch) != strings.TrimSpace(goal.Branch) {
+		return ApproveObligationResult{}, nil, fmt.Errorf("worktree branch %q does not match goal branch %q", snap.Branch, goal.Branch)
+	}
+	if snap.SnapshotID != expectedSnapshotID {
+		return ApproveObligationResult{}, nil, fmt.Errorf("snapshot_id mismatch (expected %s, live %s); refresh and re-verify before approving",
+			shortHash(expectedSnapshotID), shortHash(snap.SnapshotID))
+	}
+	if latest.ContractHash != goal.ContractHash || latest.SnapshotID != snap.SnapshotID {
+		return ApproveObligationResult{}, nil, fmt.Errorf("latest verification run for goal %s does not match current contract/snapshot; re-run verification first", goal.GoalID)
+	}
+
+	now := time.Now().UTC()
+	defects, err := ListDefects(ctx, st, goal.GoalID)
+	if err != nil {
+		return ApproveObligationResult{}, nil, fmt.Errorf("list defects for goal %s: %w", goal.GoalID, err)
+	}
+	acceptances, err := ListRiskAcceptances(ctx, st, goal.GoalID)
+	if err != nil {
+		return ApproveObligationResult{}, nil, fmt.Errorf("list risk acceptances for goal %s: %w", goal.GoalID, err)
+	}
+	validAcc := make(map[string]bool)
+	for _, a := range acceptances {
+		if a.ExpiresAt.After(now) {
+			validAcc[a.TargetID] = true
+		}
+	}
+	openDefectCount := 0
+	for _, d := range defects {
+		if d.Status == DefectAcceptedRisk {
+			if !validAcc[d.DefectID] {
+				openDefectCount++
+			}
+		} else if isOpenMaterialDefect(d) {
+			openDefectCount++
+		}
+	}
+
+	awaiting, awaitingIDs := ComputeAwaitingApproval(*goal, latest.Outcomes, openDefectCount, snap.Clean)
+	if !awaiting || len(awaitingIDs) == 0 {
+		return ApproveObligationResult{}, nil, fmt.Errorf("goal %s has no obligations awaiting approval (verdict=%s, open_defects=%d, clean=%t)",
+			goal.GoalID, latest.QAVerdict, openDefectCount, snap.Clean)
+	}
+
+	obByID := make(map[string]Obligation, len(goal.Obligations))
+	for _, ob := range goal.Obligations {
+		obByID[ob.ID] = ob
+	}
+
+	// Preflight all obligations before writing any approval row.
+	if summary == "" {
+		summary = fmt.Sprintf("batch approved by %s", approvedBy)
+	}
+	evList := make([]ExternalEvidence, 0, len(awaitingIDs))
+	for _, obID := range awaitingIDs {
+		targetOb, ok := obByID[obID]
+		if !ok {
+			return ApproveObligationResult{}, nil, fmt.Errorf("obligation %q not found in goal %s", obID, goal.GoalID)
+		}
+		if (goal.Assurance == AssuranceRelease || targetOb.RequireCleanWT) && !snap.Clean {
+			return ApproveObligationResult{}, nil, fmt.Errorf("clean committed worktree required for obligation %s (%d dirty file(s))",
+				targetOb.ID, len(snap.DirtyFiles))
+		}
+		if len(targetOb.RequiredArtifacts) > 0 && !artifactsSatisfied(targetOb.RequiredArtifacts, nil, snap.WorktreePath) {
+			return ApproveObligationResult{}, nil, fmt.Errorf("required artifacts for obligation %s are missing or empty", targetOb.ID)
+		}
+		ind := IndIndependentProduce
+		if IndependenceRank(targetOb.MinIndependence) > IndependenceRank(ind) {
+			ind = targetOb.MinIndependence
+		}
+		ev := ExternalEvidence{
+			EvidenceID:       randomID("ev"),
+			GoalID:           goal.GoalID,
+			ObligationID:     targetOb.ID,
+			SnapshotID:       snap.SnapshotID,
+			ProducerKind:     ProducerHuman,
+			ProducerIdentity: approvedBy,
+			Independence:     ind,
+			ExecKind:         targetOb.ExecKind,
+			ExecIdentity:     "operator-approval/" + targetOb.ID,
+			ExitStatus:       ExitPassed,
+			Verdict:          VerdictPass,
+			Summary:          summary,
+			ObservedAt:       now,
+		}
+		ev.ContentHash = sha256HexStr(ev.GoalID + "|" + ev.ObligationID + "|" + ev.SnapshotID + "|" + ev.Summary)
+		evList = append(evList, ev)
+	}
+
+	err = st.WithImmediateTx(ctx, func(conn *sql.Conn) error {
+		var curState, curHash string
+		if qErr := conn.QueryRowContext(ctx,
+			`SELECT state, contract_hash FROM session_goals WHERE goal_id = ?`,
+			goal.GoalID,
+		).Scan(&curState, &curHash); qErr != nil {
+			return qErr
+		}
+		if curState != GoalStateLocked || curHash != goal.ContractHash {
+			return fmt.Errorf("goal %s changed concurrently (state=%s, contract_hash=%s)",
+				goal.GoalID, curState, shortHash(curHash))
+		}
+		for _, ev := range evList {
+			artsJSON, _ := json.Marshal(ev.Artifacts)
+			if _, iErr := conn.ExecContext(ctx, `
+				INSERT INTO goal_external_evidence (
+					evidence_id, goal_id, obligation_id, snapshot_id, producer_kind, producer_identity,
+					independence, exec_kind, exec_identity, exit_status, verdict, summary, artifacts_json,
+					content_hash, observed_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				ev.EvidenceID, ev.GoalID, ev.ObligationID, ev.SnapshotID, ev.ProducerKind, ev.ProducerIdentity,
+				ev.Independence, ev.ExecKind, ev.ExecIdentity, ev.ExitStatus, ev.Verdict, ev.Summary,
+				string(artsJSON), ev.ContentHash, fmtTS(ev.ObservedAt),
+			); iErr != nil {
+				return fmt.Errorf("insert batch approval evidence for %s: %w", ev.ObligationID, iErr)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return ApproveObligationResult{}, nil, err
+	}
+
+	run, err := ReevaluateFromLatestRun(ctx, st, goal.GoalID, snap.WorktreePath)
+	if err != nil {
+		return ApproveObligationResult{}, nil, err
+	}
+	return ApproveObligationResult{Evidence: evList[len(evList)-1], Run: run}, awaitingIDs, nil
 }
 
 // EvaluateDeliveryGate checks whether sessionID (or a locked goal on the same repo+branch) may deliver.
@@ -1085,9 +1325,11 @@ func evaluateSingleGoalDeliveryGate(
 		// Directory exists (e.g. non-git cwd or another repo); resolve goal's bound worktree in goal.RepoRoot.
 		targetSnap = findBoundWorktreeSnap(false)
 	} else if goal.RepoRoot != "" && canonicalRepoPath(targetSnap.WorktreePath) == canonicalRepoPath(goal.RepoRoot) {
-		// Non-delivery PreInvocation/Stop (or ExpectedSHA-bound merge from IDE main workspace):
-		// if the IDE passed the main repo root while the goal is bound to a linked worktree, inspect that linked worktree.
-		if !opts.AllowCrossSession || expectedSHA != "" {
+		// If the IDE passed the main repo root while the locked goal is bound to a linked worktree,
+		// inspect that linked worktree for: non-delivery PreInvocation/Stop, ExpectedSHA-bound merges,
+		// OR the same session delivering its own locked goal (preserving cross-session protection).
+		sameSession := strings.TrimSpace(opts.SessionID) != "" && strings.TrimSpace(opts.SessionID) == strings.TrimSpace(goal.SessionID)
+		if !opts.AllowCrossSession || expectedSHA != "" || sameSession {
 			if bound := findBoundWorktreeSnap(true); bound != nil {
 				targetSnap = bound
 			}

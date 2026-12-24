@@ -35,11 +35,12 @@ import (
 const (
 	emptyResponseJSON      = "{}"
 	debounceFileName       = ".coord_hook_state.json"
-	maxHookInputBytes      = 4 * 1024 * 1024
-	maxTranscriptTailBytes = 64 * 1024
-	gitResolveTimeout      = time.Second
-	subagentLookupTimeout  = 300 * time.Millisecond
-	maxSubagentParentHops  = 6
+	maxHookInputBytes           = 4 * 1024 * 1024
+	maxTranscriptTailBytes      = 64 * 1024
+	gitResolveTimeout           = time.Second
+	subagentLookupTimeout       = 300 * time.Millisecond
+	maxSubagentParentHops       = 6
+	maxStalledWarningIdleSecond = 2 * 3600 // 2 hours: suppress ancient dead-session warning spam
 )
 
 // ToolCallInput represents the tool invocation metadata passed to PreToolUse hooks.
@@ -117,7 +118,7 @@ var (
 	falseWaitSubjectRe = regexp.MustCompile(`(?i)(파이프라인|\bci\b|배포|빌드|테스트|알림|타이머|형제\s*세션|워커|task-|롤아웃|검증|완료|잡|\bmr\b|이미지|승격|promote|파이프|워크플로|pipeline|deploy|build|job|流水线|部署|构建|测试|パイプライン|デプロイ|ビルド|テスト)`)
 	falseWaitVerbRe    = regexp.MustCompile(`(?i)(기다리겠|대기하겠|기다립니다|대기합니다|대기\s*중|기다리는\s*중|후\s*확인하겠|알림을\s*기다|재개하겠|후\s*(?:[가-힣a-zA-Z0-9_\s]{0,20})?(?:확인(?:해|하고|하겠|합니다|할\s*예정)|재개|진행|머지|배포|이어갑니다|이어가겠)|(?:통과|완료|성공)\s*(?:즉시|시|되면|후)\s*(?:[가-힣a-zA-Z0-9_\s]{0,20})?(?:머지|배포|진행|이어|재개|확인)(?:합니다|하겠|할\s*예정)|(?:실행|진행|빌드|배포)\s*중(?:입니다|이며).*(?:확인|머지|배포|이어|재개)|(?:check|verify|resume|proceed|merge|deploy)\s+(?:again\s+)?(?:in|after)\s+\d+\s*(?:s|sec|seconds?|m|min|minutes?)|will\s+(?:check|verify|resume|merge|deploy)\s+(?:once|when|after)|will\s+wait|waiting\s+for|等待|稍等|完成后|待ちます|待機|待って)`)
 
-	humanWaitRe = regexp.MustCompile(`(?i)(승인(?:을|이|\s)*(?:기다|부탁|필요|후\s*진행)|답변(?:을|이|\s)*(?:기다|부탁)|알려\s*주|말씀해\s*주시면|지시를?\s*주시면|진행\s*시점|결정해|선택해|확인\s*부탁|할까요\?|어떨까요\?|please\s+confirm|let\s+me\s+know|awaiting\s+your|请确认|请问|ご確認ください|よろしいですか)`)
+	humanWaitRe = regexp.MustCompile(`(?i)(승인(?:을|이|\s)*(?:기다|부탁|필요|후(?:\s*진행)?)|답변(?:을|이|\s)*(?:기다|부탁)|알려\s*주|말씀해\s*주시면|지시를?\s*주시면|진행\s*시점|결정해|선택해|확인\s*부탁|별도\s*확인|확인\s*받고|확인\s*후\s*(?:진행|푸시|배포|머지)|컨펌|허락|할까요\?|어떨까요\?|please\s+confirm|let\s+me\s+know|awaiting\s+your|after\s+your\s+confirmation|before\s+pushing|once\s+you\s+confirm|awaiting\s+confirmation|请确认|请问|ご確認ください|よろしいですか)`)
 
 	passiveNoteRe      = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?(?:\*\*)?(?:메모|참고|노트|note|memo)(?:\*\*)?\s*:`)
 	completionClaimRe   = regexp.MustCompile(`(?i)(?:작업(?:을|이)?\s*(?:완료|마쳤|끝났)|모두\s*(?:완료|반영|수정)|구현\s*(?:완료|마쳤)|구현해\s*두었|수정\s*적용|수정해\s*두었|반영해\s*두었|적용해\s*두었|검증\s*완료|머지\s*준비\s*완료|라이브\s*증명\s*완료|완료되었습니다|반영했습니다|끝났습니다|\bQA\s*PASS\b|\ball\s+done\b|\bfinished\b|\bready\s+to\s+merge\b|\bready\s+for\s+(?:your\s+)?review\b|\btests\s+(?:are\s+green|passed)\b|\bupdated\s+the\s+code\b|\bcompleted\s+(?:all|the)\b|\bdone!)`)
@@ -401,8 +402,10 @@ func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]
 				var conflicts []string
 				var stalledParts []string
 				for _, sib := range siblings {
-					if stalled, reason, _ := reconcile.EvaluateSessionStalled(sib, now, stalledAfter); stalled {
-						stalledParts = append(stalledParts, fmt.Sprintf("%s(%s)", shortID(sib.SessionID), reason))
+					if stalled, reason, idleSeconds := reconcile.EvaluateSessionStalled(sib, now, stalledAfter); stalled {
+						if idleSeconds < maxStalledWarningIdleSecond {
+							stalledParts = append(stalledParts, fmt.Sprintf("%s(%s)", shortID(sib.SessionID), reason))
+						}
 						continue
 					}
 					if agreed, aErr := st.HasAgreedCoordination(in.ConversationID, sib.SessionID, canonRoot); aErr == nil && agreed {
@@ -510,6 +513,10 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 			return marshalDecision("deny", reason)
 		}
 		effSID := resolveRootSessionID(ctx, st, in.ConversationID)
+		targetPath := extractTargetPathArg(in.ToolCall.Args)
+		if blocked, reason := CheckFileWriteSecrets(targetPath, extractCandidateContentArg(in.ToolCall.Args)); blocked {
+			return marshalDecision("deny", reason)
+		}
 		// Optional global Goal Contract requirement (opt-in via COORD_REQUIRE_GOAL=1).
 		// Applies to both root sessions and their child subagents (resolved to root conversation ID).
 		if isGoalRequiredGlobally() {
@@ -519,7 +526,6 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 				}
 			}
 		}
-		targetPath := extractTargetPathArg(in.ToolCall.Args)
 		if targetPath == "" {
 			return marshalDecision("allow", "")
 		}
@@ -595,8 +601,24 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		if cmdLine == "" {
 			return marshalDecision("allow", "")
 		}
+		if blocked, reason := CheckCommandSecrets(cmdLine); blocked {
+			return marshalDecision("deny", reason)
+		}
 		cwd := pickCwd(in)
 		effSID := resolveRootSessionID(ctx, st, in.ConversationID)
+		if actions, ok := collectCommandGuardActionsAST(cmdLine, newShellEvalState(cwd), false, 0); ok {
+			for _, act := range actions {
+				if act.kind == "commit" {
+					tDir := strings.TrimSpace(act.targetDir)
+					if tDir == "" {
+						tDir = cwd
+					}
+					if blocked, reason := CheckGitDiffSecrets(ctx, tDir, true); blocked {
+						return marshalDecision("deny", reason)
+					}
+				}
+			}
+		}
 		if isHypervisorEnforced(ctx, st) {
 			var touched []string
 			if effSID != "" {
@@ -606,8 +628,9 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 			}
 			cls := hypervisor.ClassifyCommand(cmdLine, cwd, touched)
 			if cls.RiskTier >= hypervisor.TierIrreversibleRemote {
-				if consumeApprovedExecDecision(ctx, st, effSID, cls.CanonicalASTHash) {
-					// Single-use L3 approval consumed from Control Room Decision Queue; proceed to sibling git guard.
+				if consumeApprovedExecDecision(ctx, st, effSID, cls.CanonicalASTHash) ||
+					hasSessionPatternApproval(ctx, st, effSID, cmdLine) {
+					// Approved via 1-shot CanonicalASTHash or active 45m session_pattern decision; proceed to sibling git guard.
 				} else {
 					decID := enqueueExecApprovalDecision(ctx, st, effSID, cwd, cmdLine, cls)
 					decHint := ""
@@ -633,6 +656,11 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 				targets = []DeliveryTarget{{TargetDir: gateMatch.TargetDir, Action: gateMatch.Action}}
 			}
 			for _, dt := range targets {
+				if !dt.UnresolvedVar && strings.TrimSpace(dt.TargetDir) != "" {
+					if blocked, reason := CheckGitDiffSecrets(ctx, dt.TargetDir, false); blocked {
+						return marshalDecision("deny", reason)
+					}
+				}
 				opts := traceknot.DeliveryGateOptions{
 					SessionID:         effSID,
 					WorktreePath:      dt.TargetDir,
@@ -653,6 +681,30 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 				gate, gErr := traceknot.EvaluateDeliveryGateWithOptions(ctx, st, opts)
 				if gErr != nil {
 					return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] `%s` blocked (fail-closed gate evaluation error: %v).", dt.Action, gErr))
+				}
+				if !gate.HasLockedGoal && !isAutoGoalDisabled() && effSID != "" {
+					if sess, sErr := st.GetSession(effSID); sErr == nil && hasAnyCodeFile(sess.TouchedPaths) {
+						autoWT := dt.TargetDir
+						if dt.UnresolvedVar || strings.TrimSpace(autoWT) == "" {
+							autoWT = sess.WorktreePath
+							if strings.TrimSpace(autoWT) == "" {
+								autoWT = cwd
+							}
+						}
+						if _, _, aErr := traceknot.EnsureAutoGoal(ctx, st, traceknot.AutoGoalRequest{
+							SessionID:         effSID,
+							RepoRoot:          sess.RepoRoot,
+							WorktreePath:      autoWT,
+							Branch:            sess.Branch,
+							TouchedFiles:      sess.TouchedPaths,
+							UserPromptSummary: ExtractFirstUserPrompt(in.TranscriptPath),
+						}); aErr == nil {
+							gate, gErr = traceknot.EvaluateDeliveryGateWithOptions(ctx, st, opts)
+							if gErr != nil {
+								return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] `%s` blocked (fail-closed gate evaluation error: %v).", dt.Action, gErr))
+							}
+						}
+					}
 				}
 				if gate.HasLockedGoal && !gate.Allowed {
 					return marshalDecision("deny", formatDeliveryGateDenyReason("`"+dt.Action+"`", gate, true))
@@ -700,15 +752,37 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		}
 		sid := resolveRootSessionID(ctx, st, in.ConversationID)
 		sourceBranch, sha := extractMRToolArgs(toolName, in.ToolCall.Args)
-		gate, gErr := traceknot.EvaluateDeliveryGateWithOptions(ctx, st, traceknot.DeliveryGateOptions{
+		opts := traceknot.DeliveryGateOptions{
 			SessionID:         sid,
 			WorktreePath:      pickCwd(in),
 			SourceBranch:      sourceBranch,
 			ExpectedSHA:       sha,
 			AllowCrossSession: true,
-		})
+		}
+		gate, gErr := traceknot.EvaluateDeliveryGateWithOptions(ctx, st, opts)
 		if gErr != nil {
 			return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] MR/merge action blocked (fail-closed gate evaluation error: %v).", gErr))
+		}
+		if !gate.HasLockedGoal && !isAutoGoalDisabled() && sid != "" {
+			if sess, sErr := st.GetSession(sid); sErr == nil && hasAnyCodeFile(sess.TouchedPaths) {
+				autoWT := pickCwd(in)
+				if strings.TrimSpace(autoWT) == "" {
+					autoWT = sess.WorktreePath
+				}
+				if _, _, aErr := traceknot.EnsureAutoGoal(ctx, st, traceknot.AutoGoalRequest{
+					SessionID:         sid,
+					RepoRoot:          sess.RepoRoot,
+					WorktreePath:      autoWT,
+					Branch:            sess.Branch,
+					TouchedFiles:      sess.TouchedPaths,
+					UserPromptSummary: ExtractFirstUserPrompt(in.TranscriptPath),
+				}); aErr == nil {
+					gate, gErr = traceknot.EvaluateDeliveryGateWithOptions(ctx, st, opts)
+					if gErr != nil {
+						return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] MR/merge action blocked (fail-closed gate evaluation error: %v).", gErr))
+					}
+				}
+			}
 		}
 		if gate.HasLockedGoal && !gate.Allowed {
 			return marshalDecision("deny", formatDeliveryGateDenyReason("MR/merge action", gate, false))
@@ -740,7 +814,21 @@ func HandlePostToolUse(ctx context.Context, st *store.Store, in HookInput) ([]by
 			if ok && rp != "" {
 				relPath = rp
 				touchedFiles = []string{rp}
-				_ = st.RecordTouchedPath(sessionID, repoRoot, wtPath, branch, headSHA, behindMain, rp)
+				if rErr := st.RecordTouchedPath(sessionID, repoRoot, wtPath, branch, headSHA, behindMain, rp); rErr == nil && !isAutoGoalDisabled() {
+					if sess, sErr := st.GetSession(sessionID); sErr == nil && ShouldTriggerAutoGoalOnEdit(sess.TouchedPaths) {
+						if g, created, aErr := traceknot.EnsureAutoGoal(ctx, st, traceknot.AutoGoalRequest{
+							SessionID:         sessionID,
+							RepoRoot:          repoRoot,
+							WorktreePath:      wtPath,
+							Branch:            branch,
+							TouchedFiles:      sess.TouchedPaths,
+							UserPromptSummary: ExtractFirstUserPrompt(in.TranscriptPath),
+						}); aErr == nil && created {
+							_, _ = daemon.EnqueueInjection(ctx, st, sessionID, "auto-goal", "normal",
+								fmt.Sprintf("Auto-locked default Goal %s (%d obligations) based on edited files. Add feature-specific criteria via coord_goal_add_obligation if needed, and run coord_goal_verify before push/MR.", g.GoalID, len(g.Obligations)))
+						}
+					}
+				}
 			}
 		}
 	}
@@ -875,6 +963,20 @@ func isReadOnlyCoordTool(name string) bool {
 func isGoalRequiredGlobally() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv("COORD_REQUIRE_GOAL")))
 	return v == "1" || v == "true" || v == "strict"
+}
+
+func isAutoGoalDisabled() bool {
+	v := strings.TrimSpace(os.Getenv("COORD_DISABLE_AUTO_GOAL"))
+	return strings.EqualFold(v, "1") || strings.EqualFold(v, "true")
+}
+
+func hasAnyCodeFile(paths []string) bool {
+	for _, p := range paths {
+		if IsCodeFilePath(p) {
+			return true
+		}
+	}
+	return false
 }
 
 func isOperatorOnlyCoordAppTool(name string) bool {
@@ -1014,6 +1116,7 @@ func consumeApprovedExecDecision(ctx context.Context, st *store.Store, sessionID
 		  AND status = 'approved'
 		  AND session_id = ?
 		  AND diff_tree_hash = ?
+		  AND COALESCE(json_extract(evidence_json, '$.scope'), '') != 'session_pattern'
 		  AND resolved_at != ''
 		  AND resolved_at >= ?
 		ORDER BY resolved_at DESC
@@ -1030,6 +1133,18 @@ func consumeApprovedExecDecision(ctx context.Context, st *store.Store, sessionID
 	}
 	n, err := res.RowsAffected()
 	return err == nil && n == 1
+}
+
+func hasSessionPatternApproval(ctx context.Context, st *store.Store, sessionID, cmdLine string) bool {
+	if st == nil || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(cmdLine) == "" {
+		return false
+	}
+	pol, err := policy.New(st, policy.Config{})
+	if err != nil {
+		return false
+	}
+	ok, _, err := pol.HasSessionPatternApproval(ctx, sessionID, cmdLine)
+	return err == nil && ok
 }
 
 func enqueueExecApprovalDecision(ctx context.Context, st *store.Store, sessionID, cwd, cmdLine string, cls hypervisor.Classification) string {
@@ -1053,13 +1168,17 @@ func enqueueExecApprovalDecision(ctx context.Context, st *store.Store, sessionID
 	if title == "" {
 		title = "Tier 3 command approval"
 	}
-	ev, _ := json.Marshal(map[string]any{
+	evMap := map[string]any{
 		"command":   truncateStr(cmdLine, 1024),
 		"cwd":       cwd,
 		"flags":     cls.Flags,
 		"ast_hash":  cls.CanonicalASTHash,
 		"risk_tier": cls.RiskTier,
-	})
+	}
+	if pat := policy.ExtractCommandPattern(cmdLine); pat != "" {
+		evMap["pattern"] = pat
+	}
+	ev, _ := json.Marshal(evMap)
 	card, _, err := pol.UpsertOrRefreshDecision(ctx, model.DecisionCard{
 		Kind:         "L3_MUTATION_APPROVAL",
 		Tier:         "L3",
@@ -1366,8 +1485,8 @@ func HandleStop(st *store.Store, in HookInput) ([]byte, error) {
 					triggers = append(triggers, fmt.Sprintf("잠긴 Goal Contract(%s) 오퍼레이터 승인 대기(AWAITING_APPROVAL; %d/%d PASS; pending=%s; transcript unavailable)",
 						gate.GoalID, gate.PassedCount, gate.MandatoryCount, awaitingIDs))
 				} else {
-					triggers = append(triggers, fmt.Sprintf("잠긴 Goal Contract(%s) 미달성(%s; unmet=%s; transcript unavailable)",
-						gate.GoalID, gate.QAVerdict, strings.Join(gate.UnmetIDs, ",")))
+					triggers = append(triggers, fmt.Sprintf("잠긴 Goal Contract(%s) 미달성(%s; %s; transcript unavailable)",
+						gate.GoalID, gate.QAVerdict, formatUnmetGoalDetail(gate)))
 				}
 			} else {
 				claimedDone := isCompletionClaim(lastText)
@@ -1382,8 +1501,8 @@ func HandleStop(st *store.Store, in HookInput) ([]byte, error) {
 						triggers = append(triggers, fmt.Sprintf("잠긴 Goal Contract(%s) 오퍼레이터 승인 대기(AWAITING_APPROVAL; %d/%d PASS; pending=%s)",
 							gate.GoalID, gate.PassedCount, gate.MandatoryCount, awaitingIDs))
 					} else {
-						triggers = append(triggers, fmt.Sprintf("잠긴 Goal Contract(%s) 미달성(%s; unmet=%s)",
-							gate.GoalID, gate.QAVerdict, strings.Join(gate.UnmetIDs, ",")))
+						triggers = append(triggers, fmt.Sprintf("잠긴 Goal Contract(%s) 미달성(%s; %s)",
+							gate.GoalID, gate.QAVerdict, formatUnmetGoalDetail(gate)))
 					}
 				}
 			}
@@ -1767,6 +1886,16 @@ func isCompletionClaim(text string) bool {
 	// Strip code blocks only (keep quoted text so quoting a completion claim cannot bypass the gate).
 	cleaned := stripCodeSpans(text)
 	return completionClaimRe.MatchString(cleaned)
+}
+
+func formatUnmetGoalDetail(gate traceknot.DeliveryGateResult) string {
+	if len(gate.UnmetIDs) > 0 {
+		return "unmet=" + strings.Join(gate.UnmetIDs, ",")
+	}
+	if r := strings.TrimSpace(gate.Reason); r != "" {
+		return r
+	}
+	return "unmet="
 }
 
 func formatDeliveryGateDenyReason(actionLabel string, gate traceknot.DeliveryGateResult, cleanSnapshotHint bool) string {

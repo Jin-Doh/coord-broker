@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -82,6 +83,7 @@ type analyzer struct {
 	tier         RiskTier
 	locality     string
 	aborted      bool
+	privileged   bool
 }
 
 func newAnalyzer(cwd string, touched []string, deadline time.Time) *analyzer {
@@ -249,17 +251,28 @@ func (a *analyzer) parseAndWalk(src string, depth int) {
 		a.canonical = append(a.canonical, printMinified(file))
 	}
 
+	a.walkFile(file, depth)
+}
+
+func (a *analyzer) walkFile(file *syntax.File, depth int) {
 	syntax.Walk(file, func(n syntax.Node) bool {
 		if a.checkDeadline() || n == nil {
 			return false
 		}
 		switch node := n.(type) {
 		case *syntax.CmdSubst:
-			a.addFlag(FlagOpaqueBypass)
-			a.addIrrev("command_substitution")
-			a.raiseTier(TierIrreversibleRemote)
-			a.setLocality(LocalityOpaque)
-			return true
+			if depth+1 > maxUnwrapDepth {
+				a.addFlag(FlagOpaqueBypass)
+				a.addIrrev("max_unwrap_depth_exceeded")
+				a.raiseTier(TierIrreversibleRemote)
+				a.setLocality(LocalityOpaque)
+				return false
+			}
+			if len(node.Stmts) == 0 {
+				return false
+			}
+			a.walkFile(&syntax.File{Stmts: node.Stmts}, depth+1)
+			return false
 		case *syntax.ProcSubst:
 			a.addFlag(FlagOpaqueBypass)
 			a.addIrrev("process_substitution")
@@ -438,6 +451,11 @@ func (a *analyzer) classifyArgs(args []string, rawWords []*syntax.Word, depth in
 		if i < len(rest) {
 			if base == "sudo" || base == "doas" {
 				a.raiseTier(TierLocalDestructiveReversible)
+				prev := a.privileged
+				a.privileged = true
+				a.classifyArgs(rest[i:], sliceWords(rawRest, i), depth+1)
+				a.privileged = prev
+				return
 			}
 			a.classifyArgs(rest[i:], sliceWords(rawRest, i), depth+1)
 		}
@@ -567,10 +585,14 @@ func (a *analyzer) classifyArgs(args []string, rawWords []*syntax.Word, depth in
 		}
 	case "docker", "podman":
 		if len(rest) >= 1 && rest[0] == "exec" {
-			a.addFlag(FlagRemoteHost)
-			a.setLocality(LocalityRemote)
-			a.raiseTier(TierIrreversibleRemote)
-			a.addIrrev(base + "_exec")
+			if hasFlag(rest, "--privileged") {
+				a.addFlag(FlagRemoteHost)
+				a.setLocality(LocalityRemote)
+				a.raiseTier(TierIrreversibleRemote)
+				a.addIrrev(base + "_exec_privileged")
+			} else {
+				a.raiseTier(TierLocalDestructiveReversible)
+			}
 			if ctr, inner := splitContainerExec(rest[1:]); ctr != "" {
 				a.remoteHosts[base+":"+ctr] = struct{}{}
 				if len(inner) > 0 {
@@ -625,7 +647,12 @@ func (a *analyzer) classifyArgs(args []string, rawWords []*syntax.Word, depth in
 	a.classifyLeafCommand(base, rest)
 }
 
-var dangerousSinkRE = regexp.MustCompile(`(?i)(subprocess|os\.system|os\.popen|os\.remove|os\.unlink|shutil\.rmtree|urllib|http\.client|requests\.|socket\.|child_process|fs\.rm|fs\.unlink|fetch\(|exec\(|eval\(|system\(|open\([^)]*['"][wa])`)
+var (
+	interpreterDestructiveRE = regexp.MustCompile(`(?i)(subprocess|os\.system|os\.popen|os\.remove|os\.unlink|shutil\.rmtree|child_process|fs\.rm|fs\.unlink|exec\(|eval\(|system\()`)
+	interpreterNetworkRE     = regexp.MustCompile(`(?i)(urllib|http\.client|requests\.|socket\.|fetch\()`)
+	interpreterWriteRE       = regexp.MustCompile(`(?i)open\([^)]*['"][wa]`)
+	embeddedURLRE            = regexp.MustCompile(`(?i)https?://[^\s'"\)\],;]+`)
+)
 
 func (a *analyzer) inspectInterpreter(base string, rest []string, rawRest []*syntax.Word) {
 	flag := "-c"
@@ -656,13 +683,28 @@ func (a *analyzer) inspectInterpreter(base string, rest []string, rawRest []*syn
 			}
 			a.unwrapped = append(a.unwrapped, base+" "+flag+" "+code)
 			a.addFlag(FlagInterpreterSink)
-			if dangerousSinkRE.MatchString(code) {
+			if interpreterDestructiveRE.MatchString(code) {
 				a.addIrrev(base + "_sink")
 				a.raiseTier(TierIrreversibleRemote)
 				a.setLocality(LocalityOpaque)
-			} else {
-				a.raiseTier(TierLocalReversible)
+				return
 			}
+			if interpreterNetworkRE.MatchString(code) {
+				urls := embeddedURLRE.FindAllString(code, -1)
+				if len(urls) > 0 && allURLsLoopback(urls) {
+					a.raiseTier(TierLocalReversible)
+				} else {
+					a.addIrrev(base + "_sink")
+					a.raiseTier(TierIrreversibleRemote)
+					a.setLocality(LocalityOpaque)
+				}
+				return
+			}
+			if interpreterWriteRE.MatchString(code) {
+				a.raiseTier(TierLocalDestructiveReversible)
+				return
+			}
+			a.raiseTier(TierLocalReversible)
 			return
 		}
 		if !strings.HasPrefix(rest[i], "-") {
@@ -898,8 +940,8 @@ func (a *analyzer) classifyLeafCommand(base string, rest []string) {
 			a.addFlag(FlagRemoteHost)
 			a.setLocality(LocalityRemote)
 			if isSafeOriginFeatureBranchPush(rest[:subIdx], subRest) {
-				// Non-force, non-delete push of an explicit non-main feature branch to `origin`
-				// is reversible on a review branch (Tier 2) so autonomous bots can open MRs for human review.
+				// Non-bare-force, non-delete push (including --force-with-lease) of an explicit
+				// non-protected feature branch to `origin` is reversible on a review branch (Tier 2).
 				a.raiseTier(TierLocalDestructiveReversible)
 				return
 			}
@@ -938,8 +980,17 @@ func (a *analyzer) classifyLeafCommand(base string, rest []string) {
 		a.checkPathArgsOutside(rest)
 		return
 
+	case "kill", "killall", "pkill":
+		if a.privileged || targetsCriticalPID(base, rest) {
+			a.raiseTier(TierIrreversibleRemote)
+			a.addIrrev(base)
+			return
+		}
+		a.raiseTier(TierLocalDestructiveReversible)
+		return
+
 	// Tier 3: Irreversible / remote / system
-	case "dd", "mkfs", "fdisk", "shutdown", "reboot", "halt", "kill", "killall", "pkill",
+	case "dd", "mkfs", "fdisk", "shutdown", "reboot", "halt",
 		"terraform", "helm", "gcloud", "aws", "oci", "scp", "rsync":
 		a.raiseTier(TierIrreversibleRemote)
 		a.addIrrev(base)
@@ -961,12 +1012,24 @@ func (a *analyzer) classifyLeafCommand(base string, rest []string) {
 		a.addIrrev("kubectl_" + firstOrEmpty(rest))
 		return
 	case "docker", "podman":
-		if len(rest) > 0 && (rest[0] == "ps" || rest[0] == "images" || rest[0] == "logs" || rest[0] == "inspect") {
+		sub := firstOrEmpty(rest)
+		switch sub {
+		case "ps", "images", "logs", "inspect", "version", "info":
+			return
+		case "build", "run", "start", "stop", "restart", "rm", "rmi",
+			"compose", "exec", "cp", "network", "volume", "pull", "create", "tag":
+			if hasFlag(rest, "--privileged") {
+				a.raiseTier(TierIrreversibleRemote)
+				a.addIrrev(base + "_privileged")
+				return
+			}
+			a.raiseTier(TierLocalDestructiveReversible)
+			return
+		default:
+			a.raiseTier(TierIrreversibleRemote)
+			a.addIrrev(base + "_" + sub)
 			return
 		}
-		a.raiseTier(TierIrreversibleRemote)
-		a.addIrrev(base + "_" + firstOrEmpty(rest))
-		return
 	case "curl", "wget":
 		upper := strings.ToUpper(joined)
 		if strings.Contains(upper, "POST") || strings.Contains(upper, "PUT") ||
@@ -976,6 +1039,10 @@ func (a *analyzer) classifyLeafCommand(base string, rest []string) {
 			hasFlag(rest, "-T") || hasFlag(rest, "--upload-file") ||
 			strings.Contains(joined, "--data-") || strings.Contains(joined, "--data=") ||
 			strings.Contains(joined, "--form=") || strings.Contains(joined, "--upload-file=") {
+			if allHTTPTargetsLoopback(base, rest) {
+				a.raiseTier(TierLocalReversible)
+				return
+			}
 			a.addFlag(FlagRemoteHost)
 			a.setLocality(LocalityRemote)
 			a.raiseTier(TierIrreversibleRemote)
@@ -1069,6 +1136,9 @@ func (a *analyzer) isOutsideCwd(p string) bool {
 	if a.cwdReal == "" || p == "" {
 		return false
 	}
+	if isSafeScratchPath(p) {
+		return false
+	}
 	if strings.HasPrefix(p, "~") {
 		return true
 	}
@@ -1083,6 +1153,9 @@ func (a *analyzer) isOutsideCwd(p string) bool {
 	} else if rDir, dErr := filepath.EvalSymlinks(filepath.Dir(candidate)); dErr == nil {
 		candidate = filepath.Join(rDir, filepath.Base(candidate))
 	}
+	if isSafeScratchCandidate(candidate) {
+		return false
+	}
 	if candidate == a.cwdReal {
 		return false
 	}
@@ -1092,6 +1165,150 @@ func (a *analyzer) isOutsideCwd(p string) bool {
 		root += sep
 	}
 	return !strings.HasPrefix(candidate, root)
+}
+
+func isSafeScratchPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	expanded := p
+	if strings.HasPrefix(expanded, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return false
+		}
+		expanded = filepath.Join(home, strings.TrimPrefix(expanded, "~/"))
+	} else if !filepath.IsAbs(expanded) {
+		return false
+	}
+	cleaned := filepath.Clean(expanded)
+	if r, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = r
+	} else if rDir, dErr := filepath.EvalSymlinks(filepath.Dir(cleaned)); dErr == nil {
+		cleaned = filepath.Join(rDir, filepath.Base(cleaned))
+	}
+	return isSafeScratchCandidate(cleaned)
+}
+
+func isSafeScratchCandidate(cleaned string) bool {
+	roots := []string{"/tmp", "/private/tmp"}
+	if tmp := os.TempDir(); tmp != "" {
+		roots = append(roots, filepath.Clean(tmp))
+		if r, err := filepath.EvalSymlinks(tmp); err == nil {
+			roots = append(roots, r)
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		brain := filepath.Join(home, ".gemini", "antigravity", "brain")
+		roots = append(roots, brain)
+		if r, rErr := filepath.EvalSymlinks(brain); rErr == nil {
+			roots = append(roots, r)
+		}
+	}
+	sep := string(filepath.Separator)
+	for _, root := range roots {
+		if root == "" || root == sep {
+			continue
+		}
+		if cleaned == root || strings.HasPrefix(cleaned, strings.TrimSuffix(root, sep)+sep) {
+			return true
+		}
+	}
+	return false
+}
+
+func targetsCriticalPID(base string, rest []string) bool {
+	if base != "kill" {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		tok := rest[i]
+		if tok == "-s" || tok == "--signal" {
+			i++
+			continue
+		}
+		if tok == "1" || tok == "0" || tok == "-1" {
+			return true
+		}
+	}
+	return false
+}
+
+func allHTTPTargetsLoopback(base string, rest []string) bool {
+	var targets []string
+	valueFlags := map[string]bool{
+		"-X": true, "--request": true,
+		"-H": true, "--header": true,
+		"-d": true, "--data": true, "--data-raw": true, "--data-binary": true,
+		"--data-urlencode": true, "--data-ascii": true, "--json": true,
+		"-F": true, "--form": true, "--form-string": true,
+		"-o": true, "--output": true, "-P": true, "--directory-prefix": true,
+		"-u": true, "--user": true,
+		"-A": true, "--user-agent": true,
+		"-e": true, "--referer": true,
+		"-b": true, "--cookie": true, "-c": true, "--cookie-jar": true,
+		"-T": true, "--upload-file": true,
+		"-m": true, "--max-time": true, "--connect-timeout": true,
+		"-w": true, "--write-out": true,
+		"--resolve": true, "--connect-to": true,
+	}
+	if base == "wget" {
+		valueFlags["-O"] = true
+		valueFlags["--output-document"] = true
+		valueFlags["--post-data"] = true
+		valueFlags["--post-file"] = true
+		valueFlags["--body-data"] = true
+		valueFlags["--body-file"] = true
+		valueFlags["--method"] = true
+	}
+	for i := 0; i < len(rest); i++ {
+		tok := rest[i]
+		if tok == "--" {
+			targets = append(targets, rest[i+1:]...)
+			break
+		}
+		if tok == "--url" && i+1 < len(rest) {
+			targets = append(targets, rest[i+1])
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "--url=") {
+			targets = append(targets, strings.TrimPrefix(tok, "--url="))
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			if valueFlags[tok] {
+				i++
+			}
+			continue
+		}
+		targets = append(targets, tok)
+	}
+	return len(targets) > 0 && allURLsLoopback(targets)
+}
+
+func allURLsLoopback(rawURLs []string) bool {
+	if len(rawURLs) == 0 {
+		return false
+	}
+	for _, raw := range rawURLs {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil {
+			return false
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return false
+		}
+		host := strings.ToLower(u.Hostname())
+		if host == "" {
+			return false
+		}
+		if host != "localhost" && !strings.HasSuffix(host, ".localhost") && host != "127.0.0.1" && host != "::1" {
+			return false
+		}
+	}
+	return true
 }
 
 func staticWord(w *syntax.Word) (string, bool) {
@@ -1322,10 +1539,13 @@ func isSafeOriginFeatureBranchPush(globalOpts, args []string) bool {
 		}
 		if strings.HasPrefix(arg, "-") {
 			switch arg {
-			case "-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--porcelain":
+			case "-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--porcelain", "--force-with-lease":
 				continue
 			default:
-				// Any other flag (-f, --force, --force-with-lease, --delete, -d, --all, --mirror, --tags, --prune, --no-verify, -o, --push-option, --receive-pack, --) fails closed to Tier 3.
+				if strings.HasPrefix(arg, "--force-with-lease=") {
+					continue
+				}
+				// Any other flag (-f, --force, --delete, -d, --all, --mirror, --tags, --prune, --no-verify, -o, --push-option, --receive-pack, --) fails closed to Tier 3.
 				return false
 			}
 		}

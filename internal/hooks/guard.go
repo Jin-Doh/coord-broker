@@ -3,6 +3,7 @@ package hooks
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -61,21 +62,72 @@ var (
 
 	tier0ExactPaths = []string{
 		"AGENTS.md",
-		"core/.golangci.yml",
 		".gitlab-ci.yml",
-		"quality-ratchet.json",
+		".coord-policy.json",
 	}
 	tier0DirPrefixes = []string{
 		".github/workflows",
-		"core/internal/auth",
-		"core/db/migrations",
+		"db/migrations",
+		"migrations",
 	}
 	serialMergeTrainPrefixes = []string{
-		"core/db/migrations",
-		"contracts/openapi.json",
+		"db/migrations",
+		"migrations",
 		"deploy",
 	}
 )
+
+// RepoPolicyConfig defines optional per-repository policy overrides loaded from <repoRoot>/.coord-policy.json.
+type RepoPolicyConfig struct {
+	Tier0ExactPaths          []string `json:"tier0_exact_paths,omitempty"`
+	Tier0DirPrefixes         []string `json:"tier0_dir_prefixes,omitempty"`
+	SerialMergeTrainPrefixes []string `json:"serial_merge_train_prefixes,omitempty"`
+	ProtectedPaths           []string `json:"protected_paths,omitempty"`
+}
+
+func mergeNormalizedPaths(base []string, extra []string) []string {
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, raw := range list {
+			norm := normalizeClaimPath(raw)
+			if norm == "" {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+func loadRepoPolicyConfig(repoRoot string) RepoPolicyConfig {
+	cfg := RepoPolicyConfig{
+		Tier0ExactPaths:          append([]string(nil), tier0ExactPaths...),
+		Tier0DirPrefixes:         append([]string(nil), tier0DirPrefixes...),
+		SerialMergeTrainPrefixes: append([]string(nil), serialMergeTrainPrefixes...),
+	}
+	root := strings.TrimSpace(repoRoot)
+	if root == "" {
+		return cfg
+	}
+	data, err := os.ReadFile(filepath.Join(root, ".coord-policy.json"))
+	if err != nil || len(bytes.TrimSpace(data)) == 0 {
+		return cfg
+	}
+	var custom RepoPolicyConfig
+	if err := json.Unmarshal(data, &custom); err != nil {
+		return cfg
+	}
+	cfg.Tier0ExactPaths = mergeNormalizedPaths(cfg.Tier0ExactPaths, custom.Tier0ExactPaths)
+	cfg.Tier0DirPrefixes = mergeNormalizedPaths(cfg.Tier0DirPrefixes, custom.Tier0DirPrefixes)
+	cfg.SerialMergeTrainPrefixes = mergeNormalizedPaths(cfg.SerialMergeTrainPrefixes, custom.SerialMergeTrainPrefixes)
+	cfg.ProtectedPaths = mergeNormalizedPaths(nil, custom.ProtectedPaths)
+	return cfg
+}
 
 func isSwarmBotEnv() bool {
 	return os.Getenv("COORD_SWARM_BOT") == "1"
@@ -89,22 +141,26 @@ func isPathOrUnder(normPath, prefix string) bool {
 	return normPath == prefix || strings.HasPrefix(normPath, prefix+"/")
 }
 
-func isTier0Path(relPath string) bool {
+func isTier0PathWithConfig(relPath string, cfg RepoPolicyConfig) bool {
 	norm := normalizeClaimPath(relPath)
 	if norm == "" {
 		return false
 	}
-	for _, exact := range tier0ExactPaths {
+	for _, exact := range cfg.Tier0ExactPaths {
 		if norm == exact {
 			return true
 		}
 	}
-	for _, prefix := range tier0DirPrefixes {
+	for _, prefix := range cfg.Tier0DirPrefixes {
 		if isPathOrUnder(norm, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+func isTier0Path(relPath string) bool {
+	return isTier0PathWithConfig(relPath, loadRepoPolicyConfig(""))
 }
 
 func isGoldenReplayPath(relPath string) bool {
@@ -127,9 +183,14 @@ func configuredProtectedPaths() []string {
 }
 
 func checkPolicyPaths(files []string) []GuardConflict {
+	return checkPolicyPathsForRepo("", files)
+}
+
+func checkPolicyPathsForRepo(repoRoot string, files []string) []GuardConflict {
 	swarmBot := isSwarmBotEnv()
 	makerRole := isMakerRoleEnv()
-	protected := configuredProtectedPaths()
+	cfg := loadRepoPolicyConfig(repoRoot)
+	protected := mergeNormalizedPaths(configuredProtectedPaths(), cfg.ProtectedPaths)
 	if !swarmBot && !makerRole && len(protected) == 0 {
 		return nil
 	}
@@ -139,7 +200,7 @@ func checkPolicyPaths(files []string) []GuardConflict {
 		if norm == "" {
 			continue
 		}
-		if swarmBot && isTier0Path(norm) {
+		if swarmBot && isTier0PathWithConfig(norm, cfg) {
 			blocked = append(blocked, GuardConflict{
 				OtherSessionID: "tier0-constitution",
 				Branch:         "policy",
@@ -177,6 +238,11 @@ func checkPolicyPaths(files []string) []GuardConflict {
 }
 
 func matchingSerialTrainPrefixes(files []string) []string {
+	return matchingSerialTrainPrefixesForRepo("", files)
+}
+
+func matchingSerialTrainPrefixesForRepo(repoRoot string, files []string) []string {
+	cfg := loadRepoPolicyConfig(repoRoot)
 	seen := make(map[string]struct{})
 	var out []string
 	for _, f := range files {
@@ -184,7 +250,7 @@ func matchingSerialTrainPrefixes(files []string) []string {
 		if norm == "" {
 			continue
 		}
-		for _, prefix := range serialMergeTrainPrefixes {
+		for _, prefix := range cfg.SerialMergeTrainPrefixes {
 			if isPathOrUnder(norm, prefix) {
 				if _, dup := seen[prefix]; !dup {
 					seen[prefix] = struct{}{}
@@ -198,10 +264,14 @@ func matchingSerialTrainPrefixes(files []string) []string {
 }
 
 func hasSerialTrainOverlap(myPrefixes []string, sibPaths []string) []string {
+	return hasSerialTrainOverlapForRepo("", myPrefixes, sibPaths)
+}
+
+func hasSerialTrainOverlapForRepo(repoRoot string, myPrefixes []string, sibPaths []string) []string {
 	if len(myPrefixes) == 0 || len(sibPaths) == 0 {
 		return nil
 	}
-	sibPrefixes := matchingSerialTrainPrefixes(sibPaths)
+	sibPrefixes := matchingSerialTrainPrefixesForRepo(repoRoot, sibPaths)
 	if len(sibPrefixes) == 0 {
 		return nil
 	}
@@ -216,6 +286,39 @@ func hasSerialTrainOverlap(myPrefixes []string, sibPaths []string) []string {
 		}
 	}
 	return overlap
+}
+
+// findNonBroadClaimOverlaps returns exact-file (or claim-under-target) overlaps between
+// target files and a sibling's ClaimedPaths, intentionally skipping pure broad directory
+// claims (where sibClaim is a strict ancestor prefix of file) so siblings claiming a broad
+// directory like "web/src" do not hard-block unrelated files unless they actually touched
+// or modified the specific file.
+func findNonBroadClaimOverlaps(files []string, sibClaims []string) []string {
+	if len(files) == 0 || len(sibClaims) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, f := range files {
+		nf := normalizeClaimPath(f)
+		if nf == "" {
+			continue
+		}
+		for _, c := range sibClaims {
+			nc := normalizeClaimPath(c)
+			if nc == "" {
+				continue
+			}
+			if nf == nc || strings.HasPrefix(nc, nf+"/") {
+				if _, dup := seen[nf]; !dup {
+					seen[nf] = struct{}{}
+					out = append(out, nf)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func canonicalWT(p string) string {
@@ -1402,8 +1505,42 @@ func textReferencesBrokerDB(s, envDB string) bool {
 }
 
 var (
-	sqliteDangerousSQLRe = regexp.MustCompile(`(?i)\b(attach|insert|update|delete|drop|alter|replace|create|vacuum|reindex|pragma)\b`)
-	sqliteDotCmdRe       = regexp.MustCompile(`(?im)(?:^|[;\n\r])\s*\.[a-z]+`)
+	sqliteDangerousSQLRe     = regexp.MustCompile(`(?i)\b(attach|detach|analyze|insert|update|delete|drop|alter|replace|create|vacuum|reindex|pragma|load_extension)\b`)
+	sqliteDotCmdRe           = regexp.MustCompile(`(?im)(?:^|[;\n\r])\s*(\.[a-z]+)`)
+	sqliteReadOnlySQLStartRe = regexp.MustCompile(`(?is)^(?:\s*(?:--[^\n]*\n|/\*.*?\*/))*\s*(?:select|explain|with|values)\b`)
+
+	safeSQLiteReadOnlyDotCmds = map[string]bool{
+		".tables":     true,
+		".schema":     true,
+		".indexes":    true,
+		".databases":  true,
+		".dbinfo":     true,
+		".fullschema": true,
+		".dump":       true,
+		".mode":       true,
+		".headers":    true,
+		".header":     true,
+		".width":      true,
+		".separator":  true,
+		".nullvalue":  true,
+		".show":       true,
+		".version":    true,
+		".stats":      true,
+		".timer":      true,
+		".eqp":        true,
+		".explain":    true,
+	}
+
+	sqliteFlagsWithValue = map[string]bool{
+		"-separator": true,
+		"-newline":   true,
+		"-nullvalue": true,
+		"-vfs":       true,
+		"-nonce":     true,
+		"-lookaside": true,
+		"-maxsize":   true,
+		"-pagesize":  true,
+	}
 )
 
 func sqliteHasDangerousSQLOrDotCmd(s string) bool {
@@ -1411,10 +1548,27 @@ func sqliteHasDangerousSQLOrDotCmd(s string) bool {
 	if t == "" {
 		return false
 	}
-	if sqliteDotCmdRe.MatchString(t) {
-		return true
+	for _, m := range sqliteDotCmdRe.FindAllStringSubmatch(t, -1) {
+		if len(m) >= 2 && !safeSQLiteReadOnlyDotCmds[strings.ToLower(m[1])] {
+			return true
+		}
 	}
 	return sqliteDangerousSQLRe.MatchString(t)
+}
+
+func isSafeReadOnlySQLiteQueryArg(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" || sqliteHasDangerousSQLOrDotCmd(t) {
+		return false
+	}
+	if sqliteReadOnlySQLStartRe.MatchString(t) {
+		return true
+	}
+	if strings.HasPrefix(t, ".") {
+		m := sqliteDotCmdRe.FindStringSubmatch(t)
+		return len(m) >= 2 && safeSQLiteReadOnlyDotCmds[strings.ToLower(m[1])]
+	}
+	return false
 }
 
 func sqliteArgsTargetBrokerDB(args, rawArgs []string, st *shellEvalState, envDB string) bool {
@@ -1449,31 +1603,53 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 		allDBURIsReadOnly := true
 		hasUnsafeFlag := false
 		hasDangerousArg := false
+		afterDD := false
+		seenDBArg := false
+		hasExplicitReadOnlyQuery := false
+		allQueryArgsReadOnly := true
 		for i := 0; i < len(args); i++ {
 			a := args[i]
 			raw := rawAt(i)
 			al := strings.ToLower(strings.TrimSpace(a))
-			if al == "-readonly" || al == "--readonly" {
-				readOnlyFlag = true
+			if !afterDD && a == "--" {
+				afterDD = true
 				continue
 			}
-			if al == "-init" || al == "--init" || al == "-cmd" || al == "--cmd" {
-				hasUnsafeFlag = true
-				if i+1 < len(args) {
-					nextRaw := rawAt(i + 1)
-					if isBrokerDBTarget(nextRaw, args[i+1], st) || textReferencesBrokerDB(nextRaw, envDB) || textReferencesBrokerDB(args[i+1], envDB) {
+			if !afterDD && strings.HasPrefix(a, "-") {
+				if al == "-readonly" || al == "--readonly" {
+					readOnlyFlag = true
+					continue
+				}
+				if al == "-init" || al == "--init" || al == "-cmd" || al == "--cmd" {
+					hasUnsafeFlag = true
+					if i+1 < len(args) {
+						nextRaw := rawAt(i + 1)
+						if isBrokerDBTarget(nextRaw, args[i+1], st) || textReferencesBrokerDB(nextRaw, envDB) || textReferencesBrokerDB(args[i+1], envDB) {
+							targetsDB = true
+						}
+						if sqliteHasDangerousSQLOrDotCmd(args[i+1]) || sqliteHasDangerousSQLOrDotCmd(nextRaw) {
+							hasDangerousArg = true
+						}
+						i++
+					}
+					continue
+				}
+				if strings.HasPrefix(al, "-init=") || strings.HasPrefix(al, "--init=") ||
+					strings.HasPrefix(al, "-cmd=") || strings.HasPrefix(al, "--cmd=") ||
+					al == "-a" || al == "-append" || al == "--append" || al == "-deserialize" {
+					hasUnsafeFlag = true
+					if textReferencesBrokerDB(raw, envDB) || textReferencesBrokerDB(a, envDB) {
 						targetsDB = true
 					}
-					if sqliteHasDangerousSQLOrDotCmd(args[i+1]) || sqliteHasDangerousSQLOrDotCmd(nextRaw) {
-						hasDangerousArg = true
-					}
+					continue
+				}
+				if sqliteFlagsWithValue[al] && i+1 < len(args) {
 					i++
+					continue
 				}
 				continue
 			}
-			if strings.HasPrefix(al, "-init=") || strings.HasPrefix(al, "--init=") || strings.HasPrefix(al, "-cmd=") || strings.HasPrefix(al, "--cmd=") {
-				hasUnsafeFlag = true
-			}
+
 			directDB := isBrokerDBTarget(raw, a, st)
 			refDB := textReferencesBrokerDB(raw, envDB) || textReferencesBrokerDB(a, envDB)
 			if directDB || refDB {
@@ -1482,12 +1658,31 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 					allDBURIsReadOnly = false
 				}
 			}
+			if !seenDBArg {
+				seenDBArg = true
+				if !directDB && (sqliteHasDangerousSQLOrDotCmd(a) || sqliteHasDangerousSQLOrDotCmd(raw)) {
+					hasDangerousArg = true
+				}
+				continue
+			}
 			if !directDB && (sqliteHasDangerousSQLOrDotCmd(a) || sqliteHasDangerousSQLOrDotCmd(raw)) {
 				hasDangerousArg = true
 			}
+			if isSafeReadOnlySQLiteQueryArg(a) && !sqliteHasDangerousSQLOrDotCmd(raw) {
+				hasExplicitReadOnlyQuery = true
+			} else {
+				allQueryArgsReadOnly = false
+			}
 		}
-		if targetsDB && (hasUnsafeFlag || hasDangerousArg || (!readOnlyFlag && !allDBURIsReadOnly)) {
-			return base + " write coord-broker database", true
+		if targetsDB {
+			if hasUnsafeFlag || hasDangerousArg {
+				return base + " write coord-broker database", true
+			}
+			if !readOnlyFlag && !allDBURIsReadOnly {
+				if !hasExplicitReadOnlyQuery || !allQueryArgsReadOnly {
+					return base + " write coord-broker database", true
+				}
+			}
 		}
 		return "", false
 
@@ -2503,7 +2698,7 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 		return EditGuardResult{Allowed: true, Note: "target outside git worktree"}, nil
 	}
 
-	if policyBlocked := checkPolicyPaths([]string{relPath}); len(policyBlocked) > 0 {
+	if policyBlocked := checkPolicyPathsForRepo(repoRoot, []string{relPath}); len(policyBlocked) > 0 {
 		return EditGuardResult{
 			Allowed:      false,
 			SessionID:    strings.TrimSpace(explicitSessionID),
@@ -2527,7 +2722,7 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 	selfID := resolveSelfSessionID(active, explicitSessionID, canonRoot, canonWT)
 	now := time.Now().UTC()
 	stalledAfter := reconcile.StalledThreshold()
-	myTrain := matchingSerialTrainPrefixes([]string{relPath})
+	myTrain := matchingSerialTrainPrefixesForRepo(repoRoot, []string{relPath})
 	cachedChanged := make(map[string][]string)
 
 	var blocked []GuardConflict
@@ -2546,7 +2741,7 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 				continue
 			}
 		}
-		if ov := findPathOverlaps([]string{relPath}, sib.ClaimedPaths); len(ov) > 0 {
+		if ov := findNonBroadClaimOverlaps([]string{relPath}, sib.ClaimedPaths); len(ov) > 0 {
 			blocked = append(blocked, GuardConflict{
 				OtherSessionID: sib.SessionID,
 				Branch:         sib.Branch,
@@ -2566,7 +2761,7 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 			continue
 		}
 		if len(myTrain) > 0 {
-			if ov := hasSerialTrainOverlap(myTrain, append(append([]string(nil), sib.ClaimedPaths...), activeTouched...)); len(ov) > 0 {
+			if ov := hasSerialTrainOverlapForRepo(repoRoot, myTrain, append(append([]string(nil), sib.ClaimedPaths...), activeTouched...)); len(ov) > 0 {
 				blocked = append(blocked, GuardConflict{
 					OtherSessionID: sib.SessionID,
 					Branch:         sib.Branch,
@@ -2593,7 +2788,7 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 					sibChanged = reconcile.ListWorktreeChangedFiles(ctx, sib.WorktreePath)
 					cachedChanged[key] = sibChanged
 				}
-				if ov := hasSerialTrainOverlap(myTrain, sibChanged); len(ov) > 0 {
+				if ov := hasSerialTrainOverlapForRepo(repoRoot, myTrain, sibChanged); len(ov) > 0 {
 					blocked = append(blocked, GuardConflict{
 						OtherSessionID: sib.SessionID,
 						Branch:         sib.Branch,
@@ -2626,7 +2821,7 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 		}, nil
 	}
 
-	if policyBlocked := checkPolicyPaths(files); len(policyBlocked) > 0 {
+	if policyBlocked := checkPolicyPathsForRepo(repoRoot, files); len(policyBlocked) > 0 {
 		return GuardPreCommitResult{
 			Allowed:      false,
 			Action:       action,
@@ -2657,7 +2852,7 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 	selfID := resolveSelfSessionID(active, explicitSessionID, canonRoot, canonWT)
 	now := time.Now().UTC()
 	stalledAfter := reconcile.StalledThreshold()
-	myTrain := matchingSerialTrainPrefixes(files)
+	myTrain := matchingSerialTrainPrefixesForRepo(repoRoot, files)
 	cachedChanged := make(map[string][]string)
 
 	var blocked []GuardConflict
@@ -2687,12 +2882,12 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 				continue
 			}
 			if len(checkFiles) != len(files) {
-				sibTrain = matchingSerialTrainPrefixes(checkFiles)
+				sibTrain = matchingSerialTrainPrefixesForRepo(repoRoot, checkFiles)
 			}
 		}
 
-		// Check claimed, live touched, Serial Merge Train prefixes, and live sibling worktree changes.
-		if ov := findPathOverlaps(checkFiles, sib.ClaimedPaths); len(ov) > 0 {
+		// Check non-broad exact claims, live touched, Serial Merge Train prefixes, and live sibling worktree changes.
+		if ov := findNonBroadClaimOverlaps(checkFiles, sib.ClaimedPaths); len(ov) > 0 {
 			blocked = append(blocked, GuardConflict{
 				OtherSessionID: sib.SessionID,
 				Branch:         sib.Branch,
@@ -2712,7 +2907,7 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 			continue
 		}
 		if len(sibTrain) > 0 {
-			if ov := hasSerialTrainOverlap(sibTrain, append(append([]string(nil), sib.ClaimedPaths...), activeTouched...)); len(ov) > 0 {
+			if ov := hasSerialTrainOverlapForRepo(repoRoot, sibTrain, append(append([]string(nil), sib.ClaimedPaths...), activeTouched...)); len(ov) > 0 {
 				blocked = append(blocked, GuardConflict{
 					OtherSessionID: sib.SessionID,
 					Branch:         sib.Branch,
@@ -2739,7 +2934,7 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 				continue
 			}
 			if len(sibTrain) > 0 {
-				if ov := hasSerialTrainOverlap(sibTrain, sibChanged); len(ov) > 0 {
+				if ov := hasSerialTrainOverlapForRepo(repoRoot, sibTrain, sibChanged); len(ov) > 0 {
 					blocked = append(blocked, GuardConflict{
 						OtherSessionID: sib.SessionID,
 						Branch:         sib.Branch,
@@ -3232,12 +3427,19 @@ func CheckCommandGuard(ctx context.Context, st *store.Store, commandLine, cwd, e
 	if strings.TrimSpace(commandLine) == "" {
 		return GuardPreCommitResult{Allowed: true}, false, nil
 	}
-	policyActive := isSwarmBotEnv() || isMakerRoleEnv() || len(configuredProtectedPaths()) > 0
-	if st == nil && !policyActive {
-		return GuardPreCommitResult{Allowed: true}, false, nil
-	}
 	if strings.TrimSpace(cwd) == "" {
 		cwd, _ = os.Getwd()
+	}
+	policyActive := isSwarmBotEnv() || isMakerRoleEnv() || len(configuredProtectedPaths()) > 0
+	if !policyActive {
+		if rr, _, _, _, _, ok := reconcile.ResolveGitInfo(ctx, cwd); ok && rr != "" {
+			if len(loadRepoPolicyConfig(rr).ProtectedPaths) > 0 {
+				policyActive = true
+			}
+		}
+	}
+	if st == nil && !policyActive {
+		return GuardPreCommitResult{Allowed: true}, false, nil
 	}
 
 	// Primary path: AST-based traversal with full variable expansion, cd/pushd/popd, subshell scoping,
@@ -3261,7 +3463,7 @@ func CheckCommandGuard(ctx context.Context, st *store.Store, commandLine, cwd, e
 				repoRoot, wtPath, _, _, _, gok := reconcile.ResolveGitInfo(ctx, act.targetDir)
 				if gok && repoRoot != "" && wtPath != "" {
 					addTargets := parseGitAddTargetTokens(ctx, act.targetDir, wtPath, act.subArgs)
-					if policyBlocked := checkPolicyPaths(addTargets); len(policyBlocked) > 0 {
+					if policyBlocked := checkPolicyPathsForRepo(repoRoot, addTargets); len(policyBlocked) > 0 {
 						return GuardPreCommitResult{
 							Allowed:      false,
 							Action:       "add",
@@ -3351,7 +3553,7 @@ func CheckCommandGuard(ctx context.Context, st *store.Store, commandLine, cwd, e
 							repoRoot, wtPath = tRoot, tWT
 							gok = true
 						}
-						if blocked := checkPolicyPaths([]string{tRel}); len(blocked) > 0 {
+						if blocked := checkPolicyPathsForRepo(tRoot, []string{tRel}); len(blocked) > 0 {
 							return GuardPreCommitResult{
 								Allowed:      false,
 								Action:       "shell_write",
@@ -3366,7 +3568,7 @@ func CheckCommandGuard(ctx context.Context, st *store.Store, commandLine, cwd, e
 				}
 				if len(relTargets) > 0 {
 					sort.Strings(relTargets)
-					if policyBlocked := checkPolicyPaths(relTargets); len(policyBlocked) > 0 {
+					if policyBlocked := checkPolicyPathsForRepo(repoRoot, relTargets); len(policyBlocked) > 0 {
 						return GuardPreCommitResult{
 							Allowed:      false,
 							Action:       "shell_write",
@@ -3435,7 +3637,7 @@ func CheckCommandGuard(ctx context.Context, st *store.Store, commandLine, cwd, e
 				repoRoot, wtPath, _, _, _, ok := reconcile.ResolveGitInfo(ctx, targetDir)
 				if ok && repoRoot != "" && wtPath != "" {
 					addTargets := parseGitAddTargets(ctx, targetDir, wtPath, am[2])
-					if policyBlocked := checkPolicyPaths(addTargets); len(policyBlocked) > 0 {
+					if policyBlocked := checkPolicyPathsForRepo(repoRoot, addTargets); len(policyBlocked) > 0 {
 						return GuardPreCommitResult{
 							Allowed:      false,
 							Action:       "add",
@@ -3534,7 +3736,7 @@ func CheckCommandGuard(ctx context.Context, st *store.Store, commandLine, cwd, e
 							repoRoot, wtPath = tRoot, tWT
 							ok = true
 						}
-						if blocked := checkPolicyPaths([]string{tRel}); len(blocked) > 0 {
+						if blocked := checkPolicyPathsForRepo(tRoot, []string{tRel}); len(blocked) > 0 {
 							return GuardPreCommitResult{
 								Allowed:      false,
 								Action:       "shell_write",
@@ -3549,7 +3751,7 @@ func CheckCommandGuard(ctx context.Context, st *store.Store, commandLine, cwd, e
 				}
 				if len(relTargets) > 0 {
 					sort.Strings(relTargets)
-					if policyBlocked := checkPolicyPaths(relTargets); len(policyBlocked) > 0 {
+					if policyBlocked := checkPolicyPathsForRepo(repoRoot, relTargets); len(policyBlocked) > 0 {
 						return GuardPreCommitResult{
 							Allowed:      false,
 							Action:       "shell_write",

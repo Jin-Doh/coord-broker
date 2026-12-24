@@ -1137,22 +1137,20 @@ func TestTier0AndMakerGoldenReplayLocks(t *testing.T) {
 	st := openTestStore(t)
 	repo := initTempRepo(t)
 
-	tier0Files := []string{
+	defaultTier0Files := []string{
 		"AGENTS.md",
-		"core/.golangci.yml",
-		"core/internal/auth/auth.go",
 		".gitlab-ci.yml",
+		".coord-policy.json",
 		".github/workflows/ci.yml",
-		"quality-ratchet.json",
-		"core/db/migrations/00016_enable_rls.sql",
-		"core/db/migrations/00099_disable_security.sql",
+		"db/migrations/00001_enable_rls.sql",
+		"migrations/00099_disable_security.sql",
 	}
 
 	// Normal human session (COORD_SWARM_BOT, COORD_ROLE & COORD_PROTECTED_PATHS unset) is completely unaffected.
 	t.Setenv("COORD_SWARM_BOT", "")
 	t.Setenv("COORD_ROLE", "")
 	t.Setenv("COORD_PROTECTED_PATHS", "")
-	for _, f := range append(append([]string(nil), tier0Files...), "evals/golden_replay/cases.json") {
+	for _, f := range append(append([]string(nil), defaultTier0Files...), "evals/golden_replay/cases.json") {
 		res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, f), repo, "human-1")
 		if err != nil || !res.Allowed {
 			t.Fatalf("expected human session allowed for %s, got %+v err=%v", f, res, err)
@@ -1173,10 +1171,11 @@ func TestTier0AndMakerGoldenReplayLocks(t *testing.T) {
 	}
 	t.Setenv("COORD_PROTECTED_PATHS", "")
 
-	// COORD_SWARM_BOT=1 blocks editing and staging all Tier-0 paths, allows regular files.
+	// COORD_SWARM_BOT=1 blocks editing and staging generic OSS default Tier-0 paths,
+	// while NOT hardcoding repo-specific paths until .coord-policy.json configures them.
 	t.Setenv("COORD_SWARM_BOT", "1")
 	t.Setenv("COORD_ROLE", "")
-	for _, f := range tier0Files {
+	for _, f := range defaultTier0Files {
 		res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, f), repo, "bot-1")
 		if err != nil || res.Allowed || len(res.Blocked) == 0 || res.Blocked[0].Source != "tier0_constitution" {
 			t.Fatalf("expected Tier-0 edit block for %s, got %+v err=%v", f, res, err)
@@ -1186,20 +1185,52 @@ func TestTier0AndMakerGoldenReplayLocks(t *testing.T) {
 			t.Fatalf("expected Tier-0 git add block for %s, got %+v checked=%v err=%v", f, cmdRes, checked, err)
 		}
 	}
-	okRes, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "core/internal/chat/service.go"), repo, "bot-1")
-	if err != nil || !okRes.Allowed {
-		t.Fatalf("expected non-Tier-0 file allowed for bot, got %+v err=%v", okRes, err)
-	}
-	// ALL migrations under core/db/migrations/ are blocked by Tier-0 lock for swarm bots.
-	for _, mig := range []string{
-		"core/db/migrations/00017_add_notes.sql",
-		"core/db/migrations/00099_disable_security.sql",
+	for _, nonDefault := range []string{
+		"core/.golangci.yml",
+		"core/internal/auth/auth.go",
+		"core/internal/chat/service.go",
 	} {
-		migRes, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, mig), repo, "bot-1")
-		if err != nil || migRes.Allowed || len(migRes.Blocked) == 0 || migRes.Blocked[0].Source != "tier0_constitution" {
-			t.Fatalf("expected Tier-0 edit block for %s, got %+v err=%v", mig, migRes, err)
+		okRes, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, nonDefault), repo, "bot-1")
+		if err != nil || !okRes.Allowed {
+			t.Fatalf("expected non-default path %s allowed before .coord-policy.json, got %+v err=%v", nonDefault, okRes, err)
 		}
 	}
+
+	// Externalized <repoRoot>/.coord-policy.json extends Tier-0 and protected paths per repository.
+	policyJSON := `{
+		"tier0_exact_paths": ["core/.golangci.yml", "quality-ratchet.json"],
+		"tier0_dir_prefixes": ["core/internal/auth", "core/db/migrations"],
+		"protected_paths": ["infra/repo-secret.hcl"]
+	}`
+	if err := os.WriteFile(filepath.Join(repo, ".coord-policy.json"), []byte(policyJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, customT0 := range []string{
+		"core/.golangci.yml",
+		"quality-ratchet.json",
+		"core/internal/auth/auth.go",
+		"core/db/migrations/00017_add_notes.sql",
+	} {
+		cRes, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, customT0), repo, "bot-1")
+		if err != nil || cRes.Allowed || len(cRes.Blocked) == 0 || cRes.Blocked[0].Source != "tier0_constitution" {
+			t.Fatalf("expected .coord-policy.json Tier-0 block for %s, got %+v err=%v", customT0, cRes, err)
+		}
+		cmdRes, checked, err := CheckCommandGuard(context.Background(), st, "git add "+customT0, repo, "bot-1")
+		if err != nil || !checked || cmdRes.Allowed || len(cmdRes.Blocked) == 0 || cmdRes.Blocked[0].Source != "tier0_constitution" {
+			t.Fatalf("expected .coord-policy.json Tier-0 git add block for %s, got %+v checked=%v err=%v", customT0, cmdRes, checked, err)
+		}
+	}
+	// Protected paths from .coord-policy.json apply even when COORD_SWARM_BOT is unset.
+	t.Setenv("COORD_SWARM_BOT", "")
+	pRes, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "infra/repo-secret.hcl"), repo, "human-1")
+	if err != nil || pRes.Allowed || len(pRes.Blocked) == 0 || pRes.Blocked[0].Source != "protected_path" {
+		t.Fatalf("expected .coord-policy.json protected_path block, got %+v err=%v", pRes, err)
+	}
+	pCmdRes, checked, err := CheckCommandGuard(context.Background(), st, "git add infra/repo-secret.hcl", repo, "human-1")
+	if err != nil || !checked || pCmdRes.Allowed || len(pCmdRes.Blocked) == 0 || pCmdRes.Blocked[0].Source != "protected_path" {
+		t.Fatalf("expected .coord-policy.json protected_path git add block, got %+v checked=%v err=%v", pCmdRes, checked, err)
+	}
+	t.Setenv("COORD_SWARM_BOT", "1")
 
 	// COORD_ROLE=maker blocks editing and staging evals/golden_replay/.
 	t.Setenv("COORD_ROLE", "maker")
@@ -1281,7 +1312,7 @@ func TestSerialMergeTrainGuard(t *testing.T) {
 		WorktreePath: "/other/wt",
 		Branch:       "feat/train",
 		Status:       model.StatusImplementing,
-		ClaimedPaths: []string{"core/db/migrations/00016_a.sql", "deploy/compose/docker-compose.yml"},
+		ClaimedPaths: []string{"db/migrations/00016_a.sql", "deploy/compose/docker-compose.yml", "core/db/migrations/00016_a.sql"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1298,8 +1329,9 @@ func TestSerialMergeTrainGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Default OSS serial merge train prefixes: db/migrations, migrations, deploy.
 	for _, f := range []string{
-		"core/db/migrations/00017_b.sql",
+		"db/migrations/00017_b.sql",
 		"deploy/k8s/app.yaml",
 		"contracts/openapi.json",
 	} {
@@ -1310,6 +1342,17 @@ func TestSerialMergeTrainGuard(t *testing.T) {
 		if f != "contracts/openapi.json" && res.Blocked[0].Source != "serial_merge_train" {
 			t.Fatalf("expected source=serial_merge_train for %s, got %+v", f, res.Blocked[0])
 		}
+	}
+
+	// Repo-specific serial merge train prefix via .coord-policy.json (e.g. core/db/migrations).
+	if res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "core/db/migrations/00017_b.sql"), repo, "self-train"); err != nil || !res.Allowed {
+		t.Fatalf("expected core/db/migrations/00017_b.sql allowed before .coord-policy.json, got %+v err=%v", res, err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".coord-policy.json"), []byte(`{"serial_merge_train_prefixes":["core/db/migrations","contracts/openapi.json"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "core/db/migrations/00017_b.sql"), repo, "self-train"); err != nil || res.Allowed || len(res.Blocked) == 0 || res.Blocked[0].Source != "serial_merge_train" {
+		t.Fatalf("expected .coord-policy.json serial_merge_train block for core/db/migrations/00017_b.sql, got %+v err=%v", res, err)
 	}
 
 	// Unrelated file remains allowed.
@@ -2094,5 +2137,274 @@ func TestExecApprovalDecisionUpsertRefreshAndAuditImmutability(t *testing.T) {
 	}
 	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM decision_queue WHERE kind = 'L3_MUTATION_APPROVAL' AND session_id = 'sess-upsert'`).Scan(&rowCount); err != nil || rowCount != 3 {
 		t.Fatalf("expected 3 total rows (1 consumed, 1 rejected, 1 pending), got %d err=%v", rowCount, err)
+	}
+}
+
+func TestSQLiteReadOnlyAllowedAndWritesBlocked(t *testing.T) {
+	repo := initTempRepo(t)
+
+	// Bug B3: explicit read-only SQL/dot-cmd queries MUST be allowed even without -readonly.
+	allowedCmds := []string{
+		`sqlite3 ~/.local/state/coord-broker/broker.db "SELECT COUNT(*) FROM sessions"`,
+		`sqlite3 broker.db "SELECT session_id, status FROM sessions WHERE status != 'done'"`,
+		`sqlite3 broker.db ".tables"`,
+		`sqlite3 broker.db ".schema sessions"`,
+		`sqlite3 -column -header broker.db "WITH active AS (SELECT * FROM sessions) SELECT * FROM active"`,
+		`sqlite3 broker.db "EXPLAIN QUERY PLAN SELECT * FROM sessions"`,
+		`sqlite3 -separator '|' broker.db ".mode json" "SELECT * FROM sessions"`,
+		`sqlite3 -readonly broker.db "SELECT 1"`,
+		`sqlite3 "file:/tmp/broker.db?mode=ro" "SELECT 1"`,
+	}
+	for _, cmd := range allowedCmds {
+		m := InspectCommandGateForSession(cmd, repo, "sess-b3", "sess-b3")
+		if m.IsOperatorOnlyCLI {
+			t.Fatalf("expected read-only sqlite3 command %q ALLOWED, got %+v", cmd, m)
+		}
+	}
+
+	// Mutating SQL, mutating dot-cmds, unsafe flags, and interactive sqlite3 without query arg MUST remain DENIED.
+	deniedCmds := []string{
+		`sqlite3 broker.db`,
+		`sqlite3 ~/.local/state/coord-broker/broker.db`,
+		`sqlite3 broker.db "INSERT INTO sessions(session_id) VALUES('x')"`,
+		`sqlite3 broker.db "UPDATE sessions SET status='done'"`,
+		`sqlite3 broker.db "DELETE FROM session_goals"`,
+		`sqlite3 broker.db "DROP TABLE sessions"`,
+		`sqlite3 broker.db "PRAGMA wal_checkpoint(TRUNCATE)"`,
+		`sqlite3 broker.db ".restore /tmp/fake.db"`,
+		`sqlite3 broker.db ".import /tmp/a.csv sessions"`,
+		`sqlite3 broker.db ".open /tmp/broker.db"`,
+		`sqlite3 broker.db ".output /tmp/out.txt" "SELECT 1"`,
+		`sqlite3 broker.db ".shell id"`,
+		`sqlite3 broker.db ".system rm -rf /tmp/x"`,
+		`sqlite3 broker.db ".backup /tmp/b.db"`,
+		`sqlite3 -init /tmp/init.sql broker.db "SELECT 1"`,
+		`sqlite3 -cmd ".open broker.db" broker.db "SELECT 1"`,
+		`sqlite3 -cmd=".open broker.db" :memory:`,
+		`sqlite3 broker.db "SELECT 1; ANALYZE"`,
+		`sqlite3 broker.db "SELECT 1" "UPDATE sessions SET status='done'"`,
+	}
+	for _, cmd := range deniedCmds {
+		m := InspectCommandGateForSession(cmd, repo, "sess-b3", "sess-b3")
+		if !m.IsOperatorOnlyCLI {
+			t.Fatalf("expected unsafe/interactive sqlite3 command %q DENIED, got %+v", cmd, m)
+		}
+	}
+}
+
+func TestOptionABroadDirectoryClaimSoftened(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempRepo(t)
+	t.Setenv("COORD_SWARM_BOT", "")
+	t.Setenv("COORD_ROLE", "")
+
+	wtSib := filepath.Join(t.TempDir(), "wt-sib")
+	testRunGit(t, repo, "worktree", "add", "-b", "feat/sib", wtSib)
+	if err := os.MkdirAll(filepath.Join(wtSib, "web/src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtSib, "web/src/wt_only.tsx"), []byte("export const x = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	repoRoot, wtPath, _, _, _, ok := reconcile.ResolveGitInfo(ctx, repo)
+	if !ok {
+		t.Fatal("ResolveGitInfo failed")
+	}
+
+	// Sibling claims broad directory "web/src", exact file "web/src/exact.tsx", and serial merge train "db/migrations".
+	// Sibling also actually touched "web/src/touched.tsx".
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sib-broad",
+		RepoRoot:     repoRoot,
+		WorktreePath: canonicalWT(wtSib),
+		Branch:       "feat/sib",
+		Status:       model.StatusImplementing,
+		ClaimedPaths: []string{"web/src", "web/src/exact.tsx", "db/migrations"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordTouchedPath("sib-broad", repoRoot, canonicalWT(wtSib), "feat/sib", "", 0, "web/src/touched.tsx"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "self-broad",
+		RepoRoot:     repoRoot,
+		WorktreePath: wtPath,
+		Branch:       "main",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Editing or committing a DIFFERENT untouched file under broad dir "web/src" MUST be ALLOWED.
+	editOK, err := CheckEditGuard(ctx, st, filepath.Join(repo, "web/src/other.tsx"), repo, "self-broad")
+	if err != nil || !editOK.Allowed {
+		t.Fatalf("expected untouched file under broad dir claim ALLOWED in CheckEditGuard, got %+v err=%v", editOK, err)
+	}
+	commitOK, err := checkFilesAgainstSiblings(ctx, st, repoRoot, wtPath, "self-broad", "commit", []string{"web/src/other.tsx"})
+	if err != nil || !commitOK.Allowed {
+		t.Fatalf("expected untouched file under broad dir claim ALLOWED in checkFilesAgainstSiblings, got %+v err=%v", commitOK, err)
+	}
+
+	// 2. Exact-file claim MUST still be BLOCKED (source=claimed).
+	editExact, err := CheckEditGuard(ctx, st, filepath.Join(repo, "web/src/exact.tsx"), repo, "self-broad")
+	if err != nil || editExact.Allowed || len(editExact.Blocked) == 0 || editExact.Blocked[0].Source != "claimed" {
+		t.Fatalf("expected exact-file claim BLOCKED, got %+v err=%v", editExact, err)
+	}
+
+	// 3. Touched file inside broad dir MUST still be BLOCKED (source=touched).
+	// Write web/src/touched.tsx into wtSib so liveTouchedPaths keeps it active.
+	if err := os.WriteFile(filepath.Join(wtSib, "web/src/touched.tsx"), []byte("export const t = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	editTouched, err := CheckEditGuard(ctx, st, filepath.Join(repo, "web/src/touched.tsx"), repo, "self-broad")
+	if err != nil || editTouched.Allowed || len(editTouched.Blocked) == 0 || editTouched.Blocked[0].Source != "touched" {
+		t.Fatalf("expected touched file inside broad dir BLOCKED, got %+v err=%v", editTouched, err)
+	}
+
+	// 4. Live worktree modified file inside broad dir MUST still be BLOCKED (source=worktree).
+	editWT, err := CheckEditGuard(ctx, st, filepath.Join(repo, "web/src/wt_only.tsx"), repo, "self-broad")
+	if err != nil || editWT.Allowed || len(editWT.Blocked) == 0 || editWT.Blocked[0].Source != "worktree" {
+		t.Fatalf("expected live worktree modified file BLOCKED, got %+v err=%v", editWT, err)
+	}
+
+	// 5. Serial merge train broad dir ("db/migrations") MUST still be BLOCKED (source=serial_merge_train).
+	editTrain, err := CheckEditGuard(ctx, st, filepath.Join(repo, "db/migrations/00002_new.sql"), repo, "self-broad")
+	if err != nil || editTrain.Allowed || len(editTrain.Blocked) == 0 || editTrain.Blocked[0].Source != "serial_merge_train" {
+		t.Fatalf("expected serial_merge_train overlap BLOCKED, got %+v err=%v", editTrain, err)
+	}
+}
+
+func TestPreInvocationSuppressesAncientStalledSessions(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempRepo(t)
+	t.Setenv("COORD_STALLED_MINUTES", "15")
+
+	repoRoot, wtPath, _, _, _, ok := reconcile.ResolveGitInfo(ctx, repo)
+	if !ok {
+		t.Fatal("ResolveGitInfo failed")
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sess-ancient",
+		RepoRoot:     repoRoot,
+		WorktreePath: "/wt/ancient",
+		Branch:       "feat/ancient",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Make sess-ancient idle for 3 hours (>= 2h threshold).
+	ancientTS := time.Now().UTC().Add(-3 * time.Hour).Format("2006-01-02T15:04:05.000000000Z")
+	if _, err := st.DB().Exec(`UPDATE sessions SET heartbeat_at = ?, last_active_at = ?, run_state = 'RUN_STATE_IDLE' WHERE session_id = 'sess-ancient'`, ancientTS, ancientTS); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := HandlePreInvocation(ctx, st, HookInput{
+		ConversationID:        "sess-current",
+		Cwd:                   wtPath,
+		ArtifactDirectoryPath: t.TempDir(),
+		InvocationNum:         0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "정지(stalled) 의심") {
+		t.Fatalf("expected ancient (>=2h) stalled sibling warning suppressed, got %s", string(out))
+	}
+}
+
+func TestHypervisorSessionPatternApproval(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempRepo(t)
+	t.Setenv("COORD_HYPERVISOR_ENFORCE", "1")
+
+	cmd1 := ToolCallInput{Name: "run_command", Args: json.RawMessage(`{"CommandLine":"ssh oci \"systemctl restart app-a\""}`)}
+	cmd2 := ToolCallInput{Name: "run_command", Args: json.RawMessage(`{"CommandLine":"ssh -o ConnectTimeout=5 oci \"systemctl restart app-b\""}`)}
+	cmdOtherHost := ToolCallInput{Name: "run_command", Args: json.RawMessage(`{"CommandLine":"ssh other-host \"systemctl restart app-a\""}`)}
+
+	// 1. Initial call is denied and creates an L3 decision card with pattern="ssh oci".
+	out, err := HandlePreToolUseWithStore(ctx, st, HookInput{
+		ConversationID: "sess-pat",
+		Cwd:            repo,
+		ToolCall:       cmd1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec decisionOutput
+	if err := json.Unmarshal(out, &dec); err != nil || dec.Decision != "deny" {
+		t.Fatalf("expected initial deny, got %s", string(out))
+	}
+	var decID, astHash, evStr string
+	if err := st.DB().QueryRow(`SELECT decision_id, diff_tree_hash, evidence_json FROM decision_queue WHERE kind = 'L3_MUTATION_APPROVAL' AND session_id = 'sess-pat' AND status = 'pending'`).Scan(&decID, &astHash, &evStr); err != nil {
+		t.Fatalf("query pending card: %v", err)
+	}
+	if !strings.Contains(evStr, `"pattern":"ssh oci"`) {
+		t.Fatalf("expected pattern 'ssh oci' in evidence_json, got %s", evStr)
+	}
+
+	// 2. Approve with Scope="session_pattern".
+	pol, err := policy.New(st, policy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pol.ResolveDecision(ctx, policy.ResolveDecisionRequest{
+		DecisionID:           decID,
+		Status:               "approved",
+		ExpectedDiffTreeHash: astHash,
+		Scope:                policy.DecisionScopeSessionPattern,
+		LocalHumanUI:         true,
+	}); err != nil {
+		t.Fatalf("ResolveDecision session_pattern: %v", err)
+	}
+
+	// 3. Both the original command AND a variant with different args on same host MUST be allowed without consuming the card or creating new cards!
+	for _, tc := range []ToolCallInput{cmd1, cmd2, cmd1} {
+		allowOut, err := HandlePreToolUseWithStore(ctx, st, HookInput{
+			ConversationID: "sess-pat",
+			Cwd:            repo,
+			ToolCall:       tc,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var d decisionOutput
+		if err := json.Unmarshal(allowOut, &d); err != nil || d.Decision != "allow" {
+			t.Fatalf("expected session_pattern allow for %s, got %s", string(tc.Args), string(allowOut))
+		}
+	}
+	var cardCount int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM decision_queue WHERE kind = 'L3_MUTATION_APPROVAL' AND session_id = 'sess-pat'`).Scan(&cardCount); err != nil || cardCount != 1 {
+		t.Fatalf("expected no duplicate cards created for matching session_pattern commands, got count=%d err=%v", cardCount, err)
+	}
+
+	// 4. Different host or different session MUST still be denied!
+	denyOtherHost, err := HandlePreToolUseWithStore(ctx, st, HookInput{
+		ConversationID: "sess-pat",
+		Cwd:            repo,
+		ToolCall:       cmdOtherHost,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec = decisionOutput{}
+	if err := json.Unmarshal(denyOtherHost, &dec); err != nil || dec.Decision != "deny" {
+		t.Fatalf("expected different host denied, got %s", string(denyOtherHost))
+	}
+	denyOtherSess, err := HandlePreToolUseWithStore(ctx, st, HookInput{
+		ConversationID: "sess-other",
+		Cwd:            repo,
+		ToolCall:       cmd2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec = decisionOutput{}
+	if err := json.Unmarshal(denyOtherSess, &dec); err != nil || dec.Decision != "deny" {
+		t.Fatalf("expected different session denied, got %s", string(denyOtherSess))
 	}
 }

@@ -166,10 +166,14 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 		CSRFToken: csrfSecret,
 		ErgoBin:   mockErgo,
 	})
+	t.Cleanup(func() { br.ShutdownAndWait(2 * time.Second) })
 
 	count, err := br.PollOnce(context.Background())
 	if err != nil {
 		t.Fatalf("PollOnce: %v", err)
+	}
+	if execErr := br.WaitExec(); execErr != nil {
+		t.Fatalf("WaitExec: %v", execErr)
 	}
 	if count != 2 {
 		t.Fatalf("expected 2 processed jobs, got %d", count)
@@ -179,6 +183,9 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 	count2, err := br.PollOnce(context.Background())
 	if err != nil || count2 != 0 {
 		t.Fatalf("expected 0 on second poll, got %d (err=%v)", count2, err)
+	}
+	if execErr := br.WaitExec(); execErr != nil {
+		t.Fatalf("WaitExec poll2: %v", execErr)
 	}
 
 	// Verify audit job saved in local DB without secrets.
@@ -190,12 +197,13 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 		t.Fatalf("unexpected audit job: %+v result=%s", auditJob, string(auditJob.Result))
 	}
 
-	// Verify patch_and_mr prompt & headers and strict prompt:[{"text":...}] wire shape.
+	// Verify patch_and_mr stays dispatched locally (B09: no premature complete on LS dispatch)
+	// and preserves prompt, headers, and strict prompt:[{"text":...}] wire shape.
 	patchJob, err := st.GetHandoffJob("h-patch-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if patchJob.Status != "completed" || patchJob.LocalSessionID != "conv-local-42" {
+	if patchJob.Status != "dispatched" || patchJob.LocalSessionID != "conv-local-42" {
 		t.Fatalf("unexpected patch job: %+v", patchJob)
 	}
 	mu.Lock()
@@ -219,18 +227,32 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 		t.Fatalf("CreateConversation prompt must be [{\"text\":...}], got %s", string(rawMap["prompt"]))
 	}
 	lsPrompt := blocks[0]["text"]
-	for _, required := range []string{"COORD_SWARM_BOT=1", "COORD_ROLE=maker", "coord_register_session", "Tier-0", "evals/golden_replay/**", "Do NOT auto-merge", "do NOT auto-deploy"} {
+	for _, required := range []string{
+		"COORD_SWARM_BOT=1",
+		"COORD_ROLE=maker",
+		"coord_register_session",
+		"Tier-0",
+		"evals/golden_replay/**",
+		"Do NOT auto-merge",
+		"do NOT auto-deploy",
+		"fencing_token=7",
+		`handoff_id="h-patch-1"`,
+		"complete_handoff",
+		"internal/policy/rules.go",
+		"internal/qa/self_qa.go",
+		"tools/licensecheck/",
+		"tools/stackgen/",
+		"deploy/quadlet/",
+	} {
 		if !strings.Contains(lsPrompt, required) {
 			t.Fatalf("patch prompt missing mandatory safety clause %q: %q", required, lsPrompt)
 		}
 	}
-	if len(completed) != 2 {
-		t.Fatalf("expected 2 complete callbacks, got %d", len(completed))
+	if len(completed) != 1 {
+		t.Fatalf("expected 1 complete callback (audit_only; LS patch_and_mr stays sent), got %d: %+v", len(completed), completed)
 	}
-	for id, req := range completed {
-		if req.FencingToken != 7 || req.Status != "completed" || req.Summary == "" {
-			t.Fatalf("unexpected complete callback for %s: %+v", id, req)
-		}
+	if req := completed["h-audit-1"]; req.FencingToken != 7 || req.Status != "completed" || req.Summary == "" {
+		t.Fatalf("unexpected complete callback for h-audit-1: %+v", req)
 	}
 	if strings.Contains(string(auditJob.Result), authSecret) || strings.Contains(string(patchJob.Result), csrfSecret) {
 		t.Fatalf("secret leaked into DB results")
@@ -321,6 +343,9 @@ func TestBridgeHeartbeat409RevokesAndCancels(t *testing.T) {
 
 	start := time.Now()
 	_, err := br.PollOnce(context.Background())
+	if err == nil {
+		err = br.WaitExec()
+	}
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("expected clean revocation without error, got %v", err)
@@ -372,6 +397,9 @@ func TestBridgeComplete409MarksRevokedWithoutRetry(t *testing.T) {
 	br := New(st, Config{MasterURL: srv.URL, ErgoBin: mockErgo})
 	if _, err := br.PollOnce(context.Background()); err != nil {
 		t.Fatalf("expected no error on complete 409, got %v", err)
+	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("expected no async error on complete 409, got %v", err)
 	}
 	if completeHits.Load() != 1 {
 		t.Fatalf("expected single complete attempt (no retry), got %d", completeHits.Load())
@@ -525,10 +553,13 @@ func TestScrubbedEnvAllowlistAndBotRole(t *testing.T) {
 func TestBridgeCoreSpecPayloadCompatibility(t *testing.T) {
 	st := openBridgeTestStore(t)
 
-	// Record args received by mock ergo to verify derived prompt text.
-	argsFile := filepath.Join(t.TempDir(), "ergo-args.txt")
+	// Record args received by mock ergo per invocation to avoid concurrent overwrite races.
+	argsDir := filepath.Join(t.TempDir(), "ergo-args")
+	if err := os.MkdirAll(argsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	mockErgo := filepath.Join(t.TempDir(), "mock-ergo.sh")
-	script := "#!/bin/sh\nprintf '%s' \"$*\" > '" + argsFile + "'\necho '{\"response\":\"core spec audited\"}'\n"
+	script := "#!/bin/sh\nprintf '%s' \"$*\" > '" + argsDir + "/'\"$$\"'.txt'\necho '{\"response\":\"core spec audited\"}'\n"
 	if err := os.WriteFile(mockErgo, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -621,6 +652,9 @@ func TestBridgeCoreSpecPayloadCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PollOnce: %v", err)
 	}
+	if execErr := br.WaitExec(); execErr != nil {
+		t.Fatalf("WaitExec: %v", execErr)
+	}
 	if processed != 3 {
 		t.Fatalf("expected 3 processed jobs, got %d", processed)
 	}
@@ -636,14 +670,23 @@ func TestBridgeCoreSpecPayloadCompatibility(t *testing.T) {
 	if err != nil || csJob.Status != "completed" {
 		t.Fatalf("expected h-core-cs-1 completed via audit_only, got %+v err=%v", csJob, err)
 	}
-	argsBytes, err := os.ReadFile(argsFile)
+	entries, err := os.ReadDir(argsDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lastArgs := string(argsBytes)
+	var allArgs strings.Builder
+	for _, e := range entries {
+		b, rerr := os.ReadFile(filepath.Join(argsDir, e.Name()))
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		allArgs.Write(b)
+		allArgs.WriteByte('\n')
+	}
+	combinedArgs := allArgs.String()
 	for _, want := range []string{"Customer reported upload timeout", "customer_feedback_handoff", "Initial triage done", `"id":"fb-99"`, "fb-99"} {
-		if !strings.Contains(lastArgs, want) {
-			t.Fatalf("expected derived prompt args to contain %q, got %q", want, lastArgs)
+		if !strings.Contains(combinedArgs, want) {
+			t.Fatalf("expected derived prompt args to contain %q, got %q", want, combinedArgs)
 		}
 	}
 
@@ -661,7 +704,20 @@ func TestBridgeCoreSpecPayloadCompatibility(t *testing.T) {
 func TestBridgeForkBombHardCaps(t *testing.T) {
 	st := openBridgeTestStore(t)
 
-	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	var (
+		clockMu sync.Mutex
+		now     = time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
 	var lsCalls atomic.Int32
 	lsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lsCalls.Add(1)
@@ -700,8 +756,9 @@ func TestBridgeForkBombHardCaps(t *testing.T) {
 	br := New(st, Config{
 		MasterURL: srv.URL,
 		LSAddress: strings.TrimPrefix(lsSrv.URL, "http://"),
-		Now:       func() time.Time { return now },
+		Now:       nowFn,
 	})
+	t.Cleanup(func() { br.ShutdownAndWait(2 * time.Second) })
 
 	// 1. spawn_depth > 1 rejected.
 	mu.Lock()
@@ -712,6 +769,9 @@ func TestBridgeForkBombHardCaps(t *testing.T) {
 	if _, err := br.PollOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatal(err)
+	}
 	if lsCalls.Load() != 0 {
 		t.Fatalf("expected spawn_depth=2 rejected without spawning LS")
 	}
@@ -720,6 +780,8 @@ func TestBridgeForkBombHardCaps(t *testing.T) {
 	}
 
 	// 2. minDispatchInterval=30s allows first patch_and_mr and defers second within 10s, plus idempotency_key dedup.
+	// Advance clock past fb-depth's dispatch timestamp so fb-ok-1 is eligible.
+	advanceClock(31 * time.Second)
 	mu.Lock()
 	jobs = []remoteHandoffJob{
 		{HandoffJob: model.HandoffJob{ID: "fb-ok-1", Target: "antigravity", Status: "pending", Payload: json.RawMessage(`{"mode":"patch_and_mr","taint_level":"trusted_master","idempotency_key":"idem-1","ticket_id":"T-100","prompt":"first"}`)}},
@@ -730,13 +792,19 @@ func TestBridgeForkBombHardCaps(t *testing.T) {
 	if _, err := br.PollOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatal(err)
+	}
 	if lsCalls.Load() != 1 {
 		t.Fatalf("expected exactly 1 spawn due to idem+rate caps, got %d", lsCalls.Load())
 	}
 
 	// 3. Advance clock past minDispatchInterval -> fb-rate-2 is attempted, rejected by maxAutoSummonsPerTicket=1 for T-100.
-	now = now.Add(31 * time.Second)
+	advanceClock(31 * time.Second)
 	if _, err := br.PollOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := br.WaitExec(); err != nil {
 		t.Fatal(err)
 	}
 	if lsCalls.Load() != 1 {
@@ -827,9 +895,10 @@ func TestBridgeCompleteFailureMarksReportFailed(t *testing.T) {
 		ErgoBin:   mockErgo,
 	})
 
-	processed, err := br.PollOnce(context.Background())
-	if processed != 1 || err == nil {
-		t.Fatalf("expected processed=1 and non-nil error on complete 500, got processed=%d err=%v", processed, err)
+	processed, pollErr := br.PollOnce(context.Background())
+	execErr := br.WaitExec()
+	if processed != 1 || (pollErr == nil && execErr == nil) {
+		t.Fatalf("expected processed=1 and non-nil error on complete 500, got processed=%d pollErr=%v execErr=%v", processed, pollErr, execErr)
 	}
 
 	job, getErr := st.GetHandoffJob("h-complete-500")
@@ -916,10 +985,14 @@ func TestBridgeCensorReviewTrustedMasterDispatchesBreaker(t *testing.T) {
 		LSAddress: strings.TrimPrefix(lsSrv.URL, "http://"),
 		CSRFToken: csrfSecret,
 	})
+	t.Cleanup(func() { br.ShutdownAndWait(2 * time.Second) })
 
 	processed, err := br.PollOnce(context.Background())
 	if err != nil {
 		t.Fatalf("PollOnce: %v", err)
+	}
+	if execErr := br.WaitExec(); execErr != nil {
+		t.Fatalf("WaitExec: %v", execErr)
 	}
 	if processed != 1 {
 		t.Fatalf("expected 1 processed censor_review job, got %d", processed)
@@ -1206,9 +1279,13 @@ func TestBridgeRequeuedDispatchedWithIdempotencyKey(t *testing.T) {
 		MasterURL: srv.URL,
 		LSAddress: strings.TrimPrefix(lsSrv.URL, "http://"),
 	})
+	t.Cleanup(func() { br.ShutdownAndWait(2 * time.Second) })
 
 	if _, err := br.PollOnce(context.Background()); err != nil {
 		t.Fatalf("poll1 failed: %v", err)
+	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("poll1 WaitExec failed: %v", err)
 	}
 	if lsCalls.Load() != 1 {
 		t.Fatalf("poll1 expected lsCalls=1, got %d", lsCalls.Load())
@@ -1217,6 +1294,9 @@ func TestBridgeRequeuedDispatchedWithIdempotencyKey(t *testing.T) {
 	// Same fencing token must stay skipped.
 	if _, err := br.PollOnce(context.Background()); err != nil {
 		t.Fatalf("poll2 failed: %v", err)
+	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("poll2 WaitExec failed: %v", err)
 	}
 	if lsCalls.Load() != 1 {
 		t.Fatalf("poll2 expected lsCalls=1 (same token), got %d", lsCalls.Load())
@@ -1228,6 +1308,9 @@ func TestBridgeRequeuedDispatchedWithIdempotencyKey(t *testing.T) {
 	mu.Unlock()
 	if _, err := br.PollOnce(context.Background()); err != nil {
 		t.Fatalf("poll3 failed: %v", err)
+	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("poll3 WaitExec failed: %v", err)
 	}
 	if lsCalls.Load() != 2 || claimTokens.Load() != 7 {
 		t.Fatalf("poll3 expected lsCalls=2 claimToken=7, got ls=%d tok=%d", lsCalls.Load(), claimTokens.Load())
@@ -1323,6 +1406,9 @@ func TestBridgeCensorReviewHeadlessAgySuccessAndEnvIsolation(t *testing.T) {
 	processed, err := br.PollOnce(context.Background())
 	if err != nil {
 		t.Fatalf("PollOnce: %v", err)
+	}
+	if execErr := br.WaitExec(); execErr != nil {
+		t.Fatalf("WaitExec: %v", execErr)
 	}
 	if processed != 1 {
 		t.Fatalf("expected processed=1, got %d", processed)
@@ -1457,6 +1543,9 @@ func TestBridgeCensorReviewHeadlessAgyFailureRedactsAndFences(t *testing.T) {
 	if n, err := br.PollOnce(context.Background()); err != nil || n != 1 {
 		t.Fatalf("expected processed=1 err=nil, got n=%d err=%v", n, err)
 	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("WaitExec: %v", err)
+	}
 
 	mu.Lock()
 	got := req
@@ -1534,6 +1623,9 @@ func TestBridgeCensorReviewHeadlessAgyHeartbeat409Revokes(t *testing.T) {
 
 	start := time.Now()
 	_, err := br.PollOnce(context.Background())
+	if err == nil {
+		err = br.WaitExec()
+	}
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("expected clean revocation without error, got %v", err)
@@ -1603,8 +1695,13 @@ func TestBridgeCensorReviewHeadlessAgyUntrustedTaintNeverClaimsOrRuns(t *testing
 	if _, err := br.PollOnce(context.Background()); err != nil {
 		t.Fatalf("PollOnce: %v", err)
 	}
-	if claimCalls.Load() != 0 || completeCalls.Load() != 0 {
-		t.Fatalf("untrusted taint MUST NOT claim or complete when headless, got claims=%d completes=%d", claimCalls.Load(), completeCalls.Load())
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("WaitExec: %v", err)
+	}
+	// B08: permanent validation failure reports failed to Master (claim -> complete failed)
+	// regardless of LSAddress, while STILL NEVER invoking headless agy.
+	if claimCalls.Load() != int32(len(jobs)) || completeCalls.Load() != int32(len(jobs)) {
+		t.Fatalf("untrusted taint MUST claim and complete(failed) remotely, got claims=%d completes=%d", claimCalls.Load(), completeCalls.Load())
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("mock agy MUST NOT be invoked for untrusted taint")
@@ -1669,6 +1766,9 @@ func TestBridgePatchAndMRFailClosedWithoutLSAddressEvenWithAgyBin(t *testing.T) 
 	})
 	if _, err := br.PollOnce(context.Background()); err != nil {
 		t.Fatalf("PollOnce: %v", err)
+	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("WaitExec: %v", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("patch_and_mr MUST NEVER invoke headless agy")
@@ -1737,6 +1837,9 @@ func TestBridgeCensorReviewHeadlessAgyPlainTextFlagSafetyAndNonExecFallback(t *t
 	br := New(st, Config{MasterURL: srv.URL, LSAddress: "", AgyBin: mockAgy})
 	if n, err := br.PollOnce(context.Background()); err != nil || n != 1 {
 		t.Fatalf("expected n=1 err=nil, got n=%d err=%v", n, err)
+	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("WaitExec: %v", err)
 	}
 	if !completeCalled.Load() {
 		t.Fatalf("expected /complete called for plain text headless censor_review")
@@ -1814,6 +1917,9 @@ func TestBridgeCensorReviewHeadlessAgyRequeuedWithIdemKey(t *testing.T) {
 	br := New(st, Config{MasterURL: srv.URL, LSAddress: "", AgyBin: mockAgy})
 	if n, err := br.PollOnce(context.Background()); err != nil || n != 1 {
 		t.Fatalf("expected requeued job processed via headless agy, got n=%d err=%v", n, err)
+	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("WaitExec: %v", err)
 	}
 	mu.Lock()
 	got := compReq

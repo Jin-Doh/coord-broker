@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +23,40 @@ const (
 	agNotFoundStrikeLimit = 3
 	agNotFoundMinSpacing  = 30 * time.Second
 	agFetchConcurrency    = 4
+
+	defaultZombieReapThreshold = 2 * time.Hour
+	minZombieReapThreshold     = 30 * time.Minute
 )
+
+// ZombieReapThreshold returns the idle duration after which non-running, non-done
+// sessions are automatically reaped to done (releasing claimed_paths and resources).
+// Defaults to 2h; overrideable via COORD_ZOMBIE_MINUTES (minimum 30m).
+func ZombieReapThreshold() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("COORD_ZOMBIE_MINUTES"))
+	if raw == "" {
+		return defaultZombieReapThreshold
+	}
+	mins, err := strconv.Atoi(raw)
+	if err != nil || mins <= 0 {
+		return defaultZombieReapThreshold
+	}
+	d := time.Duration(mins) * time.Minute
+	if d < minZombieReapThreshold {
+		return minZombieReapThreshold
+	}
+	return d
+}
+
+func sessionLastActive(sess model.SessionRecord) time.Time {
+	last := sess.HeartbeatAt
+	if sess.LastActiveAt != nil && sess.LastActiveAt.After(last) {
+		last = *sess.LastActiveAt
+	}
+	if sess.UpdatedAt.After(last) {
+		last = sess.UpdatedAt
+	}
+	return last
+}
 
 type agFetchResult struct {
 	conv     *agGetConvResponse
@@ -307,6 +341,39 @@ func ReconcileAntigravitySessions(ctx context.Context, st *store.Store, lsAddr, 
 					if _, doneErr := st.MarkSessionDone(sess.SessionID); doneErr == nil {
 						pruned++
 					}
+				}
+			}
+		}
+	}
+
+	// Auto-reap ancient zombie sessions (not RUN_STATE_RUNNING and idle >= ZombieReapThreshold)
+	// even when LS env is unset or the session shared the main workspace with dirty files.
+	zombieThreshold := ZombieReapThreshold()
+	if zombieThreshold > 0 {
+		if active, err := st.ListActiveSessions("", false); err == nil {
+			now := time.Now().UTC()
+			for _, sess := range active {
+				if sess.Status == model.StatusDone {
+					continue
+				}
+				if strings.TrimSpace(sess.RunState) == "RUN_STATE_RUNNING" {
+					continue
+				}
+				lastActive := sessionLastActive(sess)
+				if lastActive.IsZero() || now.Sub(lastActive) < zombieThreshold {
+					continue
+				}
+				if sess.PendingExternal != nil {
+					pendingStart := sess.PendingExternal.StartedAt
+					if pendingStart.IsZero() {
+						pendingStart = lastActive
+					}
+					if now.Sub(pendingStart) < store.AncientPendingExternalTTL {
+						continue
+					}
+				}
+				if _, doneErr := st.MarkSessionDone(sess.SessionID); doneErr == nil {
+					pruned++
 				}
 			}
 		}

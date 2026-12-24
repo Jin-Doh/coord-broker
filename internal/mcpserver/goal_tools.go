@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -50,6 +51,7 @@ type goalStatusArgs struct {
 type goalRecordEvidenceArgs struct {
 	GoalID           string   `json:"goal_id"`
 	SessionID        string   `json:"session_id"`
+	CallerSessionID  string   `json:"caller_session_id"`
 	ObligationID     string   `json:"obligation_id"`
 	SnapshotID       string   `json:"snapshot_id"`
 	WorktreePath     string   `json:"worktree_path"`
@@ -109,6 +111,15 @@ type appApproveObligationArgs struct {
 	Artifacts            []string `json:"artifacts"`
 	IncludeDone          bool     `json:"include_done"`
 	RepoRoot             string   `json:"repo_root"`
+}
+
+type appApproveGoalBatchArgs struct {
+	GoalID               string `json:"goal_id"`
+	ExpectedSnapshotID   string `json:"expected_snapshot_id"`
+	ExpectedContractHash string `json:"expected_contract_hash"`
+	Summary              string `json:"summary"`
+	IncludeDone          bool   `json:"include_done"`
+	RepoRoot             string `json:"repo_root"`
 }
 
 type appStartVerifyArgs struct {
@@ -313,7 +324,15 @@ func (s *server) toolGoalRecordEvidence(ctx context.Context, args goalRecordEvid
 			}
 		}
 	}
-	ev, err := traceknot.RecordExternalEvidence(ctx, s.store, traceknot.ExternalEvidence{
+	envCaller := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+	callerSessionID := strings.TrimSpace(args.CallerSessionID)
+	if callerSessionID == "" {
+		callerSessionID = envCaller
+	} else if envCaller != "" && envCaller != callerSessionID {
+		// Prevent spoofing a different caller_session_id when the process env identifies this session.
+		callerSessionID = envCaller
+	}
+	ev, err := traceknot.RecordExternalEvidenceWithCaller(ctx, s.store, traceknot.ExternalEvidence{
 		GoalID:           goalID,
 		ObligationID:     strings.TrimSpace(args.ObligationID),
 		SnapshotID:       snapID,
@@ -327,7 +346,7 @@ func (s *server) toolGoalRecordEvidence(ctx context.Context, args goalRecordEvid
 		Summary:          strings.TrimSpace(args.Summary),
 		Artifacts:        args.Artifacts,
 		ContentHash:      strings.TrimSpace(args.ContentHash),
-	}, false)
+	}, callerSessionID, false)
 	if err != nil {
 		return errResult(fmt.Errorf("record evidence failed: %w", err))
 	}
@@ -565,6 +584,72 @@ func (s *server) toolAppApproveObligation(ctx context.Context, args appApproveOb
 	return boardResult(snap)
 }
 
+func (s *server) toolAppApproveGoalBatch(ctx context.Context, args appApproveGoalBatchArgs) callToolResult {
+	goalID := strings.TrimSpace(args.GoalID)
+	expectedSnap := strings.TrimSpace(args.ExpectedSnapshotID)
+	if goalID == "" || expectedSnap == "" {
+		return errResult(errors.New("goal_id and expected_snapshot_id are required"))
+	}
+	res, approvedIDs, err := traceknot.ApproveAllAwaitingObligations(
+		ctx,
+		s.store,
+		goalID,
+		expectedSnap,
+		strings.TrimSpace(args.ExpectedContractHash),
+		"control-room",
+		strings.TrimSpace(args.Summary),
+	)
+	if err != nil {
+		return errResult(fmt.Errorf("batch approve goal failed: %w", err))
+	}
+	goal, _ := traceknot.GetGoalByID(ctx, s.store, goalID)
+	sessionID := strings.TrimSpace(res.Run.SessionID)
+	repoRoot := strings.TrimSpace(args.RepoRoot)
+	if goal != nil {
+		if sessionID == "" {
+			sessionID = strings.TrimSpace(goal.SessionID)
+		}
+		if repoRoot == "" {
+			repoRoot = strings.TrimSpace(goal.RepoRoot)
+		}
+	}
+	body := fmt.Sprintf(
+		"[CONTROL ROOM] Operator batch-approved %d obligation(s) (%s) on goal %s (snapshot=%s). Updated QA verdict: %s (%d/%d mandatory passed, open_defects=%d).",
+		len(approvedIDs), strings.Join(approvedIDs, ", "), goalID, res.Evidence.SnapshotID,
+		res.Run.QAVerdict, res.Run.Summary.Passed, res.Run.Summary.Mandatory, len(res.Run.OpenDefectIDs),
+	)
+	s.enqueueControlRoomInjection(ctx, sessionID, body)
+	var wk *wakeup.Summary
+	if sessionID != "" {
+		if s.isGoalStillAwaitingApproval(ctx, goal, &res.Run) {
+			wk = &wakeup.Summary{
+				Status:     wakeup.StatusSkipped,
+				SkipReason: "more_approvals_pending",
+			}
+		} else {
+			shortSnap12 := res.Evidence.SnapshotID
+			if len(shortSnap12) > 12 {
+				shortSnap12 = shortSnap12[:12]
+			}
+			wk = s.triggerControlRoomWakeup(ctx, wakeup.ControlRoomRequest{
+				EventKey:         fmt.Sprintf("obl-batch:%s:%s", goalID, shortSnap12),
+				RepoRoot:         repoRoot,
+				RecipientSession: sessionID,
+				Action:           "approve_goal_batch",
+				Title:            "[Control Room] Batch approvals complete",
+				Message:          body + " Please continue.",
+			})
+		}
+	}
+	s.invalidateInspectCache()
+	snap, err := s.buildBoardSnapshot(ctx, args.RepoRoot, "", args.IncludeDone)
+	if err != nil {
+		return errResult(fmt.Errorf("refresh board failed: %w", err))
+	}
+	snap.LastActionWakeup = wk
+	return boardResult(snap)
+}
+
 func (s *server) toolAppStartVerify(ctx context.Context, args appStartVerifyArgs) callToolResult {
 	goalID := strings.TrimSpace(args.GoalID)
 	if goalID == "" {
@@ -735,6 +820,7 @@ func goalToolDefinitions() []toolDef {
 				Properties: map[string]schemaProperty{
 					"goal_id":           {Type: "string", Description: "Goal ID (optional if session_id provided)."},
 					"session_id":        {Type: "string", Description: "Session ID."},
+					"caller_session_id": {Type: "string", Description: "Optional caller conversation ID (falls back to ANTIGRAVITY_CONVERSATION_ID). Distinct independent verifier sessions may attest harness-managed/external-system evidence up to independent-producer; implementing/anonymous callers remain restricted to self/self-check."},
 					"obligation_id":     {Type: "string", Description: "Linked obligation ID."},
 					"snapshot_id":       {Type: "string", Description: "Exact snapshot_id (computed from worktree_path if omitted)."},
 					"worktree_path":     {Type: "string", Description: "Worktree path used to compute snapshot_id if omitted."},
@@ -776,6 +862,35 @@ func goalToolDefinitions() []toolDef {
 					"owner":         {Type: "string", Description: "Defect owner."},
 				},
 				Required:             []string{"summary"},
+				AdditionalProperties: false,
+			},
+		},
+	}
+}
+
+func goalAppToolDefinitions() []toolDef {
+	appOnlyMeta := &toolMeta{
+		UI: &toolUIMeta{
+			Visibility: []string{"app"},
+		},
+	}
+	return []toolDef{
+		{
+			Name:        "coord_app_approve_goal_batch",
+			Title:       "Coord App Approve Goal Batch",
+			Description: "App-only operator action to atomically approve all obligations currently awaiting approval for a goal bound strictly to expected_snapshot_id and re-evaluate the goal verdict.",
+			Meta:        appOnlyMeta,
+			InputSchema: inputSchema{
+				Type: "object",
+				Properties: map[string]schemaProperty{
+					"goal_id":                {Type: "string", Description: "Goal contract ID."},
+					"expected_snapshot_id":   {Type: "string", Description: "CAS snapshot_id matching live worktree state."},
+					"expected_contract_hash": {Type: "string", Description: "Optional CAS contract_hash."},
+					"summary":                {Type: "string", Description: "Optional operator batch approval summary."},
+					"include_done":           {Type: "boolean", Description: "Include sessions marked done in refreshed snapshot."},
+					"repo_root":              {Type: "string", Description: "Optional repository root filter for refreshed snapshot."},
+				},
+				Required:             []string{"goal_id", "expected_snapshot_id"},
 				AdditionalProperties: false,
 			},
 		},

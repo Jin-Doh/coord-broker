@@ -73,10 +73,17 @@ func TestStopGuardFrictionFixes(t *testing.T) {
 		t.Fatalf("expected target with unanswered coord thread to be blocked, got %s", string(outTarget))
 	}
 
-	// 3. Korean user-handover ("말씀해 주시면") and passive memo ("- 메모: ... promote-stable 이후 ...") MUST allow stop.
+	// 3. Korean user-handover ("말씀해 주시면"), confirmation requests (Bug B2), and passive memo MUST allow stop.
 	for _, msg := range []string{
 		"현재 세션은 코드 편집을 멈춘 상태로 대기 중입니다. P0 배포·main 반영 이후 다음 진행 시점 말씀해 주시면 이어가겠습니다.",
 		"- **메모**: staging에도 타이머가 비활성이므로, 향후 릴리즈도 promote-stable 이후 별도 배포 또는 타이머 활성화가 필요합니다.",
+		"검증 완료 후 마지막에 별도 확인받고 진행하겠습니다.",
+		"테스트 결과 정리했습니다. 확인 후 푸시하겠습니다.",
+		"변경 사항 요약했습니다. 승인 후 머지하겠습니다.",
+		"컨펌 주시면 배포 진행하겠습니다.",
+		"I have summarized the changes and will proceed after your confirmation.",
+		"Ready for review; awaiting confirmation before pushing.",
+		"Once you confirm, I will trigger the release.",
 	} {
 		p := filepath.Join(t.TempDir(), "allow.jsonl")
 		_ = os.WriteFile(p, []byte(`{"type":"PLANNER_RESPONSE","content":"`+msg+`"}`+"\n"), 0o644)
@@ -89,6 +96,76 @@ func TestStopGuardFrictionFixes(t *testing.T) {
 		if err != nil || string(res) != "{}" {
 			t.Fatalf("expected stop allowed for %q, got %s err=%v", msg, string(res), err)
 		}
+	}
+}
+
+func TestStopGuardPassEmptyUnmetShowsReason(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\nfunc hello() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testRunGit(t, repo, "add", "app.go")
+	testRunGit(t, repo, "commit", "-m", "add app")
+
+	goal, err := traceknot.LockGoal(ctx, st, traceknot.GoalContract{
+		SessionID:    "sess-dirty-after-pass",
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       "main",
+		Summary:      "Verify hello() exists",
+		Assurance:    traceknot.AssuranceRelease,
+		Basis:        []traceknot.BasisItem{{ID: "B1", Kind: "requirement", Origin: "explicit", Text: "func hello must exist"}},
+		Obligations: []traceknot.Obligation{{
+			ID:              "OBL-01",
+			BasisIDs:        []string{"B1"},
+			Summary:         "grep func hello",
+			ExpectedResult:  "grep exits 0",
+			RiskLevel:       traceknot.RiskR2,
+			Mandatory:       true,
+			ExecKind:        traceknot.ExecKindCommand,
+			MinIndependence: traceknot.IndSeparateContext,
+			Executable:      "grep",
+			Argv:            []string{"-q", "func hello", "app.go"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal: %v", err)
+	}
+	run, err := traceknot.RunVerification(ctx, st, goal.GoalID, repo, traceknot.EvaluateRunOptions{})
+	if err != nil || run.QAVerdict != traceknot.VerdictPass {
+		t.Fatalf("RunVerification: err=%v verdict=%s", err, run.QAVerdict)
+	}
+
+	// Dirty the worktree after PASS so gate.HasLockedGoal=true, gate.Allowed=false, gate.QAVerdict=PASS, len(gate.UnmetIDs)==0.
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\nfunc hello() {}\n// dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	claimPath := filepath.Join(t.TempDir(), "claim.jsonl")
+	if err := os.WriteFile(claimPath, []byte(`{"type":"PLANNER_RESPONSE","content":"구현 완료했습니다."}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := HandleStop(st, HookInput{
+		ConversationID:    "sess-dirty-after-pass",
+		Cwd:               repo,
+		TranscriptPath:    claimPath,
+		TerminationReason: "NO_TOOL_CALL",
+		FullyIdle:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec decisionOutput
+	if err := json.Unmarshal(out, &dec); err != nil || dec.Decision != "continue" {
+		t.Fatalf("expected Stop Guard continue on dirty worktree after PASS, got %s", string(out))
+	}
+	if strings.Contains(dec.Reason, "unmet=)") || strings.Contains(dec.Reason, "unmet=;") {
+		t.Fatalf("expected Stop Guard NOT to print empty 'unmet=', got %q", dec.Reason)
+	}
+	if !strings.Contains(dec.Reason, "PASS;") {
+		t.Fatalf("expected Stop Guard to include PASS verdict + reason, got %q", dec.Reason)
 	}
 }
 

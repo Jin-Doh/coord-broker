@@ -148,6 +148,36 @@ func resolveBranchHeadSHA(ctx context.Context, repoRoot, branch string) (string,
 	return sha, nil
 }
 
+// gitDiffNameOnly returns normalized repo-relative paths changed between fromSHA and toSHA.
+// Fails closed if either ref is empty/flag-like or if git diff returns an error.
+func gitDiffNameOnly(ctx context.Context, dir, fromSHA, toSHA string) ([]string, error) {
+	from := strings.TrimSpace(fromSHA)
+	to := strings.TrimSpace(toSHA)
+	if from == "" || to == "" || strings.HasPrefix(from, "-") || strings.HasPrefix(to, "-") {
+		return nil, fmt.Errorf("invalid diff commit refs %q..%q", from, to)
+	}
+	gctx, cancel := context.WithTimeout(ctx, snapshotGitTimeout)
+	defer cancel()
+
+	out, err := runGitBytes(gctx, dir, "diff", "--name-only", from+".."+to)
+	if err != nil {
+		return nil, fmt.Errorf("git diff --name-only %s..%s: %w", shortHash(from), shortHash(to), err)
+	}
+	raw := strings.TrimSpace(string(out))
+	if raw == "" {
+		return nil, nil
+	}
+	lines := strings.Split(raw, "\n")
+	files := make([]string, 0, len(lines))
+	for _, line := range lines {
+		f := normalizeScopePath(line)
+		if f != "" && f != "." {
+			files = append(files, f)
+		}
+	}
+	return files, nil
+}
+
 func hashFileOrMissing(path string) string {
 	info, err := os.Lstat(path)
 	if err != nil {

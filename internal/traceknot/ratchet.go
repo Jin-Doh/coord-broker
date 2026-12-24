@@ -169,6 +169,26 @@ func NormalizeAndValidateGoal(g *GoalContract) error {
 		if ob.TimeoutSeconds <= 0 {
 			ob.TimeoutSeconds = 120
 		}
+		if len(ob.ScopePaths) > 0 {
+			normalized := make([]string, 0, len(ob.ScopePaths))
+			seenScope := make(map[string]struct{}, len(ob.ScopePaths))
+			for _, sp := range ob.ScopePaths {
+				n := normalizeScopePath(sp)
+				if n == "" {
+					continue
+				}
+				if _, dup := seenScope[n]; dup {
+					continue
+				}
+				seenScope[n] = struct{}{}
+				normalized = append(normalized, n)
+			}
+			if len(normalized) > 0 {
+				ob.ScopePaths = normalized
+			} else {
+				ob.ScopePaths = nil
+			}
+		}
 
 		if ob.ExecKind == ExecKindCommand {
 			if err := ValidateCommandNotTrivial(ob.Executable, ob.Argv); err != nil {
@@ -206,6 +226,20 @@ func ComputeContractHash(assurance string, basis []BasisItem, obligations []Obli
 		arts := append([]string(nil), oCopy[i].RequiredArtifacts...)
 		sort.Strings(arts)
 		oCopy[i].RequiredArtifacts = arts
+		if len(oCopy[i].ScopePaths) > 0 {
+			scopes := make([]string, 0, len(oCopy[i].ScopePaths))
+			for _, sp := range oCopy[i].ScopePaths {
+				if n := normalizeScopePath(sp); n != "" {
+					scopes = append(scopes, n)
+				}
+			}
+			sort.Strings(scopes)
+			if len(scopes) > 0 {
+				oCopy[i].ScopePaths = scopes
+			} else {
+				oCopy[i].ScopePaths = nil
+			}
+		}
 	}
 
 	payload := struct {
@@ -830,4 +864,20 @@ func ApplyAutoFinalAudit(g *GoalContract) {
 	if assurance == AssuranceRelease {
 		g.Obligations = upsertObligationByID(g.Obligations, autoAdversarialZTQAObligation())
 	}
+}
+
+func normalizeScopePath(p string) string {
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return ""
+	}
+	s = filepath.ToSlash(s)
+	for strings.HasPrefix(s, "./") {
+		s = strings.TrimPrefix(s, "./")
+	}
+	s = strings.TrimSuffix(s, "/")
+	if s == "" || s == "." {
+		return "."
+	}
+	return s
 }

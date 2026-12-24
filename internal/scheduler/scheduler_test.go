@@ -275,10 +275,27 @@ func TestModeBRescueAllFiveGatesAndExtractor(t *testing.T) {
 		`ls -la sidecars/ 2>/dev/null || true; git grep -n "GITLAB_URL" core/ deploy/ 2>/dev/null || true`,
 		`git -C /tmp/repo grep -n "foo" core/ deploy/`,
 		`grep -E "^Host " ~/.ssh/config && cat deploy/README.md`,
+		// Bug B1 regressions: read-only inspection & inline code/filter pipes MUST return nil.
+		`coord-broker status --include-done | python3 -c 'import sys,json; data=json.load(sys.stdin); print("mr !24")'`,
+		`rg "pipeline #12345"`,
+		`fd migrations | sort | uniq`,
+		`coord-broker goal status | jq '.goals[]'`,
+		`coord-broker train status && coord-broker invariant list && coord-broker snapshot list && coord-broker mesh status`,
+		`awk '{print $1}' notes.txt | cut -d: -f1 | tr 'a-z' 'A-Z'`,
+		`sed 's/pipeline #12345/ok/g' notes.txt`,
+		`diff -u a.txt b.txt`,
 	} {
-		if pe := ExtractInferredPendingExternal(roCmd, 0, "", now); pe != nil {
+		if pe := ExtractInferredPendingExternal(roCmd, 0, "mr !24 pipeline #12345 job #99999", now); pe != nil {
 			t.Fatalf("expected nil for read-only command %q, got %+v", roCmd, pe)
 		}
+	}
+	// Non-read-only command with inline "mr !24" or "pipeline #12345" in cmdLine MUST NOT infer without URL/creation output or mutating glab CLI.
+	if pe := ExtractInferredPendingExternal(`my-custom-tool --filter "mr !24" --tag "pipeline #12345"`, 0, "ok", now); pe != nil {
+		t.Fatalf("expected nil when mr/pipeline text only appears in cmdLine, got %+v", pe)
+	}
+	// Explicit mutating glab CLI command with structured output still infers properly.
+	if pe := ExtractInferredPendingExternal(`glab ci run -b feat/test`, 0, "Pipeline #54321 created", now); pe == nil || pe.Kind != "gitlab-pipeline" || pe.Ref != "54321" {
+		t.Fatalf("expected gitlab-pipeline from glab ci run, got %+v", pe)
 	}
 	if pe := ExtractInferredPendingExternal("kubectl rollout status deploy/app-server", 0, "Waiting...", now); pe == nil || pe.Kind != "deploy" {
 		t.Fatalf("expected deploy inference for kubectl rollout, got %+v", pe)

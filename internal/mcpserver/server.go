@@ -722,6 +722,13 @@ func (s *server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		}
 		return s.toolAppApproveObligation(ctx, args), nil
 
+	case "coord_app_approve_goal_batch":
+		var args appApproveGoalBatchArgs
+		if err := decodeStrictArgs(rawArgs, &args); err != nil {
+			return errResult(err), nil
+		}
+		return s.toolAppApproveGoalBatch(ctx, args), nil
+
 	case "coord_app_start_verify":
 		var args appStartVerifyArgs
 		if err := decodeStrictArgs(rawArgs, &args); err != nil {
@@ -1559,6 +1566,7 @@ func toolDefinitions() []toolDef {
 		},
 	}
 	defs = append(defs, goalToolDefinitions()...)
+	defs = append(defs, goalAppToolDefinitions()...)
 	defs = append(defs, boardToolDefinitions()...)
 	return defs
 }

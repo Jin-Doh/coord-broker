@@ -2,7 +2,10 @@ package wakeup
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -59,6 +62,8 @@ func (f *fakeRunner) count() int {
 
 func openTestStore(t *testing.T) *store.Store {
 	t.Helper()
+	// Ensure ambient ANTIGRAVITY_LS_ADDRESS does not make EnvReady()==true unless explicitly set by a test.
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
 	st, err := store.Open(filepath.Join(t.TempDir(), "broker.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -851,5 +856,145 @@ func TestControlRoomWakeupSpoofingBlocked(t *testing.T) {
 	}
 	if dr, err := DrainPending(ctx, st, cfg, runner); err != nil || dr.Sent != 0 || runner.count() != 1 {
 		t.Fatalf("spoof drain = (%+v, %v, sent=%d), want 0 additional sends", dr, err, runner.count())
+	}
+}
+
+func TestDrainSkipsDoneAndUnknownLSRecipients(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	cfg := Config{
+		RecipientCooldown: 60 * time.Second,
+		PairCooldown:      45 * time.Second,
+		MaxPerThread:      3,
+		MaxPerHour:        12,
+		GlobalCap15m:      20,
+		Now:               func() time.Time { return now },
+	}
+
+	// 1. TOCTOU: recipient transitions to done between enqueue and drain -> skipped/recipient_done.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "sess-finishing",
+		RepoRoot:  "/repo",
+		Status:    model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evDone, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-done-toctou", Round: 1, SenderSession: "sess-a", RecipientSession: "sess-finishing",
+		Intent: "split", ThreadStatus: model.ThreadOpen,
+	})
+	if err != nil || evDone.Status != StatusPending {
+		t.Fatalf("enqueue finishing = (%+v, %v), want pending", evDone, err)
+	}
+	if _, err := st.MarkSessionDone("sess-finishing"); err != nil {
+		t.Fatal(err)
+	}
+	runner1 := &fakeRunner{
+		states: map[string]RecipientState{
+			"sess-finishing": {Known: true, RunState: "RUN_STATE_IDLE"},
+		},
+	}
+	dr1, err := DrainPending(ctx, st, cfg, runner1)
+	if err != nil || dr1.Sent != 0 || dr1.Skipped != 1 || runner1.count() != 0 {
+		t.Fatalf("done drain = (%+v, %v, sent=%d), want 0 sent / 1 skipped", dr1, err, runner1.count())
+	}
+	gotDone, err := GetEvent(ctx, st, evDone.EventID)
+	if err != nil || gotDone.Status != StatusSkipped || gotDone.SkipReason != "recipient_done" {
+		t.Fatalf("done event = (%+v, %v), want skipped/recipient_done", gotDone, err)
+	}
+
+	// 2. When EnvReady() is true:
+	//    - InspectRecipient returning NotFound=true (404/not_found, e.g. finished headless agy -p session)
+	//      MUST skip with skip_reason="recipient_not_in_ls" instead of calling SendMessage.
+	//    - Transient LS blip (Known=false, NotFound=false, e.g. HTTP 503/timeout) MUST NOT permanently skip.
+	//    - Known idle LS session delivers normally.
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:49999")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-test-token")
+
+	evHeadless, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-headless", Round: 1, SenderSession: "sess-a", RecipientSession: "sess-headless-gone",
+		Intent: "split", ThreadStatus: model.ThreadOpen,
+	})
+	if err != nil || evHeadless.Status != StatusPending {
+		t.Fatalf("enqueue headless = (%+v, %v), want pending", evHeadless, err)
+	}
+	evTransient, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-transient", Round: 1, SenderSession: "sess-a", RecipientSession: "sess-ls-blip",
+		Intent: "split", ThreadStatus: model.ThreadOpen,
+	})
+	if err != nil || evTransient.Status != StatusPending {
+		t.Fatalf("enqueue transient = (%+v, %v), want pending", evTransient, err)
+	}
+	evLive, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-live", Round: 1, SenderSession: "sess-a", RecipientSession: "sess-live-ls",
+		Intent: "split", ThreadStatus: model.ThreadOpen,
+	})
+	if err != nil || evLive.Status != StatusPending {
+		t.Fatalf("enqueue live = (%+v, %v), want pending", evLive, err)
+	}
+
+	runner2 := &fakeRunner{
+		states: map[string]RecipientState{
+			"sess-headless-gone": {NotFound: true},
+			"sess-ls-blip":       {Known: false, NotFound: false}, // transient 5xx/timeout
+			"sess-live-ls":       {Known: true, RunState: "RUN_STATE_IDLE"},
+		},
+	}
+	dr2, err := DrainPending(ctx, st, cfg, runner2)
+	if err != nil || dr2.Sent != 2 || dr2.Skipped != 1 || runner2.count() != 2 {
+		t.Fatalf("ls-ready drain = (%+v, %v, sent=%d), want 2 sent / 1 skipped", dr2, err, runner2.count())
+	}
+	gotHeadless, err := GetEvent(ctx, st, evHeadless.EventID)
+	if err != nil || gotHeadless.Status != StatusSkipped || gotHeadless.SkipReason != "recipient_not_in_ls" {
+		t.Fatalf("headless event = (%+v, %v), want skipped/recipient_not_in_ls", gotHeadless, err)
+	}
+	gotTransient, err := GetEvent(ctx, st, evTransient.EventID)
+	if err != nil || gotTransient.Status != StatusSent {
+		t.Fatalf("transient blip event = (%+v, %v), want sent (not permanently skipped)", gotTransient, err)
+	}
+	gotLive, err := GetEvent(ctx, st, evLive.EventID)
+	if err != nil || gotLive.Status != StatusSent {
+		t.Fatalf("live event = (%+v, %v), want sent", gotLive, err)
+	}
+
+	// 3. Verify AgentAPIRunner.InspectRecipient distinguishes 404/not_found (NotFound=true)
+	//    from transient HTTP 503 (Known=false, NotFound=false).
+	lsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ConversationID string `json:"conversationId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.ConversationID {
+		case "conv-404":
+			http.Error(w, `{"code":"not_found"}`, http.StatusNotFound)
+		case "conv-connect-not-found":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":"not_found"}`))
+		case "conv-503":
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		case "conv-ok":
+			_, _ = w.Write([]byte(`{"state":{"runState":"RUN_STATE_IDLE"}}`))
+		default:
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+		}
+	}))
+	defer lsSrv.Close()
+
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", lsSrv.URL)
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-test-token")
+	apiRunner := NewAgentAPIRunner("agentapi")
+
+	if st404 := apiRunner.InspectRecipient(ctx, "conv-404"); !st404.NotFound || st404.Known {
+		t.Fatalf("conv-404 state = %+v, want NotFound=true Known=false", st404)
+	}
+	if stNF := apiRunner.InspectRecipient(ctx, "conv-connect-not-found"); !stNF.NotFound || stNF.Known {
+		t.Fatalf("conv-connect-not-found state = %+v, want NotFound=true Known=false", stNF)
+	}
+	if st503 := apiRunner.InspectRecipient(ctx, "conv-503"); st503.NotFound || st503.Known {
+		t.Fatalf("conv-503 state = %+v, want NotFound=false Known=false (transient)", st503)
+	}
+	if stOK := apiRunner.InspectRecipient(ctx, "conv-ok"); !stOK.Known || stOK.NotFound || stOK.RunState != "RUN_STATE_IDLE" {
+		t.Fatalf("conv-ok state = %+v, want Known=true NotFound=false RUN_STATE_IDLE", stOK)
 	}
 }
