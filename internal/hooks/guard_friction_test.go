@@ -439,6 +439,11 @@ func TestSQLiteReadOnlyModeAndSafePragmaGuard(t *testing.T) {
 		`sqlite3 -readonly broker.db "SELECT writefile/*c*/('/tmp/pwn', 'x')"`,
 		`sqlite3 -readonly broker.db "SELECT edit('x', 'sh -c id')"`,
 		`sqlite3 -readonly broker.db "SELECT edit ('x', 'sh')"`,
+		`sqlite3 -readonly broker.db 'SELECT "writefile"("/tmp/broker.db", "pwned");'`,
+		"sqlite3 -readonly broker.db 'SELECT `writefile`(\"/tmp/broker.db\", \"pwned\");'",
+		`sqlite3 -readonly broker.db 'SELECT [writefile]("/tmp/broker.db", "pwned");'`,
+		"sqlite3 -readonly broker.db \"SELECT writefile--c\n('/tmp/broker.db', 'pwned');\"",
+		`sqlite3 -readonly broker.db 'SELECT "edit"("x", "sh -c id");'`,
 		// Sec P0-3: mode=ro URI bypasses
 		`sqlite3 "file:/tmp/broker.db?mode=ro&mode=rw" "PRAGMA table_info(sessions)"`,
 		`sqlite3 "file:/tmp/broker.db?mode=ro&mode=rwc" "PRAGMA table_info(sessions)"`,

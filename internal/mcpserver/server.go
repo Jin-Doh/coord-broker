@@ -784,10 +784,29 @@ func (s *server) toolRegisterSession(ctx context.Context, args registerSessionAr
 	branch := strings.TrimSpace(args.Branch)
 	baseSHA := strings.TrimSpace(args.BaseCommitSHA)
 	behindMain := args.BehindMain
+	isDone := strings.TrimSpace(args.Status) == model.StatusDone
 
-	if wtPath != "" && (repoRoot == "" || branch == "" || baseSHA == "") {
+	if wtPath == "" || isDone {
+		if existing, err := s.store.GetSession(args.SessionID); err == nil {
+			if wtPath == "" {
+				wtPath = strings.TrimSpace(existing.WorktreePath)
+			}
+			if repoRoot == "" {
+				repoRoot = strings.TrimSpace(existing.RepoRoot)
+			}
+			if branch == "" {
+				branch = strings.TrimSpace(existing.Branch)
+			}
+		}
+	}
+
+	resolveDir := wtPath
+	if resolveDir == "" {
+		resolveDir = repoRoot
+	}
+	if resolveDir != "" && (isDone || repoRoot == "" || branch == "" || baseSHA == "") {
 		gitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		rr, wt, br, sha, behind, ok := reconcile.ResolveGitInfo(gitCtx, wtPath)
+		rr, wt, br, sha, behind, ok := reconcile.ResolveGitInfo(gitCtx, resolveDir)
 		cancel()
 		if ok {
 			if repoRoot == "" {
@@ -797,7 +816,8 @@ func (s *server) toolRegisterSession(ctx context.Context, args registerSessionAr
 			if branch == "" {
 				branch = br
 			}
-			if baseSHA == "" {
+			// Authoritatively refresh live HEAD when marking done (never trust caller/stale SHA).
+			if isDone || baseSHA == "" {
 				baseSHA = sha
 			}
 			if behindMain == 0 {

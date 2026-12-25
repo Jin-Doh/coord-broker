@@ -1666,7 +1666,7 @@ func textReferencesBrokerDB(s, envDB string) bool {
 var (
 	sqliteDangerousSQLRe          = regexp.MustCompile(`(?i)\b(attach|detach|analyze|insert|update|delete|drop|alter|replace|create|vacuum|reindex|pragma|load_extension)\b`)
 	sqliteDangerousSQLNonPragmaRe = regexp.MustCompile(`(?i)\b(attach|detach|analyze|insert|update|delete|drop|alter|replace|create|vacuum|reindex|load_extension)\b`)
-	sqliteDangerousFuncRe         = regexp.MustCompile(`(?is)\b(?:writefile|edit)(?:\s|/\*.*?\*/)*\(`)
+	sqliteDangerousFuncRe         = regexp.MustCompile(`(?is)(?:["` + "`" + `\[]|\b)(?:writefile|edit)(?:["` + "`" + `\]]|\b)(?:\s|/\*.*?\*/|--[^\n]*(?:\n|$))*\(`)
 	sqliteSafeReadOnlyPragmaRe    = regexp.MustCompile(
 		`(?is)^(?:\s*(?:--[^\n]*\n|/\*.*?\*/))*\s*pragma\s+(?:main\s*\.\s*)?` +
 			`(?:(?:table_info|table_xinfo|index_list|index_info|foreign_key_list)\s*\(\s*(?:'[a-zA-Z_][a-zA-Z0-9_]*'|"[a-zA-Z_][a-zA-Z0-9_]*"|` + "`" + `[a-zA-Z_][a-zA-Z0-9_]*` + "`" + `|\[[a-zA-Z_][a-zA-Z0-9_]*\]|[a-zA-Z_][a-zA-Z0-9_]*)\s*\)|database_list(?:\s*\(\s*\))?|user_version)\s*;?\s*$`,

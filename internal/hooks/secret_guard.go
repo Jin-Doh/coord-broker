@@ -386,6 +386,7 @@ func CheckCommandSecretsDetailed(cmdLine string) SecretCheckResult {
 		}
 
 		hasNonLoopbackNet := false
+		hasProxyEnv := scriptHasProxyEnvAssign(file)
 		syntax.Walk(file, func(n syntax.Node) bool {
 			if n == nil {
 				return false
@@ -452,7 +453,7 @@ func CheckCommandSecretsDetailed(cmdLine string) SecretCheckResult {
 				}
 				switch base {
 				case "curl", "wget", "http", "httpie":
-					if allHTTPTargetsLoopbackArgs(base, rest) {
+					if !hasProxyEnv && allHTTPTargetsLoopbackArgs(base, rest) {
 						return true
 					}
 					hasNonLoopbackNet = true
@@ -990,4 +991,27 @@ func allHTTPTargetsLoopbackArgs(base string, rest []string) bool {
 		}
 	}
 	return true
+}
+
+func scriptHasProxyEnvAssign(file *syntax.File) bool {
+	if file == nil {
+		return false
+	}
+	found := false
+	syntax.Walk(file, func(n syntax.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		as, ok := n.(*syntax.Assign)
+		if !ok || as.Name == nil {
+			return true
+		}
+		switch strings.ToLower(as.Name.Value) {
+		case "http_proxy", "https_proxy", "all_proxy", "curl_home", "netrc", "wgetrc":
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }

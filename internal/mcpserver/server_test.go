@@ -2836,3 +2836,125 @@ func TestAppResolveSecretHeuristicDecision(t *testing.T) {
 		t.Fatalf("expected 1 wakeup event for rejected secret heuristic card, got count=%d err=%v", wkRejCount, err)
 	}
 }
+
+func TestRegisterSessionDoneRefreshesLiveHeadAndBlocksStaleGoalSupersede(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+	sha1 := runGit("rev-parse", "HEAD")
+
+	// Register session at SHA1 and verify a locked goal PASS at SHA1.
+	reg1, _ := json.Marshal(map[string]any{
+		"session_id":    "sess-done-head",
+		"repo_root":     repoDir,
+		"worktree_path": repoDir,
+		"branch":        "main",
+		"status":        "implementing",
+	})
+	r1 := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"coord_register_session","arguments":` + string(reg1) + `}}`,
+	})
+	if decodeToolResult(t, r1[0]).IsError {
+		t.Fatalf("register implementing failed")
+	}
+
+	g, err := traceknot.LockGoal(ctx, st, traceknot.GoalContract{
+		GoalID:       "goal-done-head",
+		SessionID:    "sess-done-head",
+		RepoRoot:     repoDir,
+		WorktreePath: repoDir,
+		Branch:       "main",
+		Summary:      "Verify at SHA1",
+		Assurance:    traceknot.AssuranceLocal,
+		Basis:        []traceknot.BasisItem{{ID: "B-1", Text: "app.go exists"}},
+		Obligations: []traceknot.Obligation{{
+			ID:             "OBL-1",
+			BasisIDs:       []string{"B-1"},
+			Summary:        "Check app.go",
+			ExpectedResult: "package app present",
+			RiskLevel:      traceknot.RiskR1,
+			Mandatory:      true,
+			ExecKind:       traceknot.ExecKindCommand,
+			Executable:     "grep",
+			Argv:           []string{"-q", "package app", "app.go"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal: %v", err)
+	}
+	runRes, err := traceknot.RunVerification(ctx, st, g.GoalID, repoDir, traceknot.EvaluateRunOptions{})
+	if err != nil || runRes.QAVerdict != traceknot.VerdictPass {
+		t.Fatalf("RunVerification: verdict=%q err=%v", runRes.QAVerdict, err)
+	}
+
+	// Commit unverified SHA2 on the branch.
+	if err := os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package app\nfunc Unverified() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "app.go")
+	runGit("commit", "-m", "unverified sha2")
+	sha2 := runGit("rev-parse", "HEAD")
+	if sha2 == sha1 {
+		t.Fatalf("expected distinct sha2")
+	}
+
+	// Attempt bypass 1: omit worktree_path when marking done.
+	doneOmit, _ := json.Marshal(map[string]any{
+		"session_id": "sess-done-head",
+		"status":     "done",
+	})
+	r2 := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coord_register_session","arguments":` + string(doneOmit) + `}}`,
+	})
+	if decodeToolResult(t, r2[0]).IsError {
+		t.Fatalf("register done (omit wt) failed")
+	}
+	reloaded1, err := traceknot.GetGoalByID(ctx, st, g.GoalID)
+	if err != nil || reloaded1.State != traceknot.GoalStateLocked {
+		t.Fatalf("expected stale PASS goal to stay locked after omitted-worktree done, got state=%q err=%v", reloaded1.State, err)
+	}
+
+	// Attempt bypass 2: pass spoofed stale base_commit_sha = SHA1 when marking done.
+	doneSpoof, _ := json.Marshal(map[string]any{
+		"session_id":      "sess-done-head",
+		"worktree_path":   repoDir,
+		"base_commit_sha": sha1,
+		"status":          "done",
+	})
+	r3 := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"coord_register_session","arguments":` + string(doneSpoof) + `}}`,
+	})
+	if decodeToolResult(t, r3[0]).IsError {
+		t.Fatalf("register done (spoof sha) failed")
+	}
+	reloaded2, err := traceknot.GetGoalByID(ctx, st, g.GoalID)
+	if err != nil || reloaded2.State != traceknot.GoalStateLocked {
+		t.Fatalf("expected stale PASS goal to stay locked after spoofed-SHA done, got state=%q err=%v", reloaded2.State, err)
+	}
+	sessAfter, err := st.GetSession("sess-done-head")
+	if err != nil || sessAfter.BaseCommitSHA != sha2 {
+		t.Fatalf("expected authoritative live HEAD %s stored on done session, got %q err=%v", sha2, sessAfter.BaseCommitSHA, err)
+	}
+}
