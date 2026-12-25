@@ -3,11 +3,13 @@ package hooks
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Jin-Doh/coord-broker/internal/store"
 )
@@ -299,5 +301,282 @@ func TestPreToolUseSecretGuardEndToEnd(t *testing.T) {
 	}
 	if d := decodeDec(t, raw); d.Decision != "deny" || !strings.Contains(d.Reason, "ZERO_SECRET_EXFIL") || strings.Contains(d.Reason, ghp) {
 		t.Fatalf("expected git commit with staged secret denied without echo, got %+v", d)
+	}
+}
+
+func TestSecretGuardFalsePositivesEliminated(t *testing.T) {
+	// 1. TypeScript OpenAPI schema.d.ts must NEVER false-positive.
+	schemaDTS := `export interface components {
+  schemas: {
+    LoginRequest: {
+      email: string;
+      password: string;
+      client_secret?: string | null;
+      csrf_token?: string;
+      access_token: string;
+      api_key: string | undefined;
+      private_key?: string;
+      auth_method?: "client_secret_basic" | "client_secret_post";
+    };
+    ErrorMessages: {
+      password: "auth.password_required";
+      secret: "/v1/auth/client-secret/rotate";
+      api_key: "Enter your API key";
+      csrf_token: "INVALID_CSRF_TOKEN_ERROR";
+    };
+  };
+}
+`
+	if res := CheckFileWriteSecretsDetailed("web/src/api/schema.d.ts", schemaDTS, nil); res.Blocked {
+		t.Fatalf("expected TypeScript schema.d.ts allowed, got blocked: %+v", res)
+	}
+
+	// 2. Go struct & variable assignments must NEVER false-positive.
+	goSrc := `package auth
+
+import "os"
+
+type Config struct {
+	Password     string
+	ClientSecret string
+	APIKey       string
+	PrivateKey   []byte
+}
+
+func build(req Request, cfg Config) Config {
+	secret := req.ClientSecret
+	password := cfg.Password
+	apiKey := os.Getenv("API_KEY")
+	privateKey := []byte(req.RawKey)
+	return Config{
+		Password:     password,
+		ClientSecret: secret,
+		APIKey:       apiKey,
+		PrivateKey:   privateKey,
+	}
+}
+`
+	if res := CheckFileWriteSecretsDetailed("internal/auth/service.go", goSrc, nil); res.Blocked {
+		t.Fatalf("expected Go struct/var assignments allowed, got blocked: %+v", res)
+	}
+
+	// 3. React JSX components with password/secret props must NEVER false-positive.
+	jsxSrc := `export function LoginForm({ form, state, setPassword }: Props) {
+  return (
+    <form>
+      <TextField
+        name="password"
+        type="password"
+        label="Current Password"
+        placeholder="Enter your password"
+        value={form.password}
+        onChange={(e) => setPassword(e.target.value)}
+      />
+      <OAuthPanel client_secret={state.clientSecret} csrf_token={state.csrfToken} />
+      <HelpText password="auth.password_required" secret="client_secret_basic" />
+    </form>
+  );
+}
+`
+	if res := CheckFileWriteSecretsDetailed("web/src/components/LoginForm.tsx", jsxSrc, nil); res.Blocked {
+		t.Fatalf("expected React JSX allowed, got blocked: %+v", res)
+	}
+
+	// 4. SSH diagnostic commands must NEVER false-positive.
+	sshDiagnostics := []string{
+		`ssh oci "systemctl status api-gateway && journalctl -u api-gateway -n 50 | grep -i password"`,
+		`ssh oci "grep -rn 'password: string' /srv/app/web/src/api/schema.d.ts"`,
+		`ssh oci "cat /etc/app/config.yaml | grep -E 'secret|password' | head -n 5"`,
+		`ssh oci "kubectl get secret app-secret -o jsonpath='{.metadata.name}'"`,
+		`ssh oci "python3 -c 'import os; secret = os.environ.get(\"SECRET\")'"`,
+		`ssh oci "echo password=cfg.Password secret=req.ClientSecret"`,
+	}
+	for _, cmd := range sshDiagnostics {
+		if res := CheckCommandSecretsDetailed(cmd); res.Blocked {
+			t.Errorf("expected SSH diagnostic command allowed, got %+v for %q", res, cmd)
+		}
+	}
+}
+
+func TestSecretGuardDetailedHardVsHeuristicAndIgnorePaths(t *testing.T) {
+	// 1. Real high-entropy quoted secret -> blocked as heuristic with <file>:<line>, PayloadHash, zero echo.
+	heurSecret := "k9Xm" + "2pQ8" + "vR4w" + "Z7nL" + "3jT5"
+	src := "package cfg\n\nconst fallback = 1\nconst apiSecret = \"" + heurSecret + "\"\n"
+	res := CheckFileWriteSecretsDetailed("internal/app/config.go", src, nil)
+	if !res.Blocked || !res.IsHeuristic || res.Rule != "secret_pattern" || res.Line != 4 || res.File != "config.go" {
+		t.Fatalf("unexpected heuristic result: %+v", res)
+	}
+	if res.PayloadHash == "" {
+		t.Fatalf("expected non-empty PayloadHash")
+	}
+	if !strings.Contains(res.Reason, "[heuristic]") || !strings.Contains(res.Reason, "config.go:4") {
+		t.Fatalf("expected [heuristic] and config.go:4 in reason, got %q", res.Reason)
+	}
+	if strings.Contains(res.Reason, heurSecret) {
+		t.Fatalf("reason MUST NOT echo secret: %q", res.Reason)
+	}
+
+	// PayloadHash is deterministic and changes on 1-byte modification.
+	resSame := CheckFileWriteSecretsDetailed("internal/app/config.go", src, nil)
+	resDiff := CheckFileWriteSecretsDetailed("internal/app/config.go", src+" ", nil)
+	if resSame.PayloadHash != res.PayloadHash || resDiff.PayloadHash == res.PayloadHash {
+		t.Fatalf("PayloadHash determinism/sensitivity check failed: same=%s diff=%s orig=%s", resSame.PayloadHash, resDiff.PayloadHash, res.PayloadHash)
+	}
+
+	// 2. ignoreHeuristicPaths exempts heuristic secret_pattern ONLY (supports exact, dir prefix, glob, **).
+	for _, pats := range [][]string{
+		{"internal/app/config.go"},
+		{"internal/app/"},
+		{"internal/app/**"},
+		{"*.go"},
+		{"**/*.go"},
+	} {
+		if got := CheckFileWriteSecretsDetailed("/repo/internal/app/config.go", src, pats); got.Blocked {
+			t.Errorf("expected heuristic secret exempted by ignoreHeuristicPaths=%v, got %+v", pats, got)
+		}
+	}
+
+	// 3. ALL Hard Axiom prefixes MUST block even when path is in ignoreHeuristicPaths (including "*").
+	wildcardIgnore := []string{"*", "**/*", "internal/app/config.go", ".env"}
+	hardSamples := []struct {
+		name  string
+		token string
+		line  string
+		rule  string
+	}{
+		{"aws", "AKIA" + strings.Repeat("Z1X2", 4), `k = "AKIA` + strings.Repeat("Z1X2", 4) + `"`, "aws_access_key"},
+		{"vault", "hvs." + strings.Repeat("Ca9_", 6), `t = "hvs.` + strings.Repeat("Ca9_", 6) + `"`, "vault_token"},
+		{"ghp", "ghp_" + strings.Repeat("a1B2", 9), `t = "ghp_` + strings.Repeat("a1B2", 9) + `"`, "github_classic_token"},
+		{"gh_pat", "github_pat_" + "11ABCDEFG0123456789_" + strings.Repeat("a1B2", 4), `t = "github_pat_` + "11ABCDEFG0123456789_" + strings.Repeat("a1B2", 4) + `"`, "github_fine_grained_token"},
+		{"glpat", "glpat-" + strings.Repeat("Xy9_", 6), `t = "glpat-` + strings.Repeat("Xy9_", 6) + `"`, "gitlab_pat"},
+		{"slack", "xoxb-" + "1234567890-abcdef123456", `t = "xoxb-` + "1234567890-abcdef123456" + `"`, "slack_token"},
+		{"sk", "sk-" + strings.Repeat("k9Xm", 7), `t = "sk-` + strings.Repeat("k9Xm", 7) + `"`, "api_key_sk"},
+		{"google", "AIza" + "SyD1234567890abcdefghijkLMN", `t = "AIza` + "SyD1234567890abcdefghijkLMN" + `"`, "google_api_key"},
+		{"pem", "PRIVATE KEY", "-----BEGIN OPENSSH " + "PRIVATE KEY-----", "private_key_pem"},
+		{"bearer", "AbCdEf1234567890_XyZwVu98", "Authorization: Bearer " + "AbCdEf1234567890_XyZwVu98", "bearer_token"},
+		{"csrf", "9f8e7d6c-5b4a-3210-abcd", "x-antigravity-csrf-token: " + "9f8e7d6c-5b4a-3210-abcd", "antigravity_csrf_token"},
+		{"bao", "realvalue1234567890", `bao_token="` + "realvalue1234567890" + `"`, "bao_token"},
+	}
+	for _, tc := range hardSamples {
+		got := CheckFileWriteSecretsDetailed("internal/app/config.go", "line1\n"+tc.line+"\n", wildcardIgnore)
+		if !got.Blocked || got.IsHeuristic || got.Rule != tc.rule || got.Line != 2 {
+			t.Errorf("hard sample %s MUST NOT be bypassed by ignoreHeuristicPaths: got %+v", tc.name, got)
+		}
+		if !strings.Contains(got.Reason, "[hard]") || !strings.Contains(got.Reason, "config.go:2") {
+			t.Errorf("hard sample %s reason missing [hard] or config.go:2: %q", tc.name, got.Reason)
+		}
+		if tc.name != "pem" && strings.Contains(got.Reason, tc.token) {
+			t.Errorf("hard sample %s reason MUST NOT echo token: %q", tc.name, got.Reason)
+		}
+	}
+	// Plaintext secret file MUST NOT be bypassed by ignoreHeuristicPaths.
+	if got := CheckFileWriteSecretsDetailed(".env", "FOO=bar\n", wildcardIgnore); !got.Blocked || got.IsHeuristic {
+		t.Fatalf("expected .env blocked as Hard Axiom even with wildcard ignoreHeuristicPaths, got %+v", got)
+	}
+
+	// 4. Hard Axiom on a later line MUST trump a Heuristic hit on an earlier line (anti-smuggling invariant).
+	ghp := "ghp_" + strings.Repeat("a1B2", 9)
+	mixed := "package app\nconst password = \"" + heurSecret + "\"\nconst ok = 1\nconst tok = \"" + ghp + "\"\n"
+	mixedRes := CheckFileWriteSecretsDetailed("internal/app/mixed.go", mixed, nil)
+	if !mixedRes.Blocked || mixedRes.IsHeuristic || mixedRes.Rule != "github_classic_token" || mixedRes.Line != 4 {
+		t.Fatalf("expected Hard Axiom on line 4 to trump heuristic on line 2, got %+v", mixedRes)
+	}
+
+	// 5. Command mode: real CLI header/form heuristic secret is blocked on remote host, allowed on loopback.
+	cmdRes := CheckCommandSecretsDetailed(`curl -H "X-API-Key: ` + heurSecret + `" https://api.example.com/v1/me`)
+	if !cmdRes.Blocked || !cmdRes.IsHeuristic || cmdRes.Rule != "secret_pattern" || strings.Contains(cmdRes.Reason, heurSecret) {
+		t.Fatalf("expected remote curl with heuristic API key blocked without echo, got %+v", cmdRes)
+	}
+	if localRes := CheckCommandSecretsDetailed(`curl -H "X-API-Key: ` + heurSecret + `" http://127.0.0.1:8080/v1/me`); localRes.Blocked {
+		t.Fatalf("expected loopback curl allowed, got %+v", localRes)
+	}
+
+	// 6. Git diff detailed: exact line numbers, ignoreHeuristicPaths skips heuristic but NEVER Hard Axiom.
+	ctx := context.Background()
+	wt := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", wt}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(wt, "docs.ts"), []byte("export const a = 1\nexport const b = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "docs.ts")
+	runGit("commit", "-m", "init")
+
+	// Add heuristic secret on line 3.
+	if err := os.WriteFile(filepath.Join(wt, "docs.ts"), []byte("export const a = 1\nexport const b = 2\nexport const secret = \""+heurSecret+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "docs.ts")
+	diffHeur := CheckGitDiffSecretsDetailed(ctx, wt, true, nil)
+	if !diffHeur.Blocked || !diffHeur.IsHeuristic || diffHeur.File != "docs.ts" || diffHeur.Line != 3 || diffHeur.PayloadHash == "" {
+		t.Fatalf("unexpected staged heuristic diff result: %+v", diffHeur)
+	}
+	if !strings.Contains(diffHeur.Reason, "docs.ts:3") || !strings.Contains(diffHeur.Reason, "[heuristic]") {
+		t.Fatalf("expected docs.ts:3 and [heuristic] in reason, got %q", diffHeur.Reason)
+	}
+	// Exempt via ignoreHeuristicPaths -> allowed!
+	if exempted := CheckGitDiffSecretsDetailed(ctx, wt, true, []string{"docs.ts"}); exempted.Blocked {
+		t.Fatalf("expected heuristic diff exempted by ignoreHeuristicPaths, got %+v", exempted)
+	}
+	// Now add Hard Axiom on line 4 -> MUST block even with docs.ts in ignoreHeuristicPaths!
+	if err := os.WriteFile(filepath.Join(wt, "docs.ts"), []byte("export const a = 1\nexport const b = 2\nexport const secret = \""+heurSecret+"\"\nexport const tok = \""+ghp+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "docs.ts")
+	diffHard := CheckGitDiffSecretsDetailed(ctx, wt, true, []string{"docs.ts"})
+	if !diffHard.Blocked || diffHard.IsHeuristic || diffHard.Rule != "github_classic_token" || diffHard.Line != 4 {
+		t.Fatalf("expected Hard Axiom on line 4 to block despite ignoreHeuristicPaths, got %+v", diffHard)
+	}
+}
+
+func generateLargeSchemaDTS(blocks int) string {
+	var b strings.Builder
+	b.Grow(blocks * 260)
+	b.WriteString("export interface components {\n  schemas: {\n")
+	for i := 0; i < blocks; i++ {
+		fmt.Fprintf(&b, "    Model%d: {\n", i)
+		b.WriteString("      id: string;\n")
+		b.WriteString("      email: string;\n")
+		b.WriteString("      password: string;\n")
+		b.WriteString("      client_secret?: string | null;\n")
+		b.WriteString("      access_token?: string;\n")
+		b.WriteString("      status: \"active\" | \"inactive\";\n")
+		b.WriteString("      created_at: string;\n")
+		b.WriteString("    };\n")
+	}
+	b.WriteString("  };\n}\n")
+	return b.String()
+}
+
+func TestSecretGuardLargeSchemaDTSFastPath(t *testing.T) {
+	// ~5,000+ lines of OpenAPI TypeScript definitions.
+	large := generateLargeSchemaDTS(600)
+	start := time.Now()
+	res := CheckFileWriteSecretsDetailed("web/src/api/schema.d.ts", large, nil)
+	elapsed := time.Since(start)
+	if res.Blocked {
+		t.Fatalf("expected large schema.d.ts allowed, got %+v", res)
+	}
+	// Fast-path pre-filtering should scan ~5,000 lines well under 250ms even under -race.
+	if elapsed > 250*time.Millisecond {
+		t.Errorf("large schema.d.ts scan took %v (expected < 250ms fast-path)", elapsed)
+	}
+}
+
+func BenchmarkCheckFileWriteSecretsLargeSchemaDTS(b *testing.B) {
+	large := generateLargeSchemaDTS(1000) // ~9,000 lines
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if res := CheckFileWriteSecretsDetailed("web/src/api/schema.d.ts", large, nil); res.Blocked {
+			b.Fatalf("unexpected block: %+v", res)
+		}
 	}
 }

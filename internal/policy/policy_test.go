@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -772,5 +773,268 @@ func TestUpsertOrRefreshDecisionDedupeAndAuditImmutability(t *testing.T) {
 	repos, err := eng.ListDecisionRepos(ctx)
 	if err != nil || len(repos) != 2 || repos[0] != "/repo-alpha" || repos[1] != "/repo-beta" {
 		t.Fatalf("ListDecisionRepos = (%v, %v), want [/repo-alpha /repo-beta]", repos, err)
+	}
+}
+
+func TestSecretDetectionHardVsHeuristic(t *testing.T) {
+	// 1. All Hard Axiom formats MUST be classified as IsHeuristic=false.
+	hardCases := []struct {
+		name     string
+		line     string
+		wantRule string
+	}{
+		{"aws", `const k = "` + "AKIA" + strings.Repeat("Z1X2", 4) + `"`, "aws_access_key"},
+		{"vault", `token=` + "hvs." + strings.Repeat("Ca9_", 6), "vault_token"},
+		{"ghp", `const g = "` + "ghp_" + strings.Repeat("a1B2", 9) + `"`, "github_classic_token"},
+		{"gh_pat", `const g = "` + "github_pat_" + "11ABCDEFG0123456789_" + strings.Repeat("a1B2", 4) + `"`, "github_fine_grained_token"},
+		{"glpat", `const g = "` + "glpat-" + strings.Repeat("Xy9_", 6) + `"`, "gitlab_pat"},
+		{"slack", `const s = "` + "xoxb-" + "1234567890-abcdef123456" + `"`, "slack_token"},
+		{"sk", `const s = "` + "sk-" + strings.Repeat("k9Xm", 7) + `"`, "api_key_sk"},
+		{"google", `const g = "` + "AIza" + "SyD1234567890abcdefghijkLMN" + `"`, "google_api_key"},
+		{"pem", "-----BEGIN RSA " + "PRIVATE KEY-----", "private_key_pem"},
+		{"bearer24", "Authorization: Bearer " + "AbCdEf1234567890_XyZwVu98", "bearer_token"},
+		{"bearer_json", `"Authorization": "Bearer ` + "AbCdEf1234567890_XyZwVu98" + `"`, "bearer_token"},
+		{"csrf_hdr", `x-antigravity-csrf-token: ` + "9f8e7d6c-5b4a-3210-abcd", "antigravity_csrf_token"},
+		{"bao_token", `bao_token="` + "realvalue1234567890" + `" # example`, "bao_token"},
+	}
+	for _, tc := range hardCases {
+		m, ok := DetectSecretInLine(tc.line, false)
+		if !ok || m.IsHeuristic || m.Rule != tc.wantRule {
+			t.Errorf("hard case %s: DetectSecretInLine = (%+v, %v), want rule=%q IsHeuristic=false", tc.name, m, ok, tc.wantRule)
+		}
+		if err := CheckZeroSecretExfil([]byte(tc.line)); !errors.Is(err, ErrSecretExfil) {
+			t.Errorf("hard case %s: CheckZeroSecretExfil = %v, want ErrSecretExfil", tc.name, err)
+		}
+	}
+
+	// 2. Legitimate code expressions, type annotations, i18n keys, URLs, env refs, and placeholders MUST be allowed.
+	cleanLines := []string{
+		`  password: string;`,
+		`  client_secret?: string | null;`,
+		`  csrf_token?: string;`,
+		`  access_token: components["schemas"]["Token"];`,
+		`  api_key: boolean;`,
+		`  private_key: undefined;`,
+		`  secret := req.ClientSecret`,
+		`  password: cfg.Password,`,
+		`  api_key := os.Getenv("API_KEY")`,
+		`  private_key := []byte(rawKey)`,
+		`  password: form.password`,
+		`  secret: "client_secret_basic"`,
+		`  password: "auth.password_required"`,
+		`  secret: "/v1/auth/client-secret/rotate"`,
+		`  api_key: "https://docs.example.com/api-key"`,
+		`  api_key: "OAUTH_CLIENT_API_KEY"`,
+		`  password = "${DB_PASSWORD}"`,
+		`  secret = "$CLIENT_SECRET"`,
+		`  password = "<your-password-here>"`,
+		`  password = "dummy_password_12345678"`,
+		`  secret = "my_test_secret_12345678"`,
+		`  api_key = "mock_api_key_9876543210"`,
+		`  password = "aaaaaaaaaaaaaaaaaaaa"`,
+		`  password = "short123"`,
+		`  password = "Enter your current password"`,
+		`  req.Header.Set("x-antigravity-csrf-token", csrfToken)`,
+		`  'x-antigravity-csrf-token': req.CSRFToken`,
+		`  bao_token: cfg.BaoToken`,
+		`  Authorization: Bearer aaaaaaaaaaaaaaaaaaaaaaaa`,
+		`  Authorization: Bearer <TOKEN_PLACEHOLDER_VALUE_12345>`,
+	}
+	for _, line := range cleanLines {
+		if m, ok := DetectSecretInLine(line, false); ok {
+			t.Errorf("expected clean line allowed, got (%+v): %s", m, line)
+		}
+		if err := CheckZeroSecretExfil([]byte(line)); err != nil {
+			t.Errorf("expected CheckZeroSecretExfil nil for %q, got %v", line, err)
+		}
+	}
+
+	// 3. Real high-entropy quoted literals MUST be caught as Heuristic secret_pattern.
+	heuristicLines := []string{
+		`const password = "` + "P@ssw0rd!9xK" + `"`,                                 // len 12, 4 char classes
+		`secret := "` + "k9Xm2pQ8vR4wZ7nL3jT5" + `"`,                                // len 20, entropy > 4.0
+		`"api_key": "` + "9f8e7d6c5b4a3210fedcba98" + `"`,                           // len 24 hex, entropy > 3.8
+		`private_key = '` + "Tr0ub4dor&3!xYz9" + `'`,                                // single-quoted
+		"access_token := `" + "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.a1B2c3D4" + "`", // backtick JWT
+	}
+	for _, line := range heuristicLines {
+		m, ok := DetectSecretInLine(line, false)
+		if !ok || !m.IsHeuristic || m.Rule != "secret_pattern" {
+			t.Errorf("expected heuristic secret_pattern for %q, got (%+v, %v)", line, m, ok)
+		}
+		if err := CheckZeroSecretExfil([]byte(line)); !errors.Is(err, ErrSecretExfil) {
+			t.Errorf("expected CheckZeroSecretExfil ErrSecretExfil for %q, got %v", line, err)
+		}
+	}
+}
+
+func TestSecretHeuristicApprovalLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	opKP, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	// Verify RequiresOperatorSignature matches L3_MUTATION_APPROVAL semantics.
+	secCard := model.DecisionCard{Kind: DecisionKindSecretHeuristic, Tier: "L3"}
+	if RequiresOperatorSignature(secCard, false) {
+		t.Fatalf("L3_SECRET_HEURISTIC_APPROVAL without operatorPub must be UI-approvable")
+	}
+	if !RequiresOperatorSignature(secCard, true) {
+		t.Fatalf("L3_SECRET_HEURISTIC_APPROVAL with operatorPub must require operator signature")
+	}
+	// Even if Tier is omitted, Kind alone enforces operator signature policy.
+	if !RequiresOperatorSignature(model.DecisionCard{Kind: DecisionKindSecretHeuristic}, true) {
+		t.Fatalf("L3_SECRET_HEURISTIC_APPROVAL must require operator sig when operatorPub set regardless of Tier")
+	}
+
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "sess-sec-1", RepoRoot: "/repo", Status: model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Engine without operatorPub (local Control Room UI approval).
+	localEng, err := New(st, Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hash1 := "sha256-payload-hash-1"
+	card, refreshed, err := localEng.UpsertPendingSecretHeuristicDecision(
+		ctx, "/repo", "sess-sec-1", hash1, "Approve heuristic secret in config.ts:12",
+		json.RawMessage(`{"file":"config.ts","line":12,"rule":"secret_pattern"}`),
+	)
+	if err != nil {
+		t.Fatalf("UpsertPendingSecretHeuristicDecision: %v", err)
+	}
+	if refreshed || card.Kind != DecisionKindSecretHeuristic || card.Tier != "L3" || card.DiffTreeHash != hash1 || card.HitCount != 1 {
+		t.Fatalf("unexpected created card: refreshed=%v card=%+v", refreshed, card)
+	}
+	if card.ExpiresAt == nil || !card.ExpiresAt.Equal(now.Add(45*time.Minute)) {
+		t.Fatalf("expected 45m TTL, got %v", card.ExpiresAt)
+	}
+
+	// Duplicate pending upsert refreshes in place and increments hit_count.
+	now = now.Add(5 * time.Minute)
+	card2, refreshed, err := localEng.UpsertPendingSecretHeuristicDecision(
+		ctx, "/repo", "sess-sec-1", hash1, "Approve heuristic secret in config.ts:12 (retry)",
+		json.RawMessage(`{"file":"config.ts","line":12,"rule":"secret_pattern","attempt":2}`),
+	)
+	if err != nil || !refreshed || card2.DecisionID != card.DecisionID || card2.HitCount != 2 {
+		t.Fatalf("expected in-place refresh, got err=%v refreshed=%v card=%+v", err, refreshed, card2)
+	}
+
+	// session_pattern scope MUST be rejected both via explicit Scope and via Note convention.
+	if _, err := localEng.ResolveDecision(ctx, ResolveDecisionRequest{
+		DecisionID:           card.DecisionID,
+		Status:               "approved",
+		ExpectedDiffTreeHash: hash1,
+		Scope:                DecisionScopeSessionPattern,
+		LocalHumanUI:         true,
+	}); err == nil {
+		t.Fatalf("expected session_pattern scope rejected for L3_SECRET_HEURISTIC_APPROVAL")
+	}
+	if _, err := localEng.ResolveDecision(ctx, ResolveDecisionRequest{
+		DecisionID:           card.DecisionID,
+		Status:               "approved",
+		ExpectedDiffTreeHash: hash1,
+		Note:                 "scope=session_pattern",
+		LocalHumanUI:         true,
+	}); err == nil {
+		t.Fatalf("expected note scope=session_pattern rejected for L3_SECRET_HEURISTIC_APPROVAL")
+	}
+
+	// Approve one-shot via local UI (no operatorPub).
+	if _, err := localEng.ResolveDecision(ctx, ResolveDecisionRequest{
+		DecisionID:           card.DecisionID,
+		Status:               "approved",
+		ExpectedDiffTreeHash: hash1,
+		Note:                 "verified false positive",
+		LocalHumanUI:         true,
+	}); err != nil {
+		t.Fatalf("local UI approve failed: %v", err)
+	}
+
+	// Wrong session or wrong payloadHash must NOT consume.
+	if ok, _, err := localEng.ConsumeApprovedSecretHeuristicDecision(ctx, "sess-other", hash1); err != nil || ok {
+		t.Fatalf("wrong session must not consume: ok=%v err=%v", ok, err)
+	}
+	if ok, _, err := localEng.ConsumeApprovedSecretHeuristicDecision(ctx, "sess-sec-1", "sha256-different"); err != nil || ok {
+		t.Fatalf("wrong payloadHash must not consume: ok=%v err=%v", ok, err)
+	}
+
+	// Concurrent consume attempts: strictly ONE caller succeeds!
+	var consumedCount atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, id, err := localEng.ConsumeApprovedSecretHeuristicDecision(ctx, "sess-sec-1", hash1); err == nil && ok && id == card.DecisionID {
+				consumedCount.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if consumedCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 concurrent consume to succeed, got %d", consumedCount.Load())
+	}
+
+	// Replay after consume must fail and card status must be consumed.
+	if ok, _, err := localEng.ConsumeApprovedSecretHeuristicDecision(ctx, "sess-sec-1", hash1); err != nil || ok {
+		t.Fatalf("second consume must fail: ok=%v err=%v", ok, err)
+	}
+	after, err := localEng.GetDecision(ctx, card.DecisionID)
+	if err != nil || after.Status != "consumed" {
+		t.Fatalf("expected card status consumed, got %+v err=%v", after, err)
+	}
+
+	// Engine WITH operatorPub requires valid Ed25519 signature; unsigned LocalHumanUI is rejected.
+	signedEng, err := New(st, Config{OperatorPub: opKP.Public, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash2 := "sha256-payload-hash-2"
+	cardSigned, _, err := signedEng.UpsertPendingSecretHeuristicDecision(ctx, "/repo", "sess-sec-1", hash2, "Signed approval test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := signedEng.ResolveDecision(ctx, ResolveDecisionRequest{
+		DecisionID:           cardSigned.DecisionID,
+		Status:               "approved",
+		ExpectedDiffTreeHash: hash2,
+		LocalHumanUI:         true,
+	}); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature when operatorPub is configured, got %v", err)
+	}
+	signedReq, err := SignResolveDecisionRequest(opKP.Private, ResolveDecisionRequest{
+		DecisionID:           cardSigned.DecisionID,
+		Status:               "approved",
+		ExpectedDiffTreeHash: hash2,
+		Nonce:                "sec-heur-nonce-1",
+		ExpiresAt:            now.Add(5 * time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := signedEng.ResolveDecision(ctx, signedReq); err != nil {
+		t.Fatalf("signed resolve failed: %v", err)
+	}
+
+	// Approved card expires after 10m window -> cannot be consumed and ExpireStaleL3Decisions marks it expired.
+	now = now.Add(11 * time.Minute)
+	if ok, _, err := signedEng.ConsumeApprovedSecretHeuristicDecision(ctx, "sess-sec-1", hash2); err != nil || ok {
+		t.Fatalf("expired approval (>10m) must not be consumed: ok=%v err=%v", ok, err)
+	}
+	nExp, err := signedEng.ExpireStaleL3Decisions(ctx, 45*time.Minute, 10*time.Minute)
+	if err != nil || nExp != 1 {
+		t.Fatalf("expected 1 expired L3_SECRET_HEURISTIC_APPROVAL, got n=%d err=%v", nExp, err)
+	}
+	expiredCard, err := signedEng.GetDecision(ctx, cardSigned.DecisionID)
+	if err != nil || expiredCard.Status != "expired" {
+		t.Fatalf("expected status=expired, got %+v err=%v", expiredCard, err)
 	}
 }

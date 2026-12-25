@@ -18,7 +18,11 @@ import (
 )
 
 const (
-	defaultDecisionTTL = 45 * time.Minute
+	defaultDecisionTTL   = 45 * time.Minute
+	defaultApprovedL3TTL = 10 * time.Minute
+
+	// DecisionKindSecretHeuristic is the L3 one-shot approval kind for heuristic secret-guard false positives.
+	DecisionKindSecretHeuristic = "L3_SECRET_HEURISTIC_APPROVAL"
 
 	// DecisionScopeOneShot is the default single-use CanonicalASTHash approval scope.
 	DecisionScopeOneShot = "one_shot"
@@ -70,6 +74,7 @@ func requiresOperatorSig(card model.DecisionCard, targetStatus string) bool {
 	}
 	return strings.EqualFold(card.Tier, "L3") ||
 		card.Kind == "L3_MUTATION_APPROVAL" ||
+		card.Kind == DecisionKindSecretHeuristic ||
 		card.Kind == "CONSTITUTION_AMENDMENT"
 }
 
@@ -426,16 +431,16 @@ func (e *Engine) ListDecisionRepos(ctx context.Context) ([]string, error) {
 	return out, rows.Err()
 }
 
-// ExpireStaleL3Decisions expires pending L3_MUTATION_APPROVAL cards past expires_at (or older than
-// pendingTTL when expires_at is empty) or referencing non-existent/done sessions, and approved
-// L3_MUTATION_APPROVAL cards whose resolved_at is older than approvedTTL.
+// ExpireStaleL3Decisions expires pending L3_MUTATION_APPROVAL and L3_SECRET_HEURISTIC_APPROVAL
+// cards past expires_at (or older than pendingTTL when expires_at is empty) or referencing
+// non-existent/done sessions, and approved cards whose resolved_at is older than approvedTTL.
 // CONSTITUTION_AMENDMENT and BUDGET_OR_LOOP_BREACH cards are exempt from short TTL expiry.
 func (e *Engine) ExpireStaleL3Decisions(ctx context.Context, pendingTTL, approvedTTL time.Duration) (int64, error) {
 	if pendingTTL <= 0 {
 		pendingTTL = defaultDecisionTTL
 	}
 	if approvedTTL <= 0 {
-		approvedTTL = 10 * time.Minute
+		approvedTTL = defaultApprovedL3TTL
 	}
 	now := e.Now()
 	nowStr := FormatTimestamp(now)
@@ -453,7 +458,7 @@ func (e *Engine) ExpireStaleL3Decisions(ctx context.Context, pendingTTL, approve
 			        WHEN note = '' THEN 'expired: stale or session ended'
 			        ELSE note || '; expired: stale or session ended'
 			    END
-			WHERE kind = 'L3_MUTATION_APPROVAL'
+			WHERE kind IN ('L3_MUTATION_APPROVAL', 'L3_SECRET_HEURISTIC_APPROVAL')
 			  AND status = 'pending'
 			  AND (
 			      (expires_at != '' AND expires_at < ?)
@@ -491,12 +496,12 @@ func (e *Engine) ExpireStaleL3Decisions(ctx context.Context, pendingTTL, approve
 			        WHEN note = '' THEN 'expired: approval window elapsed'
 			        ELSE note || '; expired: approval window elapsed'
 			    END
-			WHERE kind = 'L3_MUTATION_APPROVAL'
+			WHERE kind IN ('L3_MUTATION_APPROVAL', 'L3_SECRET_HEURISTIC_APPROVAL')
 			  AND status = 'approved'
 			  AND resolved_at != ''
 			  AND (
 			      (COALESCE(json_extract(evidence_json, '$.scope'), '') != 'session_pattern' AND resolved_at < ?)
-			      OR (json_extract(evidence_json, '$.scope') = 'session_pattern' AND resolved_at < ?)
+			      OR (kind = 'L3_MUTATION_APPROVAL' AND json_extract(evidence_json, '$.scope') = 'session_pattern' AND resolved_at < ?)
 			  )`,
 			nowStr, nowStr, approvedCutoff, sessionPatternCutoff,
 		)
@@ -916,4 +921,105 @@ func (e *Engine) HasSessionPatternApproval(ctx context.Context, sessionID, cmdLi
 		}
 	}
 	return false, "", rows.Err()
+}
+
+// UpsertPendingSecretHeuristicDecision creates or refreshes a pending L3_SECRET_HEURISTIC_APPROVAL
+// card bound strictly to (sessionID, payloadHash) using the standard 45-minute pending TTL.
+// Returns (card, refreshed, err).
+func (e *Engine) UpsertPendingSecretHeuristicDecision(
+	ctx context.Context,
+	repoUID, sessionID, payloadHash, title string,
+	evidence json.RawMessage,
+) (model.DecisionCard, bool, error) {
+	hash := strings.TrimSpace(payloadHash)
+	if hash == "" {
+		return model.DecisionCard{}, false, errors.New("secret heuristic decision requires non-empty payloadHash")
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return model.DecisionCard{}, false, errors.New("secret heuristic decision requires non-empty sessionID")
+	}
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		cleanTitle = "Approve heuristic secret-guard exception"
+	}
+	return e.UpsertOrRefreshDecision(ctx, model.DecisionCard{
+		Kind:         DecisionKindSecretHeuristic,
+		Tier:         "L3",
+		RepoUID:      strings.TrimSpace(repoUID),
+		SessionID:    sid,
+		DiffTreeHash: hash,
+		Title:        cleanTitle,
+		Evidence:     evidence,
+	}, defaultDecisionTTL)
+}
+
+// ConsumeApprovedSecretHeuristicDecision atomically consumes a single approved one-shot
+// L3_SECRET_HEURISTIC_APPROVAL decision matching (sessionID, payloadHash) within the
+// 10-minute approval window. Returns (consumed, decisionID, err).
+func (e *Engine) ConsumeApprovedSecretHeuristicDecision(
+	ctx context.Context,
+	sessionID, payloadHash string,
+) (bool, string, error) {
+	sid := strings.TrimSpace(sessionID)
+	hash := strings.TrimSpace(payloadHash)
+	if sid == "" || hash == "" {
+		return false, "", nil
+	}
+	now := e.Now()
+	nowStr := FormatTimestamp(now)
+	cutoff := FormatTimestamp(now.Add(-defaultApprovedL3TTL))
+
+	var (
+		consumed bool
+		decID    string
+	)
+	err := e.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		err := conn.QueryRowContext(ctx, `
+			SELECT decision_id
+			FROM decision_queue
+			WHERE kind = ?
+			  AND status = 'approved'
+			  AND session_id = ?
+			  AND diff_tree_hash = ?
+			  AND COALESCE(json_extract(evidence_json, '$.scope'), '') != 'session_pattern'
+			  AND resolved_at != ''
+			  AND resolved_at >= ?
+			ORDER BY resolved_at DESC
+			LIMIT 1`,
+			DecisionKindSecretHeuristic, sid, hash, cutoff,
+		).Scan(&decID)
+		if errors.Is(err, sql.ErrNoRows) {
+			decID = ""
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("lookup approved secret heuristic decision: %w", err)
+		}
+		if decID == "" {
+			return nil
+		}
+		res, err := conn.ExecContext(ctx, `
+			UPDATE decision_queue
+			SET status = 'consumed', updated_at = ?
+			WHERE decision_id = ? AND status = 'approved'`,
+			nowStr, decID,
+		)
+		if err != nil {
+			return fmt.Errorf("consume approved secret heuristic decision %s: %w", decID, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		consumed = n == 1
+		if !consumed {
+			decID = ""
+		}
+		return nil
+	})
+	if err != nil {
+		return false, "", err
+	}
+	return consumed, decID, nil
 }
