@@ -1349,3 +1349,371 @@ func TestRunWorkerPeriodicSubagentSyncAndNegativeCacheEfficiency(t *testing.T) {
 		t.Fatalf("worker-new-sub should only be queried once (cached in DB thereafter), got %d", subCalls)
 	}
 }
+
+type hookableRunner struct {
+	fakeRunner
+	onInspect func(recipientID string)
+}
+
+func (h *hookableRunner) InspectRecipient(ctx context.Context, recipientID string) RecipientState {
+	if h.onInspect != nil {
+		h.onInspect(recipientID)
+	}
+	return h.fakeRunner.InspectRecipient(ctx, recipientID)
+}
+
+func TestSubagentRerouteUnregisteredGuardsConcurrencyAndRollback(t *testing.T) {
+	ctx := context.Background()
+
+	// --- 1. Unregistered subagent reroute persists recipient_session=rootID so cooldown,
+	//        pair_pingpong_cooldown, recipient_hourly_cap, and root_already_notified ALL match rootID
+	//        even when NO subagent has a row in `sessions`. ---
+	t.Run("unregistered_subagent_reroute_guards", func(t *testing.T) {
+		st := openTestStore(t)
+		now := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+		cfg := Config{
+			RecipientCooldown: 30 * time.Second,
+			PairCooldown:      90 * time.Second, // longer than RecipientCooldown to isolate pair_pingpong_cooldown
+			MaxPerThread:      3,
+			MaxPerHour:        2,
+			GlobalCap15m:      20,
+			Now:               func() time.Time { return now },
+		}
+		// Intentionally do NOT upsert unreg-sub-1, unreg-sub-2, unreg-sub-3, or unreg-root in `sessions`.
+		runner := &fakeRunner{
+			states: map[string]RecipientState{
+				"unreg-sub-1": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "unreg-root"},
+				"unreg-sub-2": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "unreg-root"},
+				"unreg-sub-3": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "unreg-root"},
+				"unreg-root":  {Known: true, RunState: "RUN_STATE_IDLE"},
+			},
+		}
+
+		// 1a. First wake to unregistered subagent reroutes to unreg-root and updates DB recipient_session=unreg-root.
+		ev1, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+			ThreadID: "thr-unreg-1", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-a", RecipientSession: "unreg-sub-1",
+			Intent: "sync", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil || ev1.Status != StatusPending {
+			t.Fatalf("enqueue ev1 = (%+v, %v)", ev1, err)
+		}
+		dr1, err := DrainPending(ctx, st, cfg, runner)
+		if err != nil || dr1.Sent != 1 || runner.count() != 1 {
+			t.Fatalf("drain ev1 = (%+v, %v, sent=%d)", dr1, err, runner.count())
+		}
+		got1, err := GetEvent(ctx, st, ev1.EventID)
+		if err != nil || got1.Status != StatusSent || got1.RecipientSession != "unreg-root" {
+			t.Fatalf("rerouted ev1 in DB = (%+v, %v), want status=sent recipient_session=unreg-root", got1, err)
+		}
+
+		// 1b. Same (thread_id, round) to unregistered sibling subagent MUST hit root_already_notified.
+		evDupRound, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+			ThreadID: "thr-unreg-1", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-b", RecipientSession: "unreg-sub-2",
+			Intent: "sync", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil || evDupRound.Status != StatusPending {
+			t.Fatalf("enqueue evDupRound = (%+v, %v)", evDupRound, err)
+		}
+		drDup, err := DrainPending(ctx, st, cfg, runner)
+		if err != nil || drDup.Sent != 0 || drDup.Skipped != 1 {
+			t.Fatalf("drain evDupRound = (%+v, %v), want 0 sent / 1 skipped", drDup, err)
+		}
+		gotDup, _ := GetEvent(ctx, st, evDupRound.EventID)
+		if gotDup.SkipReason != "root_already_notified" {
+			t.Fatalf("evDupRound skip_reason = %q, want root_already_notified", gotDup.SkipReason)
+		}
+
+		// 1c. Different thread within RecipientCooldown (10s) to unreg-root directly AND to unreg-sub-2 MUST hit recipient_cooldown.
+		now = now.Add(10 * time.Second)
+		evDirectCD, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+			ThreadID: "thr-unreg-cd-direct", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-b", RecipientSession: "unreg-root",
+			Intent: "sync", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil || evDirectCD.Status != StatusSkipped || evDirectCD.SkipReason != "recipient_cooldown" {
+			t.Fatalf("direct root cooldown = (%+v, %v), want skipped/recipient_cooldown", evDirectCD, err)
+		}
+		evSibCD, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+			ThreadID: "thr-unreg-cd-sib", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-b", RecipientSession: "unreg-sub-2",
+			Intent: "sync", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil || evSibCD.Status != StatusPending {
+			t.Fatalf("enqueue evSibCD = (%+v, %v)", evSibCD, err)
+		}
+		drSibCD, err := DrainPending(ctx, st, cfg, runner)
+		if err != nil || drSibCD.Sent != 0 || drSibCD.Skipped != 1 {
+			t.Fatalf("drain evSibCD = (%+v, %v), want 0 sent / 1 skipped", drSibCD, err)
+		}
+		gotSibCD, _ := GetEvent(ctx, st, evSibCD.EventID)
+		if gotSibCD.SkipReason != "recipient_cooldown" {
+			t.Fatalf("sibling cooldown skip_reason = %q, want recipient_cooldown", gotSibCD.SkipReason)
+		}
+
+		// 1d. After RecipientCooldown (30s) expires but within PairCooldown (90s),
+		//     sender-a -> unreg-sub-2 on another thread MUST hit pair_pingpong_cooldown!
+		now = now.Add(35 * time.Second) // t+45s (> 30s recipient cooldown, < 90s pair cooldown)
+		evPair, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+			ThreadID: "thr-unreg-pair", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-a", RecipientSession: "unreg-sub-2",
+			Intent: "pingpong", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil || evPair.Status != StatusPending {
+			t.Fatalf("enqueue evPair = (%+v, %v)", evPair, err)
+		}
+		drPair, err := DrainPending(ctx, st, cfg, runner)
+		if err != nil || drPair.Sent != 0 || drPair.Skipped != 1 {
+			t.Fatalf("drain evPair = (%+v, %v), want 0 sent / 1 skipped", drPair, err)
+		}
+		gotPair, _ := GetEvent(ctx, st, evPair.EventID)
+		if gotPair.SkipReason != "pair_pingpong_cooldown" {
+			t.Fatalf("pair pingpong skip_reason = %q, want pair_pingpong_cooldown", gotPair.SkipReason)
+		}
+
+		// 1e. After PairCooldown expires, send 2nd wake via unregistered subagent (reaching MaxPerHour=2),
+		//     then after cooldown expires again, 3rd wake MUST hit recipient_hourly_cap!
+		now = now.Add(100 * time.Second) // t+145s
+		ev2, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+			ThreadID: "thr-unreg-2", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-c", RecipientSession: "unreg-sub-2",
+			Intent: "sync2", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil || ev2.Status != StatusPending {
+			t.Fatalf("enqueue ev2 = (%+v, %v)", ev2, err)
+		}
+		if dr2, err := DrainPending(ctx, st, cfg, runner); err != nil || dr2.Sent != 1 || runner.count() != 2 {
+			t.Fatalf("drain ev2 = (%+v, %v, sent=%d), want 1 sent (2 total)", dr2, err, runner.count())
+		}
+
+		now = now.Add(120 * time.Second) // t+265s (both cooldowns expired, still within 1h)
+		evHourDirect, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+			ThreadID: "thr-unreg-hour-direct", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-d", RecipientSession: "unreg-root",
+			Intent: "hour", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil || evHourDirect.Status != StatusSkipped || evHourDirect.SkipReason != "recipient_hourly_cap" {
+			t.Fatalf("direct hourly cap = (%+v, %v), want skipped/recipient_hourly_cap", evHourDirect, err)
+		}
+		evHourSub, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+			ThreadID: "thr-unreg-hour-sub", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-d", RecipientSession: "unreg-sub-3",
+			Intent: "hour", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil || evHourSub.Status != StatusPending {
+			t.Fatalf("enqueue evHourSub = (%+v, %v)", evHourSub, err)
+		}
+		drHourSub, err := DrainPending(ctx, st, cfg, runner)
+		if err != nil || drHourSub.Sent != 0 || drHourSub.Skipped != 1 {
+			t.Fatalf("drain evHourSub = (%+v, %v), want 0 sent / 1 skipped", drHourSub, err)
+		}
+		gotHourSub, _ := GetEvent(ctx, st, evHourSub.EventID)
+		if gotHourSub.SkipReason != "recipient_hourly_cap" {
+			t.Fatalf("subagent hourly cap skip_reason = %q, want recipient_hourly_cap", gotHourSub.SkipReason)
+		}
+	})
+
+	// --- 2. Concurrent sibling-subagent wakes MUST NOT double-wake the root ---
+	t.Run("concurrent_sibling_subagent_no_double_wake", func(t *testing.T) {
+		st := openTestStore(t)
+		now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+		cfg := Config{
+			RecipientCooldown: 60 * time.Second,
+			PairCooldown:      45 * time.Second,
+			MaxPerThread:      3,
+			MaxPerHour:        12,
+			GlobalCap15m:      20,
+			Now:               func() time.Time { return now },
+		}
+
+		// 2a. Unregistered sibling subagents drained concurrently: barrier in InspectRecipient forces
+		//     both workers to claim their events simultaneously before either reaches SendMessage.
+		for i, subID := range []string{"conc-sub-1", "conc-sub-2", "conc-sub-3"} {
+			if _, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+				ThreadID: "thr-conc-" + string(rune('a'+i)), Round: 1, RepoRoot: "/repo",
+				SenderSession: "sender-" + string(rune('a'+i)), RecipientSession: subID,
+				Intent: "race", ThreadStatus: model.ThreadOpen,
+			}); err != nil {
+				t.Fatalf("enqueue %s: %v", subID, err)
+			}
+		}
+
+		slowRunner := &hookableRunner{
+			fakeRunner: fakeRunner{
+				delay: 60 * time.Millisecond,
+				states: map[string]RecipientState{
+					"conc-sub-1": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "conc-root"},
+					"conc-sub-2": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "conc-root"},
+					"conc-sub-3": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "conc-root"},
+					"conc-root":  {Known: true, RunState: "RUN_STATE_IDLE"},
+				},
+			},
+			onInspect: func(recipientID string) {
+				if strings.HasPrefix(recipientID, "conc-sub-") {
+					time.Sleep(25 * time.Millisecond)
+				}
+			},
+		}
+
+		var wg sync.WaitGroup
+		var sentTotal atomic.Int32
+		for i := 0; i < 3; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				dr, err := DrainPending(ctx, st, cfg, slowRunner)
+				if err == nil {
+					sentTotal.Add(int32(dr.Sent))
+				}
+			}()
+		}
+		wg.Wait()
+		if sentTotal.Load() != 1 || slowRunner.count() != 1 {
+			t.Fatalf("concurrent sibling subagents double-woke conc-root: sent=%d runner=%d, want 1", sentTotal.Load(), slowRunner.count())
+		}
+
+		// 2b. Registered subagent in StatusSending MUST block a concurrent wake to its root via StatusSending check
+		//     even BEFORE the subagent event updates its own recipient_session.
+		if _, err := st.UpsertSession(model.SessionRecord{
+			SessionID: "reg-sub-inflight", RepoRoot: "/repo", Status: model.StatusImplementing,
+			ParentConversationID: "reg-root",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		evInFlight, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+			ThreadID: "thr-inflight-sub", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-x", RecipientSession: "reg-sub-inflight",
+			Intent: "inflight", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Force evInFlight into StatusSending with recipient_session still = reg-sub-inflight.
+		if _, err := st.DB().Exec(`UPDATE wakeup_events SET status = ? WHERE event_id = ?`, StatusSending, evInFlight.EventID); err != nil {
+			t.Fatal(err)
+		}
+		evRootWhileSubSending, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+			ThreadID: "thr-inflight-root", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-y", RecipientSession: "reg-root",
+			Intent: "inflight", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil || evRootWhileSubSending.Status != StatusPending {
+			t.Fatalf("enqueue evRootWhileSubSending = (%+v, %v)", evRootWhileSubSending, err)
+		}
+		runner2 := &fakeRunner{
+			states: map[string]RecipientState{
+				"reg-root": {Known: true, RunState: "RUN_STATE_IDLE"},
+			},
+		}
+		dr2, err := DrainPending(ctx, st, cfg, runner2)
+		if err != nil || dr2.Sent != 0 || dr2.Skipped != 1 || runner2.count() != 0 {
+			t.Fatalf("drain while subagent sending = (%+v, %v, sent=%d), want 0 sent / 1 skipped", dr2, err, runner2.count())
+		}
+		gotBlocked, _ := GetEvent(ctx, st, evRootWhileSubSending.EventID)
+		if gotBlocked.SkipReason != "recipient_cooldown" {
+			t.Fatalf("root wake while sibling subagent in StatusSending got skip_reason=%q, want recipient_cooldown", gotBlocked.SkipReason)
+		}
+	})
+
+	// --- 3. Transient error in resolveAndValidateSubagentReroute rolls back sending -> pending (respecting MaxAttempts) ---
+	t.Run("reroute_error_rollback_and_max_attempts", func(t *testing.T) {
+		st := openTestStore(t)
+		now := time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC)
+		cfg := Config{
+			RecipientCooldown: 60 * time.Second,
+			PairCooldown:      45 * time.Second,
+			MaxPerThread:      3,
+			MaxPerHour:        12,
+			GlobalCap15m:      20,
+			MaxAttempts:       2,
+			Now:               func() time.Time { return now },
+		}
+
+		evRetry, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+			ThreadID: "thr-reroute-err-retry", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-a", RecipientSession: "err-sub-1",
+			Intent: "retry", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil || evRetry.Status != StatusPending {
+			t.Fatalf("enqueue evRetry = (%+v, %v)", evRetry, err)
+		}
+
+		// Attempt 1: cancel drainCtx right after InspectRecipient("err-root") so checkAndPersistRerouteTarget fails with context.Canceled.
+		drainCtx1, cancel1 := context.WithCancel(ctx)
+		cancelRunner := &hookableRunner{
+			fakeRunner: fakeRunner{
+				states: map[string]RecipientState{
+					"err-sub-1": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "err-root"},
+					"err-root":  {Known: true, RunState: "RUN_STATE_IDLE"},
+				},
+			},
+			onInspect: func(recipientID string) {
+				if recipientID == "err-root" {
+					cancel1()
+				}
+			},
+		}
+		_, err1 := DrainPending(drainCtx1, st, cfg, cancelRunner)
+		if err1 == nil {
+			t.Fatalf("expected DrainPending error when ctx cancelled during reroute")
+		}
+		gotAfter1, err := GetEvent(ctx, st, evRetry.EventID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotAfter1.Status != StatusPending || gotAfter1.AttemptCount != 1 || gotAfter1.ErrorText == "" {
+			t.Fatalf("event stranded or wrong state after reroute error: %+v, want status=pending attempt_count=1 non-empty error_text", gotAfter1)
+		}
+
+		// Attempt 2: transient error resolved -> retries cleanly and delivers to err-root!
+		okRunner := &fakeRunner{
+			states: map[string]RecipientState{
+				"err-sub-1": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "err-root"},
+				"err-root":  {Known: true, RunState: "RUN_STATE_IDLE"},
+			},
+		}
+		dr2, err := DrainPending(ctx, st, cfg, okRunner)
+		if err != nil || dr2.Sent != 1 || okRunner.count() != 1 || okRunner.sent[0].Recipient != "err-root" {
+			t.Fatalf("recovery drain = (%+v, %v, sent=%+v), want 1 sent to err-root", dr2, err, okRunner.sent)
+		}
+		gotAfter2, _ := GetEvent(ctx, st, evRetry.EventID)
+		if gotAfter2.Status != StatusSent || gotAfter2.AttemptCount != 2 || gotAfter2.RecipientSession != "err-root" {
+			t.Fatalf("recovered event = %+v, want status=sent attempt_count=2 recipient=err-root", gotAfter2)
+		}
+
+		// MaxAttempts exhaustion: when AttemptCount reaches MaxAttempts (1), reroute error marks StatusFailed (not stranded in sending).
+		cfgOne := cfg
+		cfgOne.MaxAttempts = 1
+		evExhaust, err := EnqueueForCoordResult(ctx, st, cfgOne, EnqueueRequest{
+			ThreadID: "thr-reroute-err-fail", Round: 1, RepoRoot: "/repo",
+			SenderSession: "sender-b", RecipientSession: "err-sub-2",
+			Intent: "fail", ThreadStatus: model.ThreadOpen,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainCtxFail, cancelFail := context.WithCancel(ctx)
+		cancelRunnerFail := &hookableRunner{
+			fakeRunner: fakeRunner{
+				states: map[string]RecipientState{
+					"err-sub-2":  {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "err-root-2"},
+					"err-root-2": {Known: true, RunState: "RUN_STATE_IDLE"},
+				},
+			},
+			onInspect: func(recipientID string) {
+				if recipientID == "err-root-2" {
+					cancelFail()
+				}
+			},
+		}
+		drFail, errFail := DrainPending(drainCtxFail, st, cfgOne, cancelRunnerFail)
+		if errFail == nil || drFail.Failed != 1 {
+			t.Fatalf("exhausted drain = (%+v, %v), want error and Failed=1", drFail, errFail)
+		}
+		gotExhaust, _ := GetEvent(ctx, st, evExhaust.EventID)
+		if gotExhaust.Status != StatusFailed || gotExhaust.AttemptCount != 1 || gotExhaust.ErrorText == "" {
+			t.Fatalf("exhausted event = %+v, want status=failed attempt_count=1 non-empty error_text", gotExhaust)
+		}
+	})
+}

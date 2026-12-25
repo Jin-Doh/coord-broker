@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ const (
 	agFetchConcurrency             = 4
 	defaultSyncSubagentMaxSessions = 16
 	defaultParentNegativeCacheTTL  = 60 * time.Second
+	maxConfirmedCacheEntries       = 512
 
 	defaultZombieReapThreshold = 2 * time.Hour
 	minZombieReapThreshold     = 30 * time.Minute
@@ -226,12 +228,39 @@ func (s *SubagentParentSyncer) recordTopLevel(sessionID string, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.confirmed[sessionID] = now.Add(s.negativeTTL)
-	if len(s.confirmed) > 256 {
-		for k, exp := range s.confirmed {
-			if !now.Before(exp) {
-				delete(s.confirmed, k)
-			}
+	if len(s.confirmed) <= 256 {
+		return
+	}
+	for k, exp := range s.confirmed {
+		if !now.Before(exp) {
+			delete(s.confirmed, k)
 		}
+	}
+	if len(s.confirmed) <= maxConfirmedCacheEntries {
+		return
+	}
+	// Hard cap: evict oldest-expiring entries (preserving the just-recorded sessionID)
+	// so the negative cache map can never grow unboundedly.
+	excess := len(s.confirmed) - maxConfirmedCacheEntries
+	type cacheEntry struct {
+		id  string
+		exp time.Time
+	}
+	entries := make([]cacheEntry, 0, len(s.confirmed))
+	for k, exp := range s.confirmed {
+		if k == sessionID {
+			continue
+		}
+		entries = append(entries, cacheEntry{id: k, exp: exp})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].exp.Equal(entries[j].exp) {
+			return entries[i].id < entries[j].id
+		}
+		return entries[i].exp.Before(entries[j].exp)
+	})
+	for i := 0; i < excess && i < len(entries); i++ {
+		delete(s.confirmed, entries[i].id)
 	}
 }
 

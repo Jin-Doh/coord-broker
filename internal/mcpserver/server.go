@@ -999,18 +999,35 @@ func (s *server) toolCoordinateSession(ctx context.Context, args coordinateSessi
 	effectiveTarget := origTarget
 	reroutedFrom := ""
 
-	if rootID, rerouted := s.resolveRootSessionID(origTarget); rerouted {
-		if rootID == initiator {
+	initiatorRoot, initiatorRerouted := s.resolveRootSessionID(initiator)
+	targetRoot, targetRerouted := s.resolveRootSessionID(origTarget)
+
+	if (initiatorRerouted || targetRerouted) && (initiatorRoot == targetRoot || (targetRerouted && targetRoot == initiator)) {
+		if targetRerouted && !initiatorRerouted {
 			return jsonResult(coordOwnSubagentOutput{
 				Skipped:              true,
 				Reason:               "own_subagent",
 				TargetSession:        origTarget,
-				RootSession:          rootID,
+				RootSession:          targetRoot,
 				ReroutedFromSubagent: origTarget,
-				Message:              fmt.Sprintf("target_session %s is your own subagent (root=%s); no coordination thread is needed — wait for or communicate with your subagent directly", origTarget, rootID),
+				Message:              fmt.Sprintf("target_session %s is your own subagent (root=%s); no coordination thread is needed — wait for or communicate with your subagent directly", origTarget, targetRoot),
 			})
 		}
-		effectiveTarget = rootID
+		reroutedSub := ""
+		if targetRerouted {
+			reroutedSub = origTarget
+		}
+		return jsonResult(coordOwnSubagentOutput{
+			Skipped:              true,
+			Reason:               "same_session_tree",
+			TargetSession:        origTarget,
+			RootSession:          initiatorRoot,
+			ReroutedFromSubagent: reroutedSub,
+			Message:              fmt.Sprintf("initiator_session %s and target_session %s belong to the same session tree (root=%s); no coordination thread is needed — coordinate directly through your root session", initiator, origTarget, initiatorRoot),
+		})
+	}
+	if targetRerouted {
+		effectiveTarget = targetRoot
 		reroutedFrom = origTarget
 	}
 

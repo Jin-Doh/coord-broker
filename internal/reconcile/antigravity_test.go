@@ -702,3 +702,66 @@ func TestSyncSubagentParentsAndNegativeCache(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestSubagentParentSyncerNegativeCacheHardCap(t *testing.T) {
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	syncer := NewSubagentParentSyncer(10*time.Minute, func() time.Time { return base })
+
+	// 1. Insert 800 fresh (non-expired) distinct sessions within TTL.
+	//    Cache size MUST NEVER exceed maxConfirmedCacheEntries (512), and oldest entries must be evicted.
+	const total = 800
+	for i := 0; i < total; i++ {
+		now := base.Add(time.Duration(i) * time.Millisecond)
+		id := fmt.Sprintf("top-%04d", i)
+		syncer.recordTopLevel(id, now)
+
+		syncer.mu.Lock()
+		size := len(syncer.confirmed)
+		syncer.mu.Unlock()
+		if size > maxConfirmedCacheEntries {
+			t.Fatalf("negative cache exceeded hard cap at i=%d: len=%d > %d", i, size, maxConfirmedCacheEntries)
+		}
+	}
+
+	syncer.mu.Lock()
+	finalSize := len(syncer.confirmed)
+	syncer.mu.Unlock()
+	if finalSize != maxConfirmedCacheEntries {
+		t.Fatalf("final negative cache size = %d, want %d", finalSize, maxConfirmedCacheEntries)
+	}
+
+	checkNow := base.Add(time.Duration(total) * time.Millisecond)
+	// Oldest 288 entries (0..287) must have been evicted.
+	for i := 0; i < total-maxConfirmedCacheEntries; i++ {
+		id := fmt.Sprintf("top-%04d", i)
+		if syncer.isConfirmedTopLevel(id, checkNow) {
+			t.Fatalf("expected oldest entry %s to be evicted, still cached", id)
+		}
+	}
+	// Newest 512 entries (288..799) must remain cached.
+	for i := total - maxConfirmedCacheEntries; i < total; i++ {
+		id := fmt.Sprintf("top-%04d", i)
+		if !syncer.isConfirmedTopLevel(id, checkNow) {
+			t.Fatalf("expected recent entry %s to remain cached, was evicted", id)
+		}
+	}
+
+	// 2. Expired entries are pruned before evicting fresh entries.
+	syncer2 := NewSubagentParentSyncer(60*time.Second, func() time.Time { return base })
+	for i := 0; i < 400; i++ {
+		syncer2.recordTopLevel(fmt.Sprintf("old-%04d", i), base)
+	}
+	later := base.Add(90 * time.Second)
+	for i := 0; i < 200; i++ {
+		syncer2.recordTopLevel(fmt.Sprintf("fresh-%04d", i), later)
+	}
+	syncer2.mu.Lock()
+	size2 := len(syncer2.confirmed)
+	syncer2.mu.Unlock()
+	if size2 != 200 {
+		t.Fatalf("expected 400 expired entries pruned leaving 200 fresh entries, got %d", size2)
+	}
+	if !syncer2.isConfirmedTopLevel("fresh-0000", later) || !syncer2.isConfirmedTopLevel("fresh-0199", later) {
+		t.Fatalf("expected all 200 fresh entries preserved after pruning expired entries")
+	}
+}

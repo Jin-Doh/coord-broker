@@ -2490,6 +2490,89 @@ func TestCoordinateSessionSubagentAutoReroute(t *testing.T) {
 	if cycOut.Thread.TargetSession != "cyc-2" || cycOut.ReroutedFromSubagent != "cyc-1" {
 		t.Fatalf("unexpected cycle reroute result: target=%q from=%q", cycOut.Thread.TargetSession, cycOut.ReroutedFromSubagent)
 	}
+
+	// 4. Same-session-tree checks (Rel P2-1): subA->root, subA->subB, grandchild->sibling, and cycle peer
+	//    must return clean non-error skipped output without creating any coordination thread.
+	for _, rec := range []model.SessionRecord{
+		{SessionID: "sub-a2", RepoRoot: repoDir, Status: model.StatusImplementing, ParentConversationID: "root-a"},
+		{SessionID: "sub-a1-grand", RepoRoot: repoDir, Status: model.StatusImplementing, ParentConversationID: "sub-a1"},
+	} {
+		if _, err := st.UpsertSession(rec); err != nil {
+			t.Fatalf("upsert %s: %v", rec.SessionID, err)
+		}
+	}
+
+	sameTreeCases := []struct {
+		name             string
+		initiator        string
+		target           string
+		wantRoot         string
+		wantReroutedFrom string
+	}{
+		{name: "sub_to_own_root", initiator: "sub-a1", target: "root-a", wantRoot: "root-a", wantReroutedFrom: ""},
+		{name: "sibling_subagents", initiator: "sub-a1", target: "sub-a2", wantRoot: "root-a", wantReroutedFrom: "sub-a2"},
+		{name: "grandchild_to_sibling", initiator: "sub-a1-grand", target: "sub-a2", wantRoot: "root-a", wantReroutedFrom: "sub-a2"},
+		{name: "grandchild_to_root", initiator: "sub-a1-grand", target: "root-a", wantRoot: "root-a", wantReroutedFrom: ""},
+		{name: "cyclic_same_component", initiator: "cyc-1", target: "cyc-2", wantRoot: "cyc-2", wantReroutedFrom: "cyc-2"},
+	}
+	var beforeCount int
+	if err := st.DB().QueryRow(`SELECT COUNT(1) FROM coord_threads`).Scan(&beforeCount); err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range sameTreeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			argsJSON, _ := json.Marshal(map[string]any{
+				"repo_root":         repoDir,
+				"initiator_session": tc.initiator,
+				"target_session":    tc.target,
+				"intent":            "claim_split",
+			})
+			rs := runRPC(t, st, []string{
+				`{"jsonrpc":"2.0","id":` + strconv.Itoa(10+i) + `,"method":"tools/call","params":{"name":"coord_coordinate_session","arguments":` + string(argsJSON) + `}}`,
+			})
+			res := decodeToolResult(t, rs[0])
+			if res.IsError {
+				t.Fatalf("%s: expected non-error skipped response, got error: %s", tc.name, res.Content[0].Text)
+			}
+			var skipOut coordOwnSubagentOutput
+			if err := json.Unmarshal([]byte(res.Content[0].Text), &skipOut); err != nil {
+				t.Fatalf("%s: unmarshal skipOut: %v (raw=%s)", tc.name, err, res.Content[0].Text)
+			}
+			if !skipOut.Skipped || skipOut.Reason != "same_session_tree" || skipOut.RootSession != tc.wantRoot || skipOut.TargetSession != tc.target || skipOut.ReroutedFromSubagent != tc.wantReroutedFrom {
+				t.Fatalf("%s: unexpected output %+v (want skipped=true reason=same_session_tree root=%q target=%q from=%q)",
+					tc.name, skipOut, tc.wantRoot, tc.target, tc.wantReroutedFrom)
+			}
+		})
+	}
+	var afterCount int
+	if err := st.DB().QueryRow(`SELECT COUNT(1) FROM coord_threads`).Scan(&afterCount); err != nil {
+		t.Fatal(err)
+	}
+	if afterCount != beforeCount {
+		t.Fatalf("expected 0 new coord_threads for same-tree calls, count went %d -> %d", beforeCount, afterCount)
+	}
+
+	// 5. Cross-tree subagent (sub-a1 under root-a -> sub-b2 under root-b) still opens a thread rerouted to root-b.
+	crossArgs, _ := json.Marshal(map[string]any{
+		"repo_root":         repoDir,
+		"initiator_session": "sub-a1",
+		"target_session":    "sub-b2",
+		"intent":            "cross_tree_sync",
+	})
+	crossResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"coord_coordinate_session","arguments":` + string(crossArgs) + `}}`,
+	})
+	crossTR := decodeToolResult(t, crossResps[0])
+	if crossTR.IsError {
+		t.Fatalf("expected cross-tree subagent coordination to succeed, got error: %s", crossTR.Content[0].Text)
+	}
+	var crossOut coordToolOutput
+	if err := json.Unmarshal([]byte(crossTR.Content[0].Text), &crossOut); err != nil {
+		t.Fatalf("unmarshal crossOut: %v", err)
+	}
+	if crossOut.Thread.InitiatorSession != "sub-a1" || crossOut.Thread.TargetSession != "root-b" || crossOut.ReroutedFromSubagent != "sub-b2" {
+		t.Fatalf("unexpected cross-tree output: init=%q target=%q from=%q", crossOut.Thread.InitiatorSession, crossOut.Thread.TargetSession, crossOut.ReroutedFromSubagent)
+	}
 }
 
 func TestBoardSnapshotFrictionSummary(t *testing.T) {

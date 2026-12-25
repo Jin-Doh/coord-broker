@@ -1042,8 +1042,30 @@ func DrainPending(ctx context.Context, st *store.Store, cfg Config, runner Runne
 		targetState := rstate
 
 		if targetState.Known && (targetState.IsSubagent || resolveSubagentRootID(targetRecipient, targetState) != "") {
-			reroutedRecipient, reroutedState, skipReason, err := resolveAndValidateSubagentReroute(ctx, st, cfg, runner, claimed, targetState)
+			reroutedRecipient, reroutedMessage, reroutedState, skipReason, err := resolveAndValidateSubagentReroute(ctx, st, cfg, runner, claimed, targetState)
 			if err != nil {
+				errText := sanitizeSingleLine(redactSecrets(err.Error()), 240)
+				rollbackCtx := ctx
+				var rollbackCancel context.CancelFunc
+				if rollbackCtx.Err() != nil {
+					rollbackCtx, rollbackCancel = context.WithTimeout(context.Background(), 2*time.Second)
+				}
+				targetStatus := StatusPending
+				if claimed.AttemptCount >= cfg.MaxAttempts {
+					targetStatus = StatusFailed
+				}
+				ev, rolledBack, _ := rollbackSendingEvent(rollbackCtx, st, cfg, claimed.EventID, targetStatus, errText)
+				if rollbackCancel != nil {
+					rollbackCancel()
+				}
+				if rolledBack {
+					if targetStatus == StatusPending {
+						retriedIDs = append(retriedIDs, claimed.EventID)
+					} else {
+						result.Failed++
+					}
+					result.Events = append(result.Events, ev)
+				}
 				return result, err
 			}
 			if skipReason != "" {
@@ -1053,7 +1075,7 @@ func DrainPending(ctx context.Context, st *store.Store, cfg Config, runner Runne
 				continue
 			}
 			targetRecipient = reroutedRecipient
-			targetMessage = formatReroutedMessage(claimed.RecipientSession, claimed.Message)
+			targetMessage = reroutedMessage
 			targetState = reroutedState
 		}
 
@@ -1216,10 +1238,11 @@ func checkRateLimitsAtDispatchLocked(ctx context.Context, conn *sql.Conn, cfg Co
 		`SELECT COUNT(1) FROM wakeup_events
 		 WHERE event_id != ?
 		   AND (
-		     (recipient_session = ? AND ((status = ? AND dispatched_at > ?) OR status = ?))
-		     OR (recipient_session IN (SELECT session_id FROM sessions WHERE parent_conversation_id = ?) AND status = ? AND dispatched_at > ?)
-		   )`,
-		selfEventID, recipient, StatusSent, recipCutoff, StatusSending, recipient, StatusSent, recipCutoff,
+		     recipient_session = ?
+		     OR recipient_session IN (SELECT session_id FROM sessions WHERE parent_conversation_id = ?)
+		   )
+		   AND ((status = ? AND dispatched_at > ?) OR status = ?)`,
+		selfEventID, recipient, recipient, StatusSent, recipCutoff, StatusSending,
 	).Scan(&recentRecip); err != nil {
 		return "", false, err
 	}
@@ -1274,10 +1297,11 @@ func checkRateLimitsAtDispatchLocked(ctx context.Context, conn *sql.Conn, cfg Co
 		`SELECT COUNT(1) FROM wakeup_events
 		 WHERE event_id != ?
 		   AND (
-		     (recipient_session = ? AND ((status = ? AND dispatched_at > ?) OR status = ?))
-		     OR (recipient_session IN (SELECT session_id FROM sessions WHERE parent_conversation_id = ?) AND status = ? AND dispatched_at > ?)
-		   )`,
-		selfEventID, recipient, StatusSent, hourCutoff, StatusSending, recipient, StatusSent, hourCutoff,
+		     recipient_session = ?
+		     OR recipient_session IN (SELECT session_id FROM sessions WHERE parent_conversation_id = ?)
+		   )
+		   AND ((status = ? AND dispatched_at > ?) OR status = ?)`,
+		selfEventID, recipient, recipient, StatusSent, hourCutoff, StatusSending,
 	).Scan(&recipHour); err != nil {
 		return "", false, err
 	}
@@ -1299,6 +1323,38 @@ func checkRateLimitsAtDispatchLocked(ctx context.Context, conn *sql.Conn, cfg Co
 		return "global_rate_cap", true, nil
 	}
 	return "", false, nil
+}
+
+func rollbackSendingEvent(ctx context.Context, st *store.Store, cfg Config, eventID, status, errText string) (Event, bool, error) {
+	nowStr := cfg.Now().UTC().Format(timeLayout)
+	var (
+		out        Event
+		rolledBack bool
+	)
+	err := st.WithImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `
+			UPDATE wakeup_events
+			SET status = ?, skip_reason = '', error_text = ?, updated_at = ?
+			WHERE event_id = ? AND status = ?`,
+			status, errText, nowStr, eventID, StatusSending,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		rolledBack = true
+		row := conn.QueryRowContext(ctx, `
+			SELECT event_id, thread_id, round, repo_root, sender_session, recipient_session,
+			       intent, title, message, status, skip_reason, error_text, attempt_count,
+			       created_at, dispatched_at, updated_at
+			FROM wakeup_events WHERE event_id = ?`, eventID)
+		var scanErr error
+		out, scanErr = scanEvent(row)
+		return scanErr
+	})
+	return out, rolledBack, err
 }
 
 func finalizeEvent(ctx context.Context, st *store.Store, cfg Config, eventID, status, skipReason, errText string) (Event, error) {
@@ -1485,7 +1541,7 @@ func resolveAndValidateSubagentReroute(
 	runner Runner,
 	claimed Event,
 	initialState RecipientState,
-) (targetID string, targetState RecipientState, skipReason string, err error) {
+) (targetID string, targetMessage string, targetState RecipientState, skipReason string, err error) {
 	curID := claimed.RecipientSession
 	curState := initialState
 	visited := map[string]bool{curID: true}
@@ -1493,7 +1549,7 @@ func resolveAndValidateSubagentReroute(
 	for hop := 0; hop < maxRerouteHops; hop++ {
 		nextRoot := resolveSubagentRootID(curID, curState)
 		if nextRoot == "" || visited[nextRoot] || !ValidateSessionID(nextRoot) {
-			return "", RecipientState{}, "recipient_is_subagent", nil
+			return "", "", RecipientState{}, "recipient_is_subagent", nil
 		}
 		// Immediately cache lineage for both current hop and original subagent so hooks recognize it right away.
 		_ = st.SetSessionParent(curID, nextRoot)
@@ -1501,7 +1557,7 @@ func resolveAndValidateSubagentReroute(
 			_ = st.SetSessionParent(claimed.RecipientSession, nextRoot)
 		}
 		if nextRoot == claimed.SenderSession {
-			return "", RecipientState{}, "recipient_is_own_subagent", nil
+			return "", "", RecipientState{}, "recipient_is_own_subagent", nil
 		}
 		visited[nextRoot] = true
 
@@ -1510,7 +1566,7 @@ func resolveAndValidateSubagentReroute(
 		inspectCancel()
 
 		if nextState.NotFound && EnvReady() {
-			return "", RecipientState{}, "recipient_not_in_ls", nil
+			return "", "", RecipientState{}, "recipient_not_in_ls", nil
 		}
 		if nextState.Known && (nextState.IsSubagent || resolveSubagentRootID(nextRoot, nextState) != "") {
 			curID = nextRoot
@@ -1518,22 +1574,26 @@ func resolveAndValidateSubagentReroute(
 			continue
 		}
 
-		// Final root target resolved: enforce opt-out, done-status, duplicate, and cooldown/budget guards on root.
-		reason, checkErr := checkRerouteTargetAllowed(ctx, st, cfg, claimed, nextRoot)
+		// Final root target resolved: enforce opt-out, done-status, duplicate, and cooldown/budget guards on root,
+		// and atomically persist recipient_session = nextRoot before send so all concurrent and subsequent
+		// cooldown/hourly-cap/pingpong/already-notified checks match nextRoot even without a sessions row.
+		reroutedMsg := formatReroutedMessage(claimed.RecipientSession, claimed.Message)
+		reason, checkErr := checkAndPersistRerouteTarget(ctx, st, cfg, claimed, nextRoot, reroutedMsg)
 		if checkErr != nil {
-			return "", RecipientState{}, "", checkErr
+			return "", "", RecipientState{}, "", checkErr
 		}
 		if reason != "" {
-			return "", RecipientState{}, reason, nil
+			return "", "", RecipientState{}, reason, nil
 		}
-		return nextRoot, nextState, "", nil
+		return nextRoot, reroutedMsg, nextState, "", nil
 	}
 
-	return "", RecipientState{}, "recipient_is_subagent", nil
+	return "", "", RecipientState{}, "recipient_is_subagent", nil
 }
 
-func checkRerouteTargetAllowed(ctx context.Context, st *store.Store, cfg Config, claimed Event, rootID string) (string, error) {
+func checkAndPersistRerouteTarget(ctx context.Context, st *store.Store, cfg Config, claimed Event, rootID, reroutedMsg string) (string, error) {
 	now := cfg.Now().UTC()
+	nowStr := now.Format(timeLayout)
 	var skipReason string
 	err := st.WithImmediateTx(ctx, func(conn *sql.Conn) error {
 		if reason, optedOut := checkOptOutLocked(ctx, conn, rootID); optedOut {
@@ -1548,8 +1608,8 @@ func checkRerouteTargetAllowed(ctx context.Context, st *store.Store, cfg Config,
 		var alreadyNotified int
 		if err := conn.QueryRowContext(ctx,
 			`SELECT COUNT(1) FROM wakeup_events
-			 WHERE thread_id = ? AND round = ? AND recipient_session = ? AND status IN (?, ?)`,
-			claimed.ThreadID, claimed.Round, rootID, StatusSending, StatusSent,
+			 WHERE thread_id = ? AND round = ? AND recipient_session = ? AND event_id != ?`,
+			claimed.ThreadID, claimed.Round, rootID, claimed.EventID,
 		).Scan(&alreadyNotified); err != nil {
 			return err
 		}
@@ -1562,6 +1622,18 @@ func checkRerouteTargetAllowed(ctx context.Context, st *store.Store, cfg Config,
 		} else if capped {
 			skipReason = reason
 			return nil
+		}
+		res, err := conn.ExecContext(ctx, `
+			UPDATE wakeup_events
+			SET recipient_session = ?, message = ?, updated_at = ?
+			WHERE event_id = ? AND status = ?`,
+			rootID, reroutedMsg, nowStr, claimed.EventID, StatusSending,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return fmt.Errorf("wakeup: event %s no longer in sending state during reroute", claimed.EventID)
 		}
 		return nil
 	})
