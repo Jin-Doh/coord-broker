@@ -419,10 +419,18 @@ func TestBridgeComplete409MarksRevokedWithoutRetry(t *testing.T) {
 
 func TestBridgeTaintLevelFailClosedForPatchAndMR(t *testing.T) {
 	st := openBridgeTestStore(t)
-	var lsCalls atomic.Int32
+	var (
+		lsMu       sync.Mutex
+		lsPrompts  []string
+		lsCalls    atomic.Int32
+	)
 	lsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		lsMu.Lock()
+		lsPrompts = append(lsPrompts, string(body))
+		lsMu.Unlock()
 		lsCalls.Add(1)
-		_, _ = w.Write([]byte(`{"conversationId":"should-not-spawn"}`))
+		_, _ = w.Write([]byte(`{"conversationId":"conv-ext-patch"}`))
 	}))
 	defer lsSrv.Close()
 
@@ -432,8 +440,7 @@ func TestBridgeTaintLevelFailClosedForPatchAndMR(t *testing.T) {
 	)
 	jobs := []remoteHandoffJob{
 		{HandoffJob: model.HandoffJob{ID: "t-empty", Target: "antigravity", Status: "pending", Payload: json.RawMessage(`{"mode":"patch_and_mr","prompt":"no taint"}`)}},
-		{HandoffJob: model.HandoffJob{ID: "t-customer", Target: "antigravity", Status: "pending", Payload: json.RawMessage(`{"mode":"patch_and_mr","taint_level":"customer_user","prompt":"cust"}`)}},
-		{HandoffJob: model.HandoffJob{ID: "t-untrusted", Target: "antigravity", Status: "pending", Payload: json.RawMessage(`{"mode":"patch_and_mr","taint_level":"untrusted_external","prompt":"ext"}`)}},
+		{HandoffJob: model.HandoffJob{ID: "t-unknown", Target: "antigravity", Status: "pending", Payload: json.RawMessage(`{"mode":"patch_and_mr","taint_level":"rogue_taint","prompt":"unknown taint"}`)}},
 		{
 			TaintLevel: "untrusted_external",
 			HandoffJob: model.HandoffJob{ID: "t-downgrade", Target: "antigravity", Status: "pending", Payload: json.RawMessage(`{"mode":"patch_and_mr","taint_level":"trusted_master","prompt":"spoof"}`)},
@@ -461,29 +468,50 @@ func TestBridgeTaintLevelFailClosedForPatchAndMR(t *testing.T) {
 	defer srv.Close()
 
 	br := New(st, Config{
-		MasterURL: srv.URL,
-		LSAddress: strings.TrimPrefix(lsSrv.URL, "http://"),
+		MasterURL:           srv.URL,
+		LSAddress:           strings.TrimPrefix(lsSrv.URL, "http://"),
+		MinDispatchInterval: time.Nanosecond,
 	})
+	t.Cleanup(func() { br.ShutdownAndWait(2 * time.Second) })
 	if _, err := br.PollOnce(context.Background()); err != nil {
 		t.Fatalf("PollOnce: %v", err)
 	}
-	if lsCalls.Load() != 0 {
-		t.Fatalf("LS CreateConversation MUST NOT be called for untrusted/empty taint, got %d calls", lsCalls.Load())
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("WaitExec: %v", err)
 	}
-	for _, j := range jobs {
-		local, err := st.GetHandoffJob(j.ID)
+	// Empty and unknown taint labels must still fail closed.
+	for _, id := range []string{"t-empty", "t-unknown"} {
+		local, err := st.GetHandoffJob(id)
 		if err != nil {
-			t.Fatalf("missing local record for %s: %v", j.ID, err)
+			t.Fatalf("missing local record for %s: %v", id, err)
 		}
 		if local.Status != "failed" || !strings.Contains(string(local.Result), "taint_level") {
-			t.Fatalf("expected failed taint rejection for %s, got %+v result=%s", j.ID, local, string(local.Result))
+			t.Fatalf("expected failed taint rejection for %s, got %+v result=%s", id, local, string(local.Result))
 		}
 		mu.Lock()
-		req := statuses[j.ID]
+		req := statuses[id]
 		mu.Unlock()
 		if req.Status != "failed" || !strings.Contains(req.Summary, "taint_level") {
-			t.Fatalf("expected server complete=failed taint rejection for %s, got %+v", j.ID, req)
+			t.Fatalf("expected server complete=failed taint rejection for %s, got %+v", id, req)
 		}
+	}
+	// Known external taint (including attempted payload downgrade) is allowed under Single-Last-Line
+	// physical boundaries, and MUST preserve the unlaundered untrusted_external badge in prompt + Result.
+	if lsCalls.Load() != 1 {
+		t.Fatalf("expected 1 LS CreateConversation for t-downgrade, got %d", lsCalls.Load())
+	}
+	localExt, err := st.GetHandoffJob("t-downgrade")
+	if err != nil || localExt.Status != "dispatched" {
+		t.Fatalf("expected t-downgrade dispatched under Single-Last-Line, got %+v err=%v", localExt, err)
+	}
+	if !strings.Contains(string(localExt.Result), "[external-taint: taint=untrusted_external]") {
+		t.Fatalf("expected unlaundered external taint badge in Result, got %s", string(localExt.Result))
+	}
+	lsMu.Lock()
+	gotPrompt := strings.Join(lsPrompts, "\n")
+	lsMu.Unlock()
+	if !strings.Contains(gotPrompt, "[external-taint: taint=untrusted_external]") || !strings.Contains(gotPrompt, "pinch-auto/") {
+		t.Fatalf("expected LS prompt to include unlaundered external taint badge and pinch-auto/ boundary, got %s", gotPrompt)
 	}
 }
 
@@ -615,7 +643,7 @@ func TestBridgeCoreSpecPayloadCompatibility(t *testing.T) {
 					},
 				},
 				{
-					TaintLevel: "customer_user",
+					TaintLevel: "unknown_external_taint",
 					HandoffJob: model.HandoffJob{
 						ID:     "h-core-patch-blocked",
 						Target: "antigravity",
@@ -623,7 +651,7 @@ func TestBridgeCoreSpecPayloadCompatibility(t *testing.T) {
 						Payload: json.RawMessage(`{
 							"mode": "patch_and_mr",
 							"role_tier": "neon",
-							"spec": "Should be rejected by taint check",
+							"spec": "Should be rejected by unknown taint check",
 							"trigger": "customer_feedback_handoff"
 						}`),
 					},

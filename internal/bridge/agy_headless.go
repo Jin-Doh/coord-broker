@@ -419,8 +419,12 @@ func buildHeadlessPatchPromptWithWorktree(job model.HandoffJob, payload handoffP
 }
 
 func buildHeadlessPatchPromptWithPolicy(job model.HandoffJob, payload handoffPayload, fencingToken int64, worktreePath, completeTool string, protectedPaths []string) string {
+	return buildHeadlessPatchPromptWithPolicyAndBadge(job, payload, fencingToken, worktreePath, completeTool, protectedPaths, externalTaintBadge(payload.TaintLevel, payload))
+}
+
+func buildHeadlessPatchPromptWithPolicyAndBadge(job model.HandoffJob, payload handoffPayload, fencingToken int64, worktreePath, completeTool string, protectedPaths []string, taintBadge string) string {
 	var sb strings.Builder
-	sb.WriteString(buildPatchAndMRPromptWithPolicy(job, payload, fencingToken, completeTool, protectedPaths))
+	sb.WriteString(buildPatchAndMRPromptWithPolicyAndBadge(job, payload, fencingToken, completeTool, protectedPaths, taintBadge))
 	if wt := strings.TrimSpace(worktreePath); wt != "" {
 		fmt.Fprintf(&sb, "\n\nIsolated worktree: %s\n", wt)
 		sb.WriteString("You are running inside an isolated detached git worktree so your edits do NOT collide with interactive sessions in the main workspace. Pass this exact path as `worktree_path` to `coord_register_session` and create/checkout a new feature branch here before committing.\n")
@@ -645,6 +649,10 @@ func extractJSONObject(s string) string {
 }
 
 func (b *Bridge) runHeadlessPatchAndMR(ctx context.Context, job model.HandoffJob, payload handoffPayload, fencingToken int64) (json.RawMessage, string, string, string, error) {
+	return b.runHeadlessPatchAndMRWithBadge(ctx, job, payload, fencingToken, externalTaintBadge(payload.TaintLevel, payload))
+}
+
+func (b *Bridge) runHeadlessPatchAndMRWithBadge(ctx context.Context, job model.HandoffJob, payload handoffPayload, fencingToken int64, taintBadge string) (json.RawMessage, string, string, string, error) {
 	if !b.cfg.AllowHeadlessPatch {
 		return nil, "", "", "", fmt.Errorf("bridge: headless patch_and_mr is disabled (AllowHeadlessPatch=false) for handoff %s", job.ID)
 	}
@@ -670,7 +678,7 @@ func (b *Bridge) runHeadlessPatchAndMR(ctx context.Context, job model.HandoffJob
 		}
 	}
 
-	prompt := buildHeadlessPatchPromptWithPolicy(job, payload, fencingToken, isolatedWT, b.completeTool, b.protectedPaths)
+	prompt := buildHeadlessPatchPromptWithPolicyAndBadge(job, payload, fencingToken, isolatedWT, b.completeTool, b.protectedPaths, taintBadge)
 	cmd := exec.CommandContext(ctx, agyPath, buildHeadlessPatchArgsWithTimeout(prompt, true, b.patchTimeout)...)
 	cmd.Env = b.scrubbedEnvWithRole(os.Environ(), "maker")
 	configureProcessGroup(cmd)

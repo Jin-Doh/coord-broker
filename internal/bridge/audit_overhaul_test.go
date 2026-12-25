@@ -524,3 +524,128 @@ func TestExternalTaintMetadataBadgeAttached(t *testing.T) {
 		t.Fatalf("expected no external taint badge for trusted_master ci_failure, got %q", b)
 	}
 }
+
+func TestPatchAndMRAllowsExternalTaintWithBadgeAndPhysicalBoundaries(t *testing.T) {
+	st := openBridgeTestStore(t)
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+
+	t.Setenv("SSH_AUTH_SOCK", "/tmp/host-ssh-ext.sock")
+	t.Setenv("GIT_SSH_COMMAND", "ssh -i /fake/ext-key")
+
+	captureFile := filepath.Join(t.TempDir(), "ext-patch-capture.txt")
+	mockAgy := filepath.Join(t.TempDir(), "mock-ext-patch-agy.sh")
+	script := `#!/bin/sh
+if [ "$1" = "server" ] && [ "$2" = "status" ]; then echo "Status: running"; exit 0; fi
+{
+  printf 'SSH_AUTH_SOCK=%s\n' "$SSH_AUTH_SOCK"
+  printf 'GIT_SSH_COMMAND=%s\n' "$GIT_SSH_COMMAND"
+  printf 'COORD_ROLE=%s\n' "$COORD_ROLE"
+  printf 'ARGS=%s\n' "$*"
+} > '` + captureFile + `'
+git checkout -b pinch-auto/cs-fix-88 >/dev/null 2>&1
+echo '{"summary":"fixed customer upload timeout","branch":"pinch-auto/cs-fix-88","mr_url":"https://gitlab.example/org/app/-/merge_requests/88","commit_sha":"cafe88"}'
+`
+	if err := os.WriteFile(mockAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu        sync.Mutex
+		completed = map[string]completeHandoffRequest{}
+	)
+	payloadBytes, _ := json.Marshal(map[string]any{
+		"mode":          "patch_and_mr",
+		"taint_level":   "untrusted_external",
+		"origin":        "customer_feedback",
+		"branch_prefix": "pinch-auto/",
+		"trigger":       "customer_feedback_handoff",
+		"feedback_id":   "fb-88",
+		"repo_root":     repoDir,
+		"prompt":        "Fix upload timeout reported by customer",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/mem-gw/handoffs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"handoffs": []remoteHandoffJob{
+					{
+						TaintLevel: "untrusted_external",
+						HandoffJob: model.HandoffJob{
+							ID:      "h-ext-patch-88",
+							Target:  "antigravity",
+							Status:  "pending",
+							Payload: payloadBytes,
+						},
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/claim"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "fencing_token": 21})
+		case strings.HasSuffix(r.URL.Path, "/complete"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/mem-gw/handoffs/"), "/complete")
+			var req completeHandoffRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			completed[id] = req
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	br := New(st, Config{
+		MasterURL:          srv.URL,
+		AgyBin:             mockAgy,
+		AllowHeadlessPatch: true,
+	})
+	t.Cleanup(func() { br.ShutdownAndWait(2 * time.Second) })
+
+	n, err := br.PollOnce(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("PollOnce got n=%d err=%v", n, err)
+	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("WaitExec: %v", err)
+	}
+
+	wantBadge := "[external-taint: taint=untrusted_external origin=customer_feedback trigger=customer_feedback_handoff feedback_id=fb-88]"
+	capturedBytes, err := os.ReadFile(captureFile)
+	if err != nil {
+		t.Fatalf("read capture: %v", err)
+	}
+	captured := string(capturedBytes)
+	for _, want := range []string{"SSH_AUTH_SOCK=\n", "GIT_SSH_COMMAND=\n", "COORD_ROLE=maker\n", "--mode auto", wantBadge, "pinch-auto/"} {
+		if !strings.Contains(captured, want) {
+			t.Fatalf("patch_and_mr external-taint run missing %q:\n%s", want, captured)
+		}
+	}
+
+	mu.Lock()
+	req := completed["h-ext-patch-88"]
+	mu.Unlock()
+	if req.Status != "completed" || req.MRURL != "https://gitlab.example/org/app/-/merge_requests/88" || !strings.HasPrefix(req.Summary, wantBadge) {
+		t.Fatalf("unexpected complete callback for external-taint patch_and_mr: %+v", req)
+	}
+
+	job, err := st.GetHandoffJob("h-ext-patch-88")
+	if err != nil || job.Status != "completed" || !strings.Contains(string(job.Result), wantBadge) {
+		t.Fatalf("expected completed job with external taint badge in Result, got %+v result=%s err=%v", job, string(job.Result), err)
+	}
+}

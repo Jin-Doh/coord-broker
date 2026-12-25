@@ -347,6 +347,8 @@ type handoffPayload struct {
 	RawEvidence       json.RawMessage `json:"raw_evidence,omitempty"`
 	FeedbackID        string          `json:"feedback_id,omitempty"`
 	RequestedByUserID string          `json:"requested_by_user_id,omitempty"`
+	Origin            string          `json:"origin,omitempty"`
+	BranchPrefix      string          `json:"branch_prefix,omitempty"`
 }
 
 type agPromptBlock struct {
@@ -699,8 +701,8 @@ func (b *Bridge) PollOnce(ctx context.Context) (int, error) {
 
 		mode := strings.ToLower(strings.TrimSpace(payload.Mode))
 		taint := effectiveTaint(rjob.TaintLevel, payload.TaintLevel)
-		if (mode == "patch_and_mr" || mode == "censor_review") && taint != taintTrustedMaster {
-			n, rejErr := b.rejectPermanentValidationFailure(ctx, masterURL, rjob, fmt.Errorf("handoff %s rejected: %s requires taint_level=%q (got %q)", job.ID, mode, taintTrustedMaster, taint))
+		if err := validateModeTaint(job.ID, mode, taint); err != nil {
+			n, rejErr := b.rejectPermanentValidationFailure(ctx, masterURL, rjob, err)
 			processed += n
 			if rejErr != nil {
 				reportErrs = append(reportErrs, rejErr)
@@ -1172,8 +1174,8 @@ func (b *Bridge) processJobWithLease(ctx context.Context, masterURL string, rjob
 	mode := strings.ToLower(strings.TrimSpace(payload.Mode))
 	taint := effectiveTaint(rjob.TaintLevel, payload.TaintLevel)
 	taintBadge := externalTaintBadge(taint, payload)
-	if (mode == "patch_and_mr" || mode == "censor_review") && taint != taintTrustedMaster {
-		return false, false, false, fmt.Errorf("handoff %s rejected: %s requires taint_level=%q (got %q)", job.ID, mode, taintTrustedMaster, taint)
+	if err := validateModeTaint(job.ID, mode, taint); err != nil {
+		return false, false, false, err
 	}
 	useHeadlessAgy := false
 	if mode == "audit_only" {
@@ -1228,9 +1230,9 @@ func (b *Bridge) processJobWithLease(ctx context.Context, masterURL string, rjob
 		resJSON, headlessSummary, err = b.runHeadlessAuditOnly(execCtx, job, payload, fencingToken, taintBadge)
 	case "patch_and_mr":
 		if useHeadlessAgy {
-			resJSON, headlessSummary, headlessMRURL, headlessSHA, err = b.runHeadlessPatchAndMR(execCtx, job, payload, fencingToken)
+			resJSON, headlessSummary, headlessMRURL, headlessSHA, err = b.runHeadlessPatchAndMRWithBadge(execCtx, job, payload, fencingToken, taintBadge)
 		} else {
-			localSessionID, resJSON, err = b.runPatchAndMR(execCtx, job, payload, fencingToken)
+			localSessionID, resJSON, err = b.runPatchAndMRWithBadge(execCtx, job, payload, fencingToken, taintBadge)
 		}
 	case "censor_review":
 		if useHeadlessAgy {
@@ -1285,6 +1287,9 @@ func (b *Bridge) processJobWithLease(ctx context.Context, masterURL string, rjob
 		disp.DispatchedAt = dispatchedAt.Format(time.RFC3339)
 		if updated, merr := json.Marshal(disp); merr == nil {
 			redactedRes = updated
+		}
+		if taintBadge != "" {
+			redactedRes = attachResultMetaWithBadge(redactedRes, fencingToken, idemKey, taintBadge)
 		}
 		job.Status = "dispatched"
 		job.Result = redactedRes
@@ -1362,6 +1367,10 @@ func (b *Bridge) processJobWithLease(ctx context.Context, masterURL string, rjob
 }
 
 func (b *Bridge) runPatchAndMR(ctx context.Context, job model.HandoffJob, payload handoffPayload, fencingToken int64) (string, json.RawMessage, error) {
+	return b.runPatchAndMRWithBadge(ctx, job, payload, fencingToken, externalTaintBadge(payload.TaintLevel, payload))
+}
+
+func (b *Bridge) runPatchAndMRWithBadge(ctx context.Context, job model.HandoffJob, payload handoffPayload, fencingToken int64, taintBadge string) (string, json.RawMessage, error) {
 	title := strings.TrimSpace(payload.Title)
 	if title == "" {
 		title = fmt.Sprintf("Handoff %s", job.ID)
@@ -1371,7 +1380,7 @@ func (b *Bridge) runPatchAndMR(ctx context.Context, job model.HandoffJob, payloa
 		"patch_and_mr",
 		title,
 		[]string{"coord:handoff", "coord:idem:" + job.ID},
-		buildPatchAndMRPromptWithPolicy(job, payload, fencingToken, b.completeTool, b.protectedPaths),
+		buildPatchAndMRPromptWithPolicyAndBadge(job, payload, fencingToken, b.completeTool, b.protectedPaths, taintBadge),
 	)
 }
 
@@ -2005,6 +2014,28 @@ func taintRank(t string) int {
 	}
 }
 
+func validateModeTaint(jobID, mode, taint string) error {
+	switch mode {
+	case "censor_review":
+		if taint != taintTrustedMaster {
+			return fmt.Errorf("handoff %s rejected: %s requires taint_level=%q (got %q)", jobID, mode, taintTrustedMaster, taint)
+		}
+	case "patch_and_mr":
+		// Single-Last-Line security model: allow known external taint levels
+		// (customer_user, untrusted_external) alongside trusted_master while
+		// preserving transparent [external-taint: ...] provenance and enforcing
+		// physical boundaries (pinch-auto/* non-main branch, scrubbedEnv, human MR gate).
+		// Fail closed on missing or unknown taint labels.
+		switch taint {
+		case taintTrustedMaster, taintCustomerUser, taintUntrustedExternal:
+			return nil
+		default:
+			return fmt.Errorf("handoff %s rejected: %s requires known taint_level (got %q)", jobID, mode, taint)
+		}
+	}
+	return nil
+}
+
 func effectiveTaint(jobTaint, payloadTaint string) string {
 	jr := taintRank(jobTaint)
 	pr := taintRank(payloadTaint)
@@ -2073,19 +2104,26 @@ func externalTaintBadge(taint string, payload handoffPayload) string {
 	t := strings.ToLower(strings.TrimSpace(taint))
 	trig := strings.TrimSpace(payload.Trigger)
 	fbID := strings.TrimSpace(payload.FeedbackID)
+	origin := strings.TrimSpace(payload.Origin)
 	trigLower := strings.ToLower(trig)
+	originLower := strings.ToLower(origin)
 	isExternalTaint := t != "" && t != taintTrustedMaster
 	isExternalTrigger := strings.Contains(trigLower, "customer") ||
 		strings.Contains(trigLower, "external") ||
+		strings.Contains(originLower, "customer") ||
+		strings.Contains(originLower, "external") ||
 		fbID != ""
 	if !isExternalTaint && !isExternalTrigger {
 		return ""
 	}
-	parts := make([]string, 0, 3)
+	parts := make([]string, 0, 4)
 	if t != "" {
 		parts = append(parts, "taint="+t)
 	} else {
 		parts = append(parts, "taint=external")
+	}
+	if origin != "" {
+		parts = append(parts, "origin="+origin)
 	}
 	if trig != "" {
 		parts = append(parts, "trigger="+trig)
@@ -2112,6 +2150,10 @@ func buildPatchAndMRPrompt(job model.HandoffJob, payload handoffPayload, fencing
 }
 
 func buildPatchAndMRPromptWithPolicy(job model.HandoffJob, payload handoffPayload, fencingToken int64, completeTool string, protectedPaths []string) string {
+	return buildPatchAndMRPromptWithPolicyAndBadge(job, payload, fencingToken, completeTool, protectedPaths, externalTaintBadge(payload.TaintLevel, payload))
+}
+
+func buildPatchAndMRPromptWithPolicyAndBadge(job model.HandoffJob, payload handoffPayload, fencingToken int64, completeTool string, protectedPaths []string, taintBadge string) string {
 	toolName := strings.TrimSpace(completeTool)
 	if toolName == "" {
 		toolName = defaultCompleteTool
@@ -2121,7 +2163,7 @@ func buildPatchAndMRPromptWithPolicy(job model.HandoffJob, payload handoffPayloa
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "[coord-broker handoff id=%s target=%s mode=patch_and_mr fencing_token=%d]\n", job.ID, job.Target, fencingToken)
-	if badge := externalTaintBadge(payload.TaintLevel, payload); badge != "" {
+	if badge := strings.TrimSpace(taintBadge); badge != "" {
 		fmt.Fprintf(&sb, "%s\n", badge)
 	}
 	if strings.TrimSpace(payload.RepoRoot) != "" {
