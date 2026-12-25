@@ -75,17 +75,19 @@ coord-broker audit [--cwd PATH] [--base REF] [--staged] [--all] [--config PATH] 
 # Opt-in pre-commit guard, pruning, and status
 coord-broker guard pre-commit [--cwd PATH] [--session ID] [--json]
 coord-broker prune [--stale-minutes 20]
-coord-broker status [--repo PATH] [--include-done]
+coord-broker status [--repo PATH] [--include-done] [--friction] [--since 24h]
 ```
 
 ## Automatic Lifecycle Hooks
 
-- `SessionStart` / `PreInvocation` — registers heartbeats, checks urgent `session_injections` (bypassing the `%5` mid-turn throttle and debounce), surfaces Overseer notes, unread `invariant_alerts`, conflicts, and stalled siblings.
-- `PreToolUse` (`schedule|edit_file|write_file|run_command|coord_.*|gitlab_create_merge_request|call_mcp_tool`) — enforces Global Kill Switch, Zero-Secret-Exfiltration guard (plaintext secret files, high-confidence tokens in file writes/git commit staged diff/git push diff/non-loopback remote commands), Traceknot Delivery Gate on `git push` / MR creation (auto-locking a default Goal for unverified code edits unless `COORD_DISABLE_AUTO_GOAL=1`, plus optional `COORD_REQUIRE_GOAL=1` on edits), 5s `exec_ticket`, optional AST Hypervisor (`COORD_HYPERVISOR_ENFORCE=1`), `mvcc.GeneratorGuard`, live-filtered Option A sibling conflict guard, and `>60s` blind timer guard.
-- `PostToolUse` (`edit_file|write_file|run_command|call_mcp_tool|.*coord_(coordinate_session|reply_coordination)`) — records edited paths into `touched_paths` (auto-reset on branch switch), heuristically auto-locks a default Traceknot Goal Contract once 2+ code files (or 1 high-risk path) are edited (unless `COORD_DISABLE_AUTO_GOAL=1`), emits `ToolEvent` telemetry, passively extracts `pending_external` waits, and opportunistically drains pending `agentapi` auto-wake events after coordination calls.
+- `SessionStart` / `PreInvocation` — registers heartbeats, reopens resumed `done` sessions, checks urgent `session_injections` (bypassing the `%5` mid-turn throttle and debounce), surfaces Overseer notes, unread `invariant_alerts`, conflicts, and stalled siblings.
+- `PreToolUse` (`schedule|edit_file|write_file|run_command|coord_.*|gitlab_create_merge_request|call_mcp_tool`) — enforces Global Kill Switch, Zero-Secret-Exfiltration guard (Hard Axiom plaintext secret files & high-confidence tokens always blocked; code-aware heuristic `secret_pattern` with 1-shot Control Room `L3_SECRET_HEURISTIC_APPROVAL` safety valve & `.coord-policy.json` `secret_guard_ignore_paths`), Traceknot Delivery Gate on `git push` / MR creation (skipping duplicate Auto-Goal when snapshot is `AlreadyVerified`), 5s `exec_ticket`, optional AST Hypervisor (`COORD_HYPERVISOR_ENFORCE=1`), `mvcc.GeneratorGuard`, live-filtered Option A sibling conflict guard (with cross-worktree advisory downgrade for generated files & `.coord-policy.json` `advisory_only_paths`), `>60s` blind timer guard, and `hook_denials` friction telemetry.
+- `PostToolUse` (`edit_file|write_file|run_command|call_mcp_tool|.*coord_(coordinate_session|reply_coordination)`) — records edited paths into `touched_paths` (auto-reset on branch switch), heuristically auto-locks a default Traceknot Goal Contract once 2+ code files (or 1 high-risk path) are edited (unless `COORD_DISABLE_AUTO_GOAL=1` or subagent), emits `ToolEvent` telemetry, passively extracts async `pending_external` waits (ignoring synchronously completed deploy commands), and opportunistically drains pending `agentapi` auto-wake events (auto-rerouting subagent wakes to their root session).
 - `Stop` — skips child subagents; prevents false completion claims against unmet locked Traceknot Goal Contracts (while allowing honest `BLOCKED`/`FAIL`/user-wait reports), un-replied coordination threads, and false-wait replies.
 
 ## Notes
+
+- Configure optional per-repo `.coord-policy.json` with `tier0_exact_paths`, `tier0_dir_prefixes`, `serial_merge_train_prefixes`, `protected_paths`, `advisory_only_paths`, and `secret_guard_ignore_paths` (heuristic-only; never bypasses Hard Axiom tokens).
 
 - Set `COORD_STALLED_MINUTES` (default `15`) to tune stalled-session detection threshold (`RUN_STATE_IDLE` while `implementing`/`coordinating`/`blocked` or waiting on `pending_external`).
 - Set `COORD_BROKER_SOCK` to override the default Unix domain socket path (`~/.local/state/coord-broker/brokerd.sock`).
