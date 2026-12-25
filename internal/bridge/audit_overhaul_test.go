@@ -24,6 +24,9 @@ func TestAuditOnlyUsesRepoBoundAgyNotErgo(t *testing.T) {
 	if resolved, err := filepath.EvalSymlinks(repoDir); err == nil {
 		repoDir = resolved
 	}
+	if out, err := exec.Command("git", "-C", repoDir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
 
 	ergoCalledMarker := filepath.Join(t.TempDir(), "ergo-was-called")
 	canaryErgo := filepath.Join(t.TempDir(), "canary-ergo.sh")
@@ -311,7 +314,7 @@ func TestFailClosedCompletionGateRejectsInvalidAuditOutputs(t *testing.T) {
 	}
 }
 
-func TestPatchAndMREnforcesPinchAutoBranchAndScrubbedEnv(t *testing.T) {
+func TestPatchAndMREnforcesCoordAutoBranchAndScrubbedEnv(t *testing.T) {
 	// Initialize a real temporary git repo so isolated worktree creation runs.
 	repoDir := t.TempDir()
 	runGit := func(args ...string) {
@@ -350,7 +353,7 @@ func TestPatchAndMREnforcesPinchAutoBranchAndScrubbedEnv(t *testing.T) {
 		}
 	}
 
-	// Verify prompt explicitly mandates pinch-auto/* non-force push and forbids main push.
+	// Verify prompt explicitly mandates coord-auto/* non-force push and forbids main push.
 	prompt := buildHeadlessPatchPromptWithPolicy(
 		model.HandoffJob{ID: "h-branch-1", Target: "antigravity"},
 		handoffPayload{Mode: "patch_and_mr", TaintLevel: "trusted_master", Prompt: "fix bug", RepoRoot: repoDir},
@@ -359,13 +362,13 @@ func TestPatchAndMREnforcesPinchAutoBranchAndScrubbedEnv(t *testing.T) {
 		defaultCompleteTool,
 		nil,
 	)
-	for _, want := range []string{"pinch-auto/", "NEVER push directly to `main`", "non-force push", "COORD_ROLE=maker"} {
+	for _, want := range []string{"coord-auto/", "NEVER push directly to `main`", "non-force push", "COORD_ROLE=maker"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("patch prompt missing %q:\n%s", want, prompt)
 		}
 	}
 
-	// Subtest 1: checking out non-pinch-auto branch in isolated worktree fails closed.
+	// Subtest 1: checking out non-coord-auto branch in isolated worktree fails closed.
 	badBranchAgy := filepath.Join(t.TempDir(), "bad-branch-agy.sh")
 	badScript := `#!/bin/sh
 if [ "$1" = "server" ] && [ "$2" = "status" ]; then echo "Status: running"; exit 0; fi
@@ -380,8 +383,8 @@ echo '{"summary":"fixed","branch":"feat/not-allowed","mr_url":"https://gitlab.ex
 		Mode:     "patch_and_mr",
 		Prompt:   "fix",
 		RepoRoot: repoDir,
-	}, 1); err == nil || !strings.Contains(err.Error(), "pinch-auto/") {
-		t.Fatalf("expected non-pinch-auto branch rejected, got err=%v", err)
+	}, 1); err == nil || !strings.Contains(err.Error(), "coord-auto/") {
+		t.Fatalf("expected non-coord-auto branch rejected, got err=%v", err)
 	}
 
 	// Subtest 2: reporting branch="main" fails closed.
@@ -402,14 +405,14 @@ echo '{"summary":"fixed","branch":"main","mr_url":"https://gitlab.example/org/ap
 		t.Fatalf("expected main branch rejected, got err=%v", err)
 	}
 
-	// Subtest 3: checking out pinch-auto/* branch with scrubbed env succeeds.
+	// Subtest 3: checking out coord-auto/* branch with scrubbed env succeeds.
 	envCapture := filepath.Join(t.TempDir(), "patch-env.txt")
 	goodBranchAgy := filepath.Join(t.TempDir(), "good-branch-agy.sh")
 	goodScript := `#!/bin/sh
 if [ "$1" = "server" ] && [ "$2" = "status" ]; then echo "Status: running"; exit 0; fi
 printf 'SSH_AUTH_SOCK=%s\nGITLAB_TOKEN=%s\nCOORD_ROLE=%s\n' "$SSH_AUTH_SOCK" "$GITLAB_TOKEN" "$COORD_ROLE" > '` + envCapture + `'
-git checkout -b pinch-auto/fix-14 >/dev/null 2>&1
-echo '{"summary":"fixed bug cleanly","branch":"pinch-auto/fix-14","mr_url":"https://gitlab.example/org/app/-/merge_requests/14","commit_sha":"def456"}'
+git checkout -b coord-auto/fix-14 >/dev/null 2>&1
+echo '{"summary":"fixed bug cleanly","branch":"coord-auto/fix-14","mr_url":"https://gitlab.example/org/app/-/merge_requests/14","commit_sha":"def456"}'
 `
 	if err := os.WriteFile(goodBranchAgy, []byte(goodScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -421,7 +424,7 @@ echo '{"summary":"fixed bug cleanly","branch":"pinch-auto/fix-14","mr_url":"http
 		RepoRoot: repoDir,
 	}, 3)
 	if err != nil {
-		t.Fatalf("expected valid pinch-auto/* patch to succeed, got err=%v", err)
+		t.Fatalf("expected valid coord-auto/* patch to succeed, got err=%v", err)
 	}
 	if summary != "fixed bug cleanly" || mrURL != "https://gitlab.example/org/app/-/merge_requests/14" || sha != "def456" {
 		t.Fatalf("unexpected good patch result: summary=%q mr=%q sha=%q", summary, mrURL, sha)
@@ -432,6 +435,35 @@ echo '{"summary":"fixed bug cleanly","branch":"pinch-auto/fix-14","mr_url":"http
 	}
 	if !strings.Contains(string(envOut), "SSH_AUTH_SOCK=\n") || !strings.Contains(string(envOut), "GITLAB_TOKEN=\n") || !strings.Contains(string(envOut), "COORD_ROLE=maker\n") {
 		t.Fatalf("unexpected patch subprocess env:\n%s", string(envOut))
+	}
+
+	// Subtest 4: custom payload.BranchPrefix override succeeds with custom prefix and rejects default prefix.
+	customAgy := filepath.Join(t.TempDir(), "custom-branch-agy.sh")
+	customScript := `#!/bin/sh
+if [ "$1" = "server" ] && [ "$2" = "status" ]; then echo "Status: running"; exit 0; fi
+git checkout -b team-auto/fix-15 >/dev/null 2>&1
+echo '{"summary":"custom prefix ok","branch":"team-auto/fix-15","mr_url":"https://gitlab.example/org/app/-/merge_requests/15","commit_sha":"abc789"}'
+`
+	if err := os.WriteFile(customAgy, []byte(customScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	brCustom := New(nil, Config{AgyBin: customAgy, AllowHeadlessPatch: true})
+	_, cSum, _, _, err := brCustom.runHeadlessPatchAndMR(context.Background(), model.HandoffJob{ID: "h-custom-br", Target: "antigravity"}, handoffPayload{
+		Mode:         "patch_and_mr",
+		Prompt:       "fix",
+		RepoRoot:     repoDir,
+		BranchPrefix: "team-auto/",
+	}, 4)
+	if err != nil || cSum != "custom prefix ok" {
+		t.Fatalf("expected custom BranchPrefix team-auto/ to succeed, got summary=%q err=%v", cSum, err)
+	}
+	// Same script without custom payload.BranchPrefix must fail under default coord-auto/.
+	if _, _, _, _, err := brCustom.runHeadlessPatchAndMR(context.Background(), model.HandoffJob{ID: "h-custom-br-fail", Target: "antigravity"}, handoffPayload{
+		Mode:     "patch_and_mr",
+		Prompt:   "fix",
+		RepoRoot: repoDir,
+	}, 5); err == nil {
+		t.Fatal("expected team-auto/fix-15 rejected when default coord-auto/ is active")
 	}
 }
 
@@ -546,6 +578,8 @@ func TestPatchAndMRAllowsExternalTaintWithBadgeAndPhysicalBoundaries(t *testing.
 
 	t.Setenv("SSH_AUTH_SOCK", "/tmp/host-ssh-ext.sock")
 	t.Setenv("GIT_SSH_COMMAND", "ssh -i /fake/ext-key")
+	t.Setenv("GLAB_TOKEN", "dummy-glab-secret")
+	t.Setenv("GH_TOKEN", "dummy-gh-secret")
 
 	captureFile := filepath.Join(t.TempDir(), "ext-patch-capture.txt")
 	mockAgy := filepath.Join(t.TempDir(), "mock-ext-patch-agy.sh")
@@ -554,11 +588,16 @@ if [ "$1" = "server" ] && [ "$2" = "status" ]; then echo "Status: running"; exit
 {
   printf 'SSH_AUTH_SOCK=%s\n' "$SSH_AUTH_SOCK"
   printf 'GIT_SSH_COMMAND=%s\n' "$GIT_SSH_COMMAND"
+  printf 'GLAB_TOKEN=%s\n' "$GLAB_TOKEN"
+  printf 'GH_TOKEN=%s\n' "$GH_TOKEN"
+  printf 'GIT_CONFIG_NOSYSTEM=%s\n' "$GIT_CONFIG_NOSYSTEM"
+  printf 'GIT_TERMINAL_PROMPT=%s\n' "$GIT_TERMINAL_PROMPT"
+  printf 'GIT_CONFIG_GLOBAL=%s\n' "$GIT_CONFIG_GLOBAL"
   printf 'COORD_ROLE=%s\n' "$COORD_ROLE"
   printf 'ARGS=%s\n' "$*"
 } > '` + captureFile + `'
-git checkout -b pinch-auto/cs-fix-88 >/dev/null 2>&1
-echo '{"summary":"fixed customer upload timeout","branch":"pinch-auto/cs-fix-88","mr_url":"https://gitlab.example/org/app/-/merge_requests/88","commit_sha":"cafe88"}'
+git checkout -b coord-auto/cs-fix-88 >/dev/null 2>&1
+echo '{"summary":"fixed customer upload timeout","branch":"coord-auto/cs-fix-88","mr_url":"https://gitlab.example/org/app/-/merge_requests/88","commit_sha":"cafe88"}'
 `
 	if err := os.WriteFile(mockAgy, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -572,7 +611,7 @@ echo '{"summary":"fixed customer upload timeout","branch":"pinch-auto/cs-fix-88"
 		"mode":          "patch_and_mr",
 		"taint_level":   "untrusted_external",
 		"origin":        "customer_feedback",
-		"branch_prefix": "pinch-auto/",
+		"branch_prefix": "coord-auto/",
 		"trigger":       "customer_feedback_handoff",
 		"feedback_id":   "fb-88",
 		"repo_root":     repoDir,
@@ -614,6 +653,7 @@ echo '{"summary":"fixed customer upload timeout","branch":"pinch-auto/cs-fix-88"
 		MasterURL:          srv.URL,
 		AgyBin:             mockAgy,
 		AllowHeadlessPatch: true,
+		ExtraEnvKeys:       []string{"GLAB_TOKEN", "GH_TOKEN"},
 	})
 	t.Cleanup(func() { br.ShutdownAndWait(2 * time.Second) })
 
@@ -631,10 +671,37 @@ echo '{"summary":"fixed customer upload timeout","branch":"pinch-auto/cs-fix-88"
 		t.Fatalf("read capture: %v", err)
 	}
 	captured := string(capturedBytes)
-	for _, want := range []string{"SSH_AUTH_SOCK=\n", "GIT_SSH_COMMAND=\n", "COORD_ROLE=maker\n", "--mode auto", wantBadge, "pinch-auto/"} {
+	for _, want := range []string{
+		"SSH_AUTH_SOCK=\n",
+		"GIT_SSH_COMMAND=\n",
+		"GLAB_TOKEN=\n",
+		"GH_TOKEN=\n",
+		"GIT_CONFIG_NOSYSTEM=1\n",
+		"GIT_TERMINAL_PROMPT=0\n",
+		"GIT_CONFIG_GLOBAL=/dev/null\n",
+		"COORD_ROLE=maker\n",
+		"--mode auto",
+		wantBadge,
+		"coord-auto/",
+	} {
 		if !strings.Contains(captured, want) {
 			t.Fatalf("patch_and_mr external-taint run missing %q:\n%s", want, captured)
 		}
+	}
+
+	// Verify explicit GIT_CONFIG_GLOBAL override is preserved when allowlisted via ExtraEnvKeys.
+	brOverride := New(nil, Config{ExtraEnvKeys: []string{"GIT_CONFIG_GLOBAL"}})
+	envOver := brOverride.scrubbedEnvForPatch([]string{"PATH=/usr/bin", "GIT_CONFIG_GLOBAL=/tmp/sandbox.gitconfig", "GLAB_TOKEN=secret"}, "maker", true)
+	envOverMap := map[string]string{}
+	for _, kv := range envOver {
+		k, v, _ := strings.Cut(kv, "=")
+		envOverMap[k] = v
+	}
+	if envOverMap["GIT_CONFIG_GLOBAL"] != "/tmp/sandbox.gitconfig" || envOverMap["GIT_CONFIG_NOSYSTEM"] != "1" || envOverMap["GIT_TERMINAL_PROMPT"] != "0" {
+		t.Fatalf("unexpected git env override behavior: %v", envOverMap)
+	}
+	if _, leaked := envOverMap["GLAB_TOKEN"]; leaked {
+		t.Fatalf("GLAB_TOKEN must be stripped on external taint: %v", envOverMap)
 	}
 
 	mu.Lock()

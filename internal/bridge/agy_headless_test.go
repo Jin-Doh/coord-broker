@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -38,15 +39,15 @@ func TestBuildHeadlessArgsWarmAndCold(t *testing.T) {
 }
 
 func TestParseHeadlessPatchEnvelopeDirectAndNested(t *testing.T) {
-	direct := `{"summary":"fixed bug","branch":"pinch-auto/fix-99","mr_url":"https://gitlab.example/mr/99","commit_sha":"abc123","changed_files":["core/a.go"]}`
+	direct := `{"summary":"fixed bug","branch":"coord-auto/fix-99","mr_url":"https://gitlab.example/mr/99","commit_sha":"abc123","changed_files":["core/a.go"]}`
 	raw, summary, mrURL, sha, branch := parseHeadlessPatchEnvelope(direct)
-	if summary != "fixed bug" || branch != "pinch-auto/fix-99" || mrURL != "https://gitlab.example/mr/99" || sha != "abc123" || !json.Valid(raw) {
+	if summary != "fixed bug" || branch != "coord-auto/fix-99" || mrURL != "https://gitlab.example/mr/99" || sha != "abc123" || !json.Valid(raw) {
 		t.Fatalf("direct parse mismatch: summary=%q branch=%q mr=%q sha=%q raw=%s", summary, branch, mrURL, sha, string(raw))
 	}
 
-	nested := `{"result":"{\"summary\":\"nested ok\",\"branch\":\"pinch-auto/fix-100\",\"mr_url\":\"https://gitlab.example/mr/100\",\"commit_sha\":\"def456\"}"}`
+	nested := `{"result":"{\"summary\":\"nested ok\",\"branch\":\"coord-auto/fix-100\",\"mr_url\":\"https://gitlab.example/mr/100\",\"commit_sha\":\"def456\"}"}`
 	nraw, nsum, nmr, nsha, nbranch := parseHeadlessPatchEnvelope(nested)
-	if nsum != "nested ok" || nbranch != "pinch-auto/fix-100" || nmr != "https://gitlab.example/mr/100" || nsha != "def456" || !json.Valid(nraw) {
+	if nsum != "nested ok" || nbranch != "coord-auto/fix-100" || nmr != "https://gitlab.example/mr/100" || nsha != "def456" || !json.Valid(nraw) {
 		t.Fatalf("nested parse mismatch: summary=%q branch=%q mr=%q sha=%q raw=%s", nsum, nbranch, nmr, nsha, string(nraw))
 	}
 }
@@ -194,5 +195,138 @@ func TestHeadlessCensorToolPolicyAndMcpToolFailClosed(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), denied) {
 			t.Fatalf("expected %s denial to fail closed, got err=%v", denied, err)
 		}
+	}
+}
+
+func TestPatchBranchPrefixDefaultEnvAndCustomValidation(t *testing.T) {
+	t.Setenv("COORD_BRIDGE_BRANCH_PREFIX", "")
+	if got := resolveDefaultPatchBranchPrefix(); got != defaultPatchBranchPrefix {
+		t.Fatalf("default prefix = %q, want %q", got, defaultPatchBranchPrefix)
+	}
+	if err := validatePatchBranch("coord-auto/fix-1"); err != nil {
+		t.Fatalf("expected coord-auto/fix-1 valid, got %v", err)
+	}
+	if err := validatePatchBranch("feat/other"); err == nil {
+		t.Fatal("expected feat/other rejected under default coord-auto/ prefix")
+	}
+
+	// Env override (without trailing slash gets normalized).
+	t.Setenv("COORD_BRIDGE_BRANCH_PREFIX", "team-bot")
+	if got := resolveDefaultPatchBranchPrefix(); got != "team-bot/" {
+		t.Fatalf("env prefix = %q, want team-bot/", got)
+	}
+	if err := validatePatchBranch("team-bot/issue-42"); err != nil {
+		t.Fatalf("expected team-bot/issue-42 valid, got %v", err)
+	}
+	if err := validatePatchBranch("coord-auto/issue-42"); err == nil {
+		t.Fatal("expected coord-auto/issue-42 rejected when env overrides to team-bot/")
+	}
+
+	// Payload BranchPrefix takes precedence over env/config.
+	got, err := resolvePatchBranchPrefix("custom.ns/auto", "team-bot/")
+	if err != nil || got != "custom.ns/auto/" {
+		t.Fatalf("resolvePatchBranchPrefix = %q, %v; want custom.ns/auto/, nil", got, err)
+	}
+	if err := validatePatchBranchWithPrefix("custom.ns/auto/job-7", got); err != nil {
+		t.Fatalf("expected custom.ns/auto/job-7 valid, got %v", err)
+	}
+
+	// Malformed/unsafe prefixes must fail closed.
+	for _, bad := range []string{"", "   ", "/", "/abs/", "../escape/", "a/../b/", "a//b/", "-flag/", ".hidden/", "bad prefix/", "bad$cmd/", "main/", "master/", "foo.lock/"} {
+		if _, err := sanitizePatchBranchPrefix(bad); err == nil {
+			t.Fatalf("expected sanitizePatchBranchPrefix(%q) to fail closed", bad)
+		}
+	}
+}
+
+func TestVerifyWorktreePatchBranchFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Nonexistent directory must fail closed.
+	if err := verifyWorktreePatchBranch(ctx, filepath.Join(t.TempDir(), "does-not-exist")); err == nil {
+		t.Fatal("expected verifyWorktreePatchBranch to fail closed on nonexistent dir")
+	}
+
+	// 2. Existing non-git directory must fail closed (never return nil on git error).
+	if err := verifyWorktreePatchBranch(ctx, t.TempDir()); err == nil {
+		t.Fatal("expected verifyWorktreePatchBranch to fail closed on non-git dir")
+	}
+
+	// 3. Detached HEAD in a real git repo must fail closed.
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+	runGit("checkout", "--detach", "HEAD")
+
+	if err := verifyWorktreePatchBranchWithPrefix(ctx, repoDir, defaultPatchBranchPrefix); err == nil || !strings.Contains(err.Error(), "detached") {
+		t.Fatalf("expected detached HEAD to fail closed, got err=%v", err)
+	}
+
+	// 4. Protected branch main must fail closed.
+	runGit("checkout", "main")
+	if err := verifyWorktreePatchBranchWithPrefix(ctx, repoDir, defaultPatchBranchPrefix); err == nil {
+		t.Fatal("expected main branch to fail closed")
+	}
+
+	// 5. Valid coord-auto/* branch succeeds.
+	runGit("checkout", "-b", "coord-auto/fix-ok")
+	if err := verifyWorktreePatchBranchWithPrefix(ctx, repoDir, defaultPatchBranchPrefix); err != nil {
+		t.Fatalf("expected coord-auto/fix-ok to pass, got %v", err)
+	}
+
+	// 6. Custom prefix succeeds when matching and fails when mismatched.
+	if err := verifyWorktreePatchBranchWithPrefix(ctx, repoDir, "custom-auto/"); err == nil {
+		t.Fatal("expected coord-auto/fix-ok to fail under custom-auto/ prefix")
+	}
+	runGit("checkout", "-b", "custom-auto/fix-ok")
+	if err := verifyWorktreePatchBranchWithPrefix(ctx, repoDir, "custom-auto/"); err != nil {
+		t.Fatalf("expected custom-auto/fix-ok to pass, got %v", err)
+	}
+}
+
+func TestRunHeadlessAuditOnlyRejectsNonGitRepoRoot(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "agy-should-not-run")
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy.sh")
+	script := "#!/bin/sh\ntouch '" + marker + "'\necho '{\"status\":\"SUCCESS\",\"response\":\"should not execute\"}'\n"
+	if err := os.WriteFile(mockAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	br := New(nil, Config{AgyBin: mockAgy})
+	cases := []struct {
+		name     string
+		repoRoot string
+	}{
+		{"non_git_temp_dir", t.TempDir()},
+		{"nonexistent_dir", filepath.Join(t.TempDir(), "missing")},
+		{"relative_path", "relative/repo"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := br.runHeadlessAuditOnly(context.Background(), model.HandoffJob{ID: "h-audit-bad-root", Target: "audit"}, handoffPayload{
+				Mode:     "audit_only",
+				Prompt:   "audit repo",
+				RepoRoot: tc.repoRoot,
+			}, 1, "")
+			if err == nil {
+				t.Fatalf("expected audit_only to fail closed for repo_root=%q", tc.repoRoot)
+			}
+			if _, statErr := os.Stat(marker); statErr == nil {
+				t.Fatalf("agy binary MUST NOT be spawned for invalid repo_root=%q", tc.repoRoot)
+			}
+		})
 	}
 }

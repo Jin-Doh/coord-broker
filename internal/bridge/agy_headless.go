@@ -128,15 +128,56 @@ type agyCLIWrapperCheck struct {
 	DeniedActions  []agyCLIDeniedAction `json:"denied_actions,omitempty"`
 }
 
-const patchBranchPrefix = "pinch-auto/"
+const defaultPatchBranchPrefix = "coord-auto/"
 
 var (
-	validMRPathRe              = regexp.MustCompile(`/(?:(?:-/)?merge_requests|pull|mr)/[1-9][0-9]*(?:/.*)?$`)
-	validPatchBranchRe         = regexp.MustCompile(`^pinch-auto/[A-Za-z0-9][A-Za-z0-9._/-]*$`)
-	hallucinatedToolCallRe     = regexp.MustCompile(`(?i)(?:\{\s*"(?:name|tool)"\s*:\s*"(?:bash|shell|exec|sh|terminal|run_command|read_file|view_file|grep_search|find_by_name|list_dir|edit_file|write_file)"\s*,\s*"(?:arguments|args|parameters|input)"\s*:|\{\s*"function"\s*:\s*\{\s*"name"\s*:\s*"(?:bash|shell|exec|sh|terminal|run_command|read_file|view_file)"|<\s*/?\s*tool_call\s*>)`)
-	blockedVerdictAnchorRe     = regexp.MustCompile(`(?im)^\s*(?:\[?BLOCKED\]?(?:\s*[:\-]|$)|(?:status|verdict)\s*[:=]\s*blocked\b)`)
-	unavailableRepoOrToolsRe   = regexp.MustCompile(`(?i)(?:no\s+(?:codebase|repository|repo|workspace)\s+(?:is\s+)?mounted|(?:codebase|repository|repo|workspace)\s+(?:is\s+)?(?:not|un)mounted|(?:cannot|can't|unable\s+to)\s+access\s+(?:the\s+)?(?:codebase|repository|repo|workspace|files?)|no\s+tools?\s+(?:are\s+)?available|tools?\s+(?:are\s+)?(?:unavailable|not\s+available)|(?:do\s+not|don't)\s+have\s+access\s+to\s+(?:any\s+)?(?:tools?|files?|the\s+repository|the\s+codebase)|without\s+(?:file\s*system|filesystem|repo|repository|tool)\s+access|워크스페이스에\s*(?:첨부\s*)?(?:코드베이스|저장소|리포지토리)가?\s*마운트되어\s*있지|(?:코드베이스|저장소|리포지토리)(?:가|이)?\s*마운트(?:되어\s*있지|되지| 안\s*됨|안됨)|(?:리포지토리|코드베이스|저장소|파일\s*시스템)(?:에|의)?\s*접근(?:할\s*수\s*없|이?\s*불가|권한이\s*없)|(?:사용\s*가능한\s*)?도구(?:가\s*없|를\s*사용할\s*수\s*없))`)
+	validMRPathRe            = regexp.MustCompile(`/(?:(?:-/)?merge_requests|pull|mr)/[1-9][0-9]*(?:/.*)?$`)
+	validBranchPrefixRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*/$`)
+	validBranchSuffixRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+	hallucinatedToolCallRe   = regexp.MustCompile(`(?i)(?:\{\s*"(?:name|tool)"\s*:\s*"(?:bash|shell|exec|sh|terminal|run_command|read_file|view_file|grep_search|find_by_name|list_dir|edit_file|write_file)"\s*,\s*"(?:arguments|args|parameters|input)"\s*:|\{\s*"function"\s*:\s*\{\s*"name"\s*:\s*"(?:bash|shell|exec|sh|terminal|run_command|read_file|view_file)"|<\s*/?\s*tool_call\s*>)`)
+	blockedVerdictAnchorRe   = regexp.MustCompile(`(?im)^\s*(?:\[?BLOCKED\]?(?:\s*[:\-]|$)|(?:status|verdict)\s*[:=]\s*blocked\b)`)
+	unavailableRepoOrToolsRe = regexp.MustCompile(`(?i)(?:no\s+(?:codebase|repository|repo|workspace)\s+(?:is\s+)?mounted|(?:codebase|repository|repo|workspace)\s+(?:is\s+)?(?:not|un)mounted|(?:cannot|can't|unable\s+to)\s+access\s+(?:the\s+)?(?:codebase|repository|repo|workspace|files?)|no\s+tools?\s+(?:are\s+)?available|tools?\s+(?:are\s+)?(?:unavailable|not\s+available)|(?:do\s+not|don't)\s+have\s+access\s+to\s+(?:any\s+)?(?:tools?|files?|the\s+repository|the\s+codebase)|without\s+(?:file\s*system|filesystem|repo|repository|tool)\s+access|워크스페이스에\s*(?:첨부\s*)?(?:코드베이스|저장소|리포지토리)가?\s*마운트되어\s*있지|(?:코드베이스|저장소|리포지토리)(?:가|이)?\s*마운트(?:되어\s*있지|되지| 안\s*됨|안됨)|(?:리포지토리|코드베이스|저장소|파일\s*시스템)(?:에|의)?\s*접근(?:할\s*수\s*없|이?\s*불가|권한이\s*없)|(?:사용\s*가능한\s*)?도구(?:가\s*없|를\s*사용할\s*수\s*없))`)
 )
+
+func sanitizePatchBranchPrefix(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("branch_prefix is empty")
+	}
+	if !strings.HasSuffix(trimmed, "/") {
+		trimmed += "/"
+	}
+	if !validBranchPrefixRe.MatchString(trimmed) {
+		return "", fmt.Errorf("invalid branch_prefix %q: must start with alphanumeric and contain only [A-Za-z0-9._/-]", raw)
+	}
+	if strings.Contains(trimmed, "..") || strings.Contains(trimmed, "//") || strings.Contains(trimmed, "/.") || strings.Contains(trimmed, "./") || strings.Contains(trimmed, ".lock/") {
+		return "", fmt.Errorf("invalid branch_prefix %q: contains forbidden git ref sequence", raw)
+	}
+	lower := strings.ToLower(trimmed)
+	if lower == "main/" || lower == "master/" {
+		return "", fmt.Errorf("invalid branch_prefix %q: cannot use protected branch name as prefix", raw)
+	}
+	return trimmed, nil
+}
+
+func resolveDefaultPatchBranchPrefix() string {
+	if envPrefix := strings.TrimSpace(os.Getenv("COORD_BRIDGE_BRANCH_PREFIX")); envPrefix != "" {
+		if sanitized, err := sanitizePatchBranchPrefix(envPrefix); err == nil {
+			return sanitized
+		}
+	}
+	return defaultPatchBranchPrefix
+}
+
+func resolvePatchBranchPrefix(payloadPrefix, configuredPrefix string) (string, error) {
+	if strings.TrimSpace(payloadPrefix) != "" {
+		return sanitizePatchBranchPrefix(payloadPrefix)
+	}
+	if strings.TrimSpace(configuredPrefix) != "" {
+		return sanitizePatchBranchPrefix(configuredPrefix)
+	}
+	return resolveDefaultPatchBranchPrefix(), nil
+}
 
 func validateMRURL(raw string) error {
 	trimmed := strings.TrimSpace(raw)
@@ -154,24 +195,44 @@ func validateMRURL(raw string) error {
 }
 
 func validatePatchBranch(raw string) error {
+	return validatePatchBranchWithPrefix(raw, resolveDefaultPatchBranchPrefix())
+}
+
+func validatePatchBranchWithPrefix(raw, prefix string) error {
+	cleanPrefix, err := sanitizePatchBranchPrefix(prefix)
+	if err != nil {
+		return fmt.Errorf("patch_and_mr invalid branch prefix: %w", err)
+	}
 	branch := strings.TrimSpace(raw)
 	if branch == "" {
-		return errors.New("patch_and_mr branch is empty; expected pinch-auto/* feature branch")
+		return fmt.Errorf("patch_and_mr branch is empty; expected %s* feature branch", cleanPrefix)
 	}
 	lower := strings.ToLower(branch)
 	if lower == "main" || lower == "master" || branch == "HEAD" {
-		return fmt.Errorf("patch_and_mr refused protected/detached branch %q; must use %s* feature branch", branch, patchBranchPrefix)
+		return fmt.Errorf("patch_and_mr refused protected/detached branch %q; must use %s* feature branch", branch, cleanPrefix)
 	}
-	if strings.Contains(branch, "..") || strings.HasSuffix(branch, "/") || strings.HasSuffix(branch, ".lock") || !validPatchBranchRe.MatchString(branch) {
-		return fmt.Errorf("patch_and_mr invalid branch %q; must match %s* non-main feature branch", branch, patchBranchPrefix)
+	if !strings.HasPrefix(branch, cleanPrefix) {
+		return fmt.Errorf("patch_and_mr invalid branch %q; must match %s* non-main feature branch", branch, cleanPrefix)
+	}
+	suffix := strings.TrimPrefix(branch, cleanPrefix)
+	if suffix == "" || strings.Contains(branch, "..") || strings.Contains(branch, "//") || strings.Contains(branch, "/.") || strings.Contains(branch, "./") || strings.HasSuffix(branch, "/") || strings.HasSuffix(branch, ".") || strings.HasSuffix(branch, ".lock") || !validBranchSuffixRe.MatchString(suffix) {
+		return fmt.Errorf("patch_and_mr invalid branch %q; must match %s* non-main feature branch", branch, cleanPrefix)
 	}
 	return nil
 }
 
 func verifyWorktreePatchBranch(ctx context.Context, wtDir string) error {
+	return verifyWorktreePatchBranchWithPrefix(ctx, wtDir, resolveDefaultPatchBranchPrefix())
+}
+
+func verifyWorktreePatchBranchWithPrefix(ctx context.Context, wtDir, prefix string) error {
 	wt := strings.TrimSpace(wtDir)
 	if wt == "" {
 		return nil
+	}
+	cleanPrefix, err := sanitizePatchBranchPrefix(prefix)
+	if err != nil {
+		return fmt.Errorf("patch_and_mr worktree branch prefix invalid: %w", err)
 	}
 	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -179,16 +240,47 @@ func verifyWorktreePatchBranch(ctx context.Context, wtDir string) error {
 	configureProcessGroup(cmd)
 	out, err := cmd.Output()
 	if err != nil {
-		return nil
+		return fmt.Errorf("patch_and_mr worktree branch verification failed for %q: %w", wt, err)
 	}
 	branch := strings.TrimSpace(string(out))
 	if branch == "" || branch == "HEAD" {
-		// Detached HEAD is the initial worktree state before any checkout; if the agent
-		// stays detached without checking out main/master, allow fake-binary tests that
-		// don't mutate git while still rejecting any checkout to main/master or bad branch.
-		return nil
+		return fmt.Errorf("patch_and_mr refused detached/empty HEAD in worktree %q; must checkout %s* feature branch", wt, cleanPrefix)
 	}
-	return validatePatchBranch(branch)
+	return validatePatchBranchWithPrefix(branch, cleanPrefix)
+}
+
+func validateAuditRepoRoot(ctx context.Context, raw string) (string, error) {
+	dir := strings.TrimSpace(raw)
+	if dir == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(dir, '\x00') {
+		return "", fmt.Errorf("audit_only repo_root %q contains null byte", dir)
+	}
+	if !filepath.IsAbs(dir) {
+		return "", fmt.Errorf("audit_only repo_root %q must be an absolute path", dir)
+	}
+	cleaned := filepath.Clean(dir)
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("audit_only repo_root %q is not accessible: %w", cleaned, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("audit_only repo_root %q is not a directory", cleaned)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(pctx, "git", "-C", cleaned, "rev-parse", "--show-toplevel")
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0")
+	configureProcessGroup(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("audit_only repo_root %q is not a valid git repository: %w", cleaned, err)
+	}
+	if strings.TrimSpace(string(out)) == "" {
+		return "", fmt.Errorf("audit_only repo_root %q resolved empty git toplevel", cleaned)
+	}
+	return cleaned, nil
 }
 
 func hasSubstantiveJSONFindings(raw json.RawMessage) bool {
@@ -423,15 +515,23 @@ func buildHeadlessPatchPromptWithPolicy(job model.HandoffJob, payload handoffPay
 }
 
 func buildHeadlessPatchPromptWithPolicyAndBadge(job model.HandoffJob, payload handoffPayload, fencingToken int64, worktreePath, completeTool string, protectedPaths []string, taintBadge string) string {
+	return buildHeadlessPatchPromptWithOptions(job, payload, fencingToken, worktreePath, completeTool, protectedPaths, taintBadge, "")
+}
+
+func buildHeadlessPatchPromptWithOptions(job model.HandoffJob, payload handoffPayload, fencingToken int64, worktreePath, completeTool string, protectedPaths []string, taintBadge, configuredBranchPrefix string) string {
+	branchPrefix, err := resolvePatchBranchPrefix(payload.BranchPrefix, configuredBranchPrefix)
+	if err != nil {
+		branchPrefix = resolveDefaultPatchBranchPrefix()
+	}
 	var sb strings.Builder
-	sb.WriteString(buildPatchAndMRPromptWithPolicyAndBadge(job, payload, fencingToken, completeTool, protectedPaths, taintBadge))
+	sb.WriteString(buildPatchAndMRPromptWithOptions(job, payload, fencingToken, completeTool, protectedPaths, taintBadge, branchPrefix))
 	if wt := strings.TrimSpace(worktreePath); wt != "" {
 		fmt.Fprintf(&sb, "\n\nIsolated worktree: %s\n", wt)
 		sb.WriteString("You are running inside an isolated detached git worktree so your edits do NOT collide with interactive sessions in the main workspace. Pass this exact path as `worktree_path` to `coord_register_session` and create/checkout a new feature branch here before committing.\n")
 	}
 	fmt.Fprintf(&sb, "\n\nFencing token: %d\n", fencingToken)
-	suggestedBranch := patchBranchPrefix + sanitizeWorktreeSlug(job.ID)
-	fmt.Fprintf(&sb, "Create and checkout a non-main feature branch under `%s*` (e.g. `git checkout -b %s`), push with non-force push ONLY (`git push -u origin %s`; NEVER push directly to `main`/`master` and NEVER use `--force`/`-f`/`--force-with-lease`), open a GitLab Merge Request via `gitlab_create_merge_request` (never merge), and mark your coord-broker session `status=\"done\"` via `coord_register_session` before returning.\n", patchBranchPrefix, suggestedBranch, suggestedBranch)
+	suggestedBranch := branchPrefix + sanitizeWorktreeSlug(job.ID)
+	fmt.Fprintf(&sb, "Create and checkout a non-main feature branch under `%s*` (e.g. `git checkout -b %s`), push with non-force push ONLY (`git push -u origin %s`; NEVER push directly to `main`/`master` and NEVER use `--force`/`-f`/`--force-with-lease`), open a GitLab Merge Request via `gitlab_create_merge_request` (never merge), and mark your coord-broker session `status=\"done\"` via `coord_register_session` before returning.\n", branchPrefix, suggestedBranch, suggestedBranch)
 	sb.WriteString("Return ONLY a valid JSON object containing: summary, branch, mr_url, commit_sha, evidence_kind, evidence_urls, evidence_summary, changed_files, before_text, after_text, playbook_rule, html_preview, file_ids, metrics.\n")
 	sb.WriteString("Never auto-merge or auto-deploy.")
 	return sb.String()
@@ -564,6 +664,64 @@ func prepareIsolatedHandoffWorktree(ctx context.Context, repoRoot, jobID string,
 	return wtDir, cleanup, true
 }
 
+func prepareIsolatedBranchWorktree(ctx context.Context, repoRoot, jobID, branchPrefix string) (string, string, func(), bool) {
+	repo := strings.TrimSpace(repoRoot)
+	if repo == "" {
+		return "", "", nil, false
+	}
+	cleanPrefix, err := sanitizePatchBranchPrefix(branchPrefix)
+	if err != nil {
+		return "", "", nil, false
+	}
+	info, err := os.Stat(repo)
+	if err != nil || !info.IsDir() {
+		return "", "", nil, false
+	}
+
+	probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer probeCancel()
+	revCmd := exec.CommandContext(probeCtx, "git", "-C", repo, "rev-parse", "--verify", "HEAD")
+	configureProcessGroup(revCmd)
+	if _, err := revCmd.Output(); err != nil {
+		return "", "", nil, false
+	}
+
+	baseDir := filepath.Join(os.TempDir(), "coord-broker-handoffs")
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return "", "", nil, false
+	}
+	ts := time.Now().UTC().UnixNano()
+	slug := sanitizeWorktreeSlug(jobID)
+	wtDir := filepath.Join(baseDir, fmt.Sprintf("handoff-ls-%s-%d", slug, ts))
+	branch := fmt.Sprintf("%s%s-%d", cleanPrefix, slug, ts)
+
+	addCtx, addCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer addCancel()
+	addCmd := exec.CommandContext(addCtx, "git", "-C", repo, "worktree", "add", "-b", branch, wtDir, "HEAD")
+	configureProcessGroup(addCmd)
+	if out, err := addCmd.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "coord-broker bridge: isolated branch worktree add failed for job=%s repo=%s: %v (%s)\n", jobID, repo, err, strings.TrimSpace(string(out)))
+		return "", "", nil, false
+	}
+
+	cleanup := func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cleanCancel()
+		rmCmd := exec.CommandContext(cleanCtx, "git", "-C", repo, "worktree", "remove", "--force", wtDir)
+		configureProcessGroup(rmCmd)
+		if err := rmCmd.Run(); err != nil {
+			_ = os.RemoveAll(wtDir)
+			pruneCmd := exec.CommandContext(cleanCtx, "git", "-C", repo, "worktree", "prune")
+			configureProcessGroup(pruneCmd)
+			_ = pruneCmd.Run()
+		}
+		delCmd := exec.CommandContext(cleanCtx, "git", "-C", repo, "branch", "-D", branch)
+		configureProcessGroup(delCmd)
+		_ = delCmd.Run()
+	}
+	return wtDir, branch, cleanup, true
+}
+
 func hasDirtyOrUnpushedWorktree(ctx context.Context, wtDir, baseHEAD string) bool {
 	statusCmd := exec.CommandContext(ctx, "git", "-C", wtDir, "status", "--porcelain")
 	configureProcessGroup(statusCmd)
@@ -656,6 +814,10 @@ func (b *Bridge) runHeadlessPatchAndMRWithBadge(ctx context.Context, job model.H
 	if !b.cfg.AllowHeadlessPatch {
 		return nil, "", "", "", fmt.Errorf("bridge: headless patch_and_mr is disabled (AllowHeadlessPatch=false) for handoff %s", job.ID)
 	}
+	branchPrefix, err := resolvePatchBranchPrefix(payload.BranchPrefix, b.branchPrefix)
+	if err != nil {
+		return nil, "", "", "", fmt.Errorf("agy patch_and_mr rejected (%w)", err)
+	}
 	agyPath, ok := resolveExecutableAgyBin(b.cfg.AgyBin)
 	if !ok {
 		return nil, "", "", "", fmt.Errorf("bridge: no executable AgyBin configured for patch_and_mr handoff %s", job.ID)
@@ -678,9 +840,10 @@ func (b *Bridge) runHeadlessPatchAndMRWithBadge(ctx context.Context, job model.H
 		}
 	}
 
-	prompt := buildHeadlessPatchPromptWithPolicyAndBadge(job, payload, fencingToken, isolatedWT, b.completeTool, b.protectedPaths, taintBadge)
+	isExternalTaint := strings.TrimSpace(taintBadge) != "" || isExternalTaintLevel(payload.TaintLevel)
+	prompt := buildHeadlessPatchPromptWithOptions(job, payload, fencingToken, isolatedWT, b.completeTool, b.protectedPaths, taintBadge, branchPrefix)
 	cmd := exec.CommandContext(ctx, agyPath, buildHeadlessPatchArgsWithTimeout(prompt, true, b.patchTimeout)...)
-	cmd.Env = b.scrubbedEnvWithRole(os.Environ(), "maker")
+	cmd.Env = b.scrubbedEnvForPatch(os.Environ(), "maker", isExternalTaint)
 	configureProcessGroup(cmd)
 	if workDir != "" {
 		cmd.Dir = workDir
@@ -716,11 +879,11 @@ func (b *Bridge) runHeadlessPatchAndMRWithBadge(ctx context.Context, job model.H
 		return nil, "", "", "", cerr
 	}
 	if branch != "" {
-		if berr := validatePatchBranch(branch); berr != nil {
+		if berr := validatePatchBranchWithPrefix(branch, branchPrefix); berr != nil {
 			return nil, "", "", "", fmt.Errorf("agy patch_and_mr rejected (%w)", berr)
 		}
 	}
-	if berr := verifyWorktreePatchBranch(ctx, isolatedWT); berr != nil {
+	if berr := verifyWorktreePatchBranchWithPrefix(ctx, isolatedWT, branchPrefix); berr != nil {
 		return nil, "", "", "", fmt.Errorf("agy patch_and_mr rejected (%w)", berr)
 	}
 	if merr := validateMRURL(mrURL); merr != nil {
@@ -734,6 +897,10 @@ func (b *Bridge) runHeadlessAuditOnly(ctx context.Context, job model.HandoffJob,
 	if strings.TrimSpace(payload.Prompt) == "" {
 		return nil, "", errors.New("audit_only handoff requires non-empty prompt")
 	}
+	repoDir, err := validateAuditRepoRoot(ctx, payload.RepoRoot)
+	if err != nil {
+		return nil, "", fmt.Errorf("bridge: %w", err)
+	}
 	agyPath, ok := resolveExecutableAgyBin(b.cfg.AgyBin)
 	if !ok {
 		return nil, "", fmt.Errorf("bridge: no executable AgyBin configured for audit_only handoff %s", job.ID)
@@ -744,10 +911,8 @@ func (b *Bridge) runHeadlessAuditOnly(ctx context.Context, job model.HandoffJob,
 	cmd := exec.CommandContext(ctx, agyPath, buildHeadlessAuditArgsWithTimeout(prompt, useServer, b.printTimeout)...)
 	cmd.Env = b.scrubbedEnvWithRole(os.Environ(), "breaker")
 	configureProcessGroup(cmd)
-	if dir := strings.TrimSpace(payload.RepoRoot); dir != "" {
-		if info, err := os.Stat(dir); err == nil && info.IsDir() {
-			cmd.Dir = dir
-		}
+	if repoDir != "" {
+		cmd.Dir = repoDir
 	}
 
 	stdout := &limitedBuffer{max: maxAgyOutputBytes}

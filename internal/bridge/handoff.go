@@ -55,6 +55,8 @@ const (
 	maxAutoSummonsPerTicket     = 1
 
 	taintTrustedMaster     = "trusted_master"
+	taintTrustedOperator   = "trusted_operator"
+	taintTrustedInternal   = "trusted_internal"
 	taintCustomerUser      = "customer_user"
 	taintUntrustedExternal = "untrusted_external"
 )
@@ -172,6 +174,7 @@ type Config struct {
 	PatchTimeout        time.Duration
 	ClaimedBy           string
 	CompleteTool        string
+	BranchPrefix        string
 	ProtectedPaths      []string
 	LSWatchMaxTTL       time.Duration
 	LSIdleTimeout       time.Duration
@@ -213,6 +216,7 @@ func ConfigFromEnv() Config {
 		PatchTimeout:        envDuration("COORD_BRIDGE_PATCH_TIMEOUT", defaultPatchTimeout),
 		ClaimedBy:           envString("COORD_BRIDGE_CLAIMED_BY", defaultClaimedBy),
 		CompleteTool:        envString("COORD_BRIDGE_COMPLETE_TOOL", defaultCompleteTool),
+		BranchPrefix:        resolveDefaultPatchBranchPrefix(),
 		ProtectedPaths:      protectedPaths,
 		LSWatchMaxTTL:       envDuration("COORD_BRIDGE_LS_MAX_WATCH_TTL", defaultLSWatchMaxTTL),
 		LSIdleTimeout:       envDuration("COORD_BRIDGE_LS_IDLE_TIMEOUT", defaultLSIdleTimeout),
@@ -287,6 +291,7 @@ type Bridge struct {
 	patchTimeout        time.Duration
 	claimedBy           string
 	completeTool        string
+	branchPrefix        string
 	protectedPaths      []string
 	lsWatchMaxTTL       time.Duration
 	lsIdleTimeout       time.Duration
@@ -417,6 +422,7 @@ type runningResultPayload struct {
 type dispatchResultPayload struct {
 	Mode           string `json:"mode"`
 	LocalSessionID string `json:"local_session_id,omitempty"`
+	WorktreePath   string `json:"worktree_path,omitempty"`
 	LSStatus       int    `json:"ls_status,omitempty"`
 	FencingToken   int64  `json:"fencing_token,omitempty"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
@@ -503,6 +509,14 @@ func New(st *store.Store, cfg Config) *Bridge {
 	if completeTool == "" {
 		completeTool = defaultCompleteTool
 	}
+	branchPrefix := ""
+	if strings.TrimSpace(cfg.BranchPrefix) != "" {
+		if sanitized, err := sanitizePatchBranchPrefix(cfg.BranchPrefix); err == nil {
+			branchPrefix = sanitized
+		}
+	} else if strings.TrimSpace(os.Getenv("COORD_BRIDGE_BRANCH_PREFIX")) != "" {
+		branchPrefix = envDefaults.BranchPrefix
+	}
 	protectedPaths := cfg.ProtectedPaths
 	if len(protectedPaths) == 0 {
 		protectedPaths = envDefaults.ProtectedPaths
@@ -563,6 +577,7 @@ func New(st *store.Store, cfg Config) *Bridge {
 		patchTimeout:        patchTimeout,
 		claimedBy:           claimedBy,
 		completeTool:        completeTool,
+		branchPrefix:        branchPrefix,
 		protectedPaths:      protectedPaths,
 		lsWatchMaxTTL:       lsWatchMaxTTL,
 		lsIdleTimeout:       lsIdleTimeout,
@@ -1371,17 +1386,55 @@ func (b *Bridge) runPatchAndMR(ctx context.Context, job model.HandoffJob, payloa
 }
 
 func (b *Bridge) runPatchAndMRWithBadge(ctx context.Context, job model.HandoffJob, payload handoffPayload, fencingToken int64, taintBadge string) (string, json.RawMessage, error) {
+	branchPrefix, err := resolvePatchBranchPrefix(payload.BranchPrefix, b.branchPrefix)
+	if err != nil {
+		return "", nil, fmt.Errorf("patch_and_mr rejected (%w)", err)
+	}
 	title := strings.TrimSpace(payload.Title)
 	if title == "" {
 		title = fmt.Sprintf("Handoff %s", job.ID)
 	}
-	return b.dispatchLSConversation(
+	prompt := buildPatchAndMRPromptWithOptions(job, payload, fencingToken, b.completeTool, b.protectedPaths, taintBadge, branchPrefix)
+
+	var (
+		isolatedWT string
+		wtBranch   string
+		cleanupWT  func()
+	)
+	if wtDir, branch, cleanup, ok := prepareIsolatedBranchWorktree(ctx, payload.RepoRoot, job.ID, branchPrefix); ok {
+		isolatedWT = wtDir
+		wtBranch = branch
+		cleanupWT = cleanup
+		if berr := verifyWorktreePatchBranchWithPrefix(ctx, isolatedWT, branchPrefix); berr != nil {
+			cleanupWT()
+			return "", nil, fmt.Errorf("patch_and_mr rejected (%w)", berr)
+		}
+		prompt += fmt.Sprintf("\n\nIsolated worktree: %s (checked out on branch `%s`)\nPass this exact path as `worktree_path` to `coord_register_session` and commit/push on `%s`.\n", isolatedWT, wtBranch, wtBranch)
+	}
+
+	localID, resJSON, err := b.dispatchLSConversation(
 		ctx,
 		"patch_and_mr",
 		title,
 		[]string{"coord:handoff", "coord:idem:" + job.ID},
-		buildPatchAndMRPromptWithPolicyAndBadge(job, payload, fencingToken, b.completeTool, b.protectedPaths, taintBadge),
+		prompt,
 	)
+	if err != nil {
+		if cleanupWT != nil {
+			cleanupWT()
+		}
+		return localID, resJSON, err
+	}
+	if isolatedWT != "" {
+		var disp dispatchResultPayload
+		if uerr := json.Unmarshal(resJSON, &disp); uerr == nil {
+			disp.WorktreePath = isolatedWT
+			if updated, merr := json.Marshal(disp); merr == nil {
+				resJSON = updated
+			}
+		}
+	}
+	return localID, resJSON, nil
 }
 
 func (b *Bridge) runCensorReview(ctx context.Context, job model.HandoffJob, payload handoffPayload, fencingToken int64) (string, json.RawMessage, error) {
@@ -1863,6 +1916,11 @@ func (b *Bridge) matchesTarget(target string) bool {
 }
 
 func validatePayloadPaths(payload handoffPayload) error {
+	if strings.TrimSpace(payload.BranchPrefix) != "" {
+		if _, err := sanitizePatchBranchPrefix(payload.BranchPrefix); err != nil {
+			return err
+		}
+	}
 	repoRoot := strings.TrimSpace(payload.RepoRoot)
 	if repoRoot != "" {
 		if !filepath.IsAbs(repoRoot) {
@@ -1979,6 +2037,60 @@ func (b *Bridge) scrubbedEnvWithRole(base []string, role string) []string {
 	return scrubbedEnvWithAllowlist(base, allow, role)
 }
 
+var externalTaintForbiddenEnvKeys = map[string]struct{}{
+	"GLAB_TOKEN":              {},
+	"GH_TOKEN":                {},
+	"GITLAB_TOKEN":            {},
+	"GITHUB_TOKEN":            {},
+	"GITLAB_PRIVATE_TOKEN":    {},
+	"ANTIGRAVITY_GITLAB_TOKEN": {},
+	"SSH_AUTH_SOCK":           {},
+	"SSH_AGENT_PID":           {},
+	"GIT_SSH_COMMAND":         {},
+	"GIT_CONFIG_NOSYSTEM":     {},
+	"GIT_TERMINAL_PROMPT":     {},
+}
+
+func (b *Bridge) scrubbedEnvForPatch(base []string, role string, externalTaint bool) []string {
+	allow := b.allowedEnv
+	if len(allow) == 0 {
+		allow = allowedEnvKeys
+	}
+	if !externalTaint {
+		return scrubbedEnvWithAllowlist(base, allow, role)
+	}
+	filteredAllow := make(map[string]struct{}, len(allow))
+	for k := range allow {
+		if _, blocked := externalTaintForbiddenEnvKeys[k]; blocked {
+			continue
+		}
+		filteredAllow[k] = struct{}{}
+	}
+	out := scrubbedEnvWithAllowlist(base, filteredAllow, role)
+	hasGitConfigGlobal := false
+	for _, entry := range out {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok && k == "GIT_CONFIG_GLOBAL" && strings.TrimSpace(v) != "" {
+			hasGitConfigGlobal = true
+			break
+		}
+	}
+	out = append(out, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+	if !hasGitConfigGlobal {
+		out = append(out, "GIT_CONFIG_GLOBAL=/dev/null")
+	}
+	return out
+}
+
+func isExternalTaintLevel(taint string) bool {
+	switch strings.ToLower(strings.TrimSpace(taint)) {
+	case taintCustomerUser, taintUntrustedExternal:
+		return true
+	default:
+		return false
+	}
+}
+
 func scrubbedEnvWithAllowlist(base []string, allow map[string]struct{}, role string) []string {
 	out := make([]string, 0, len(allow)+2)
 	for _, entry := range base {
@@ -1986,7 +2098,7 @@ func scrubbedEnvWithAllowlist(base []string, allow map[string]struct{}, role str
 		if !ok {
 			continue
 		}
-		if k == "COORD_SWARM_BOT" || k == "COORD_ROLE" {
+		if k == "COORD_SWARM_BOT" || k == "COORD_ROLE" || k == "SSH_AUTH_SOCK" || k == "SSH_AGENT_PID" || k == "GIT_SSH_COMMAND" {
 			continue
 		}
 		if _, ok := allow[k]; !ok {
@@ -2002,7 +2114,7 @@ func taintRank(t string) int {
 	switch strings.ToLower(strings.TrimSpace(t)) {
 	case "":
 		return -1
-	case taintTrustedMaster:
+	case taintTrustedMaster, taintTrustedOperator, taintTrustedInternal:
 		return 1
 	case taintCustomerUser:
 		return 2
@@ -2015,25 +2127,36 @@ func taintRank(t string) int {
 }
 
 func validateModeTaint(jobID, mode, taint string) error {
-	switch mode {
-	case "censor_review":
-		if taint != taintTrustedMaster {
-			return fmt.Errorf("handoff %s rejected: %s requires taint_level=%q (got %q)", jobID, mode, taintTrustedMaster, taint)
+	m := strings.ToLower(strings.TrimSpace(mode))
+	t := strings.ToLower(strings.TrimSpace(taint))
+	switch m {
+	case "audit_only":
+		switch t {
+		case "", taintTrustedMaster, taintTrustedOperator, taintTrustedInternal, taintCustomerUser, taintUntrustedExternal:
+			return nil
+		default:
+			return fmt.Errorf("handoff %s rejected: %s requires known taint_level (got %q)", jobID, m, taint)
 		}
+	case "censor_review":
+		if t != taintTrustedMaster {
+			return fmt.Errorf("handoff %s rejected: %s requires taint_level=%q (got %q)", jobID, m, taintTrustedMaster, taint)
+		}
+		return nil
 	case "patch_and_mr":
 		// Single-Last-Line security model: allow known external taint levels
 		// (customer_user, untrusted_external) alongside trusted_master while
 		// preserving transparent [external-taint: ...] provenance and enforcing
-		// physical boundaries (pinch-auto/* non-main branch, scrubbedEnv, human MR gate).
+		// physical boundaries (coord-auto/* or configured non-main branch, scrubbedEnv, human MR gate).
 		// Fail closed on missing or unknown taint labels.
-		switch taint {
+		switch t {
 		case taintTrustedMaster, taintCustomerUser, taintUntrustedExternal:
 			return nil
 		default:
-			return fmt.Errorf("handoff %s rejected: %s requires known taint_level (got %q)", jobID, mode, taint)
+			return fmt.Errorf("handoff %s rejected: %s requires known taint_level (got %q)", jobID, m, taint)
 		}
+	default:
+		return fmt.Errorf("handoff %s rejected: unsupported handoff mode %q", jobID, mode)
 	}
-	return nil
 }
 
 func effectiveTaint(jobTaint, payloadTaint string) string {
@@ -2107,7 +2230,7 @@ func externalTaintBadge(taint string, payload handoffPayload) string {
 	origin := strings.TrimSpace(payload.Origin)
 	trigLower := strings.ToLower(trig)
 	originLower := strings.ToLower(origin)
-	isExternalTaint := t != "" && t != taintTrustedMaster
+	isExternalTaint := t != "" && t != taintTrustedMaster && t != taintTrustedOperator && t != taintTrustedInternal
 	isExternalTrigger := strings.Contains(trigLower, "customer") ||
 		strings.Contains(trigLower, "external") ||
 		strings.Contains(originLower, "customer") ||
@@ -2154,12 +2277,20 @@ func buildPatchAndMRPromptWithPolicy(job model.HandoffJob, payload handoffPayloa
 }
 
 func buildPatchAndMRPromptWithPolicyAndBadge(job model.HandoffJob, payload handoffPayload, fencingToken int64, completeTool string, protectedPaths []string, taintBadge string) string {
+	return buildPatchAndMRPromptWithOptions(job, payload, fencingToken, completeTool, protectedPaths, taintBadge, "")
+}
+
+func buildPatchAndMRPromptWithOptions(job model.HandoffJob, payload handoffPayload, fencingToken int64, completeTool string, protectedPaths []string, taintBadge, configuredBranchPrefix string) string {
 	toolName := strings.TrimSpace(completeTool)
 	if toolName == "" {
 		toolName = defaultCompleteTool
 	}
 	if len(protectedPaths) == 0 {
 		protectedPaths = tier0ProtectedPaths
+	}
+	branchPrefix, err := resolvePatchBranchPrefix(payload.BranchPrefix, configuredBranchPrefix)
+	if err != nil {
+		branchPrefix = resolveDefaultPatchBranchPrefix()
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "[coord-broker handoff id=%s target=%s mode=patch_and_mr fencing_token=%d]\n", job.ID, job.Target, fencingToken)
@@ -2177,7 +2308,7 @@ func buildPatchAndMRPromptWithPolicyAndBadge(job model.HandoffJob, payload hando
 	sb.WriteString("2. First call `coord_register_session` with your session_id, worktree_path, and claimed_paths before editing any file.\n")
 	sb.WriteString("3. Coordinate via `coord_coordinate_session` if sibling sessions touch overlapping paths or resources.\n")
 	sb.WriteString("4. Do NOT edit, write, or stage Tier-0 Constitution paths (`" + strings.Join(protectedPaths, "`, `") + "`), any `COORD_PROTECTED_PATHS`, or `evals/golden_replay/**`.\n")
-	sb.WriteString("5. Commit and push ONLY to a `pinch-auto/*` feature branch with non-force push (`git push -u origin pinch-auto/<slug>`). NEVER push directly to `main`/`master` and NEVER force-push. Do NOT auto-merge any MR and do NOT auto-deploy to staging or production without explicit human approval.\n")
+	fmt.Fprintf(&sb, "5. Commit and push ONLY to a `%s*` feature branch with non-force push (`git push -u origin %s<slug>`). NEVER push directly to `main`/`master` and NEVER force-push. Do NOT auto-merge any MR and do NOT auto-deploy to staging or production without explicit human approval.\n", branchPrefix, branchPrefix)
 	fmt.Fprintf(&sb, "6. When finished, report completion (summary, mr_url, commit_sha) via `%s` passing handoff_id=%q and fencing_token=%d.\n", toolName, job.ID, fencingToken)
 	sb.WriteString("\nTask:\n")
 	sb.WriteString(strings.TrimSpace(payload.Prompt))

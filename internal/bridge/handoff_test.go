@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -31,6 +32,21 @@ func openBridgeTestStore(t *testing.T) *store.Store {
 func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 	st := openBridgeTestStore(t)
 	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
 	auditPayload, _ := json.Marshal(map[string]any{"mode": "audit_only", "prompt": "review auth", "repo_root": repoDir, "files": []string{"auth.go"}})
 	patchPayload, _ := json.Marshal(map[string]any{"mode": "patch_and_mr", "taint_level": "trusted_master", "prompt": "fix typo in README", "repo_root": repoDir, "title": "Fix typo"})
 
@@ -205,6 +221,16 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 	}
 	if patchJob.Status != "dispatched" || patchJob.LocalSessionID != "conv-local-42" {
 		t.Fatalf("unexpected patch job: %+v", patchJob)
+	}
+	var patchDisp dispatchResultPayload
+	if err := json.Unmarshal(patchJob.Result, &patchDisp); err == nil && patchDisp.WorktreePath != "" {
+		t.Cleanup(func() {
+			_ = exec.Command("git", "-C", repoDir, "worktree", "remove", "--force", patchDisp.WorktreePath).Run()
+			_ = os.RemoveAll(patchDisp.WorktreePath)
+		})
+		if berr := verifyWorktreePatchBranchWithPrefix(context.Background(), patchDisp.WorktreePath, defaultPatchBranchPrefix); berr != nil {
+			t.Fatalf("expected LS isolated worktree verified on coord-auto/* branch, got %v", berr)
+		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -510,8 +536,8 @@ func TestBridgeTaintLevelFailClosedForPatchAndMR(t *testing.T) {
 	lsMu.Lock()
 	gotPrompt := strings.Join(lsPrompts, "\n")
 	lsMu.Unlock()
-	if !strings.Contains(gotPrompt, "[external-taint: taint=untrusted_external]") || !strings.Contains(gotPrompt, "pinch-auto/") {
-		t.Fatalf("expected LS prompt to include unlaundered external taint badge and pinch-auto/ boundary, got %s", gotPrompt)
+	if !strings.Contains(gotPrompt, "[external-taint: taint=untrusted_external]") || !strings.Contains(gotPrompt, "coord-auto/") {
+		t.Fatalf("expected LS prompt to include unlaundered external taint badge and coord-auto/ boundary, got %s", gotPrompt)
 	}
 }
 
@@ -2031,5 +2057,160 @@ func TestTruncateSummaryUTF8KoreanAndDefaultAgyBinHomeDir(t *testing.T) {
 	}
 	if gotBin := DefaultAgyBin(); gotBin != wantPath {
 		t.Fatalf("DefaultAgyBin() = %q, want %q", gotBin, wantPath)
+	}
+}
+
+func TestValidateModeTaintAuditOnlyFailClosed(t *testing.T) {
+	// Known taint values (and empty) pass for audit_only.
+	for _, allowed := range []string{"", "trusted_master", "trusted_operator", "trusted_internal", "customer_user", "untrusted_external"} {
+		if err := validateModeTaint("h-audit-ok", "audit_only", allowed); err != nil {
+			t.Fatalf("expected audit_only with taint=%q allowed, got %v", allowed, err)
+		}
+	}
+	// Unknown or malformed taint values MUST fail closed for audit_only.
+	for _, bad := range []string{"unknown_taint", "rogue", "admin", "trusted_master;drop", "../evil"} {
+		if err := validateModeTaint("h-audit-bad", "audit_only", bad); err == nil {
+			t.Fatalf("expected audit_only with malformed/unknown taint=%q rejected fail-closed", bad)
+		}
+	}
+	// Unknown mode must also fail closed.
+	if err := validateModeTaint("h-bad-mode", "arbitrary_mode", "trusted_master"); err == nil {
+		t.Fatal("expected unsupported mode rejected fail-closed")
+	}
+
+	// End-to-end PollOnce check: audit_only with unknown taint fails closed without invoking agy.
+	st := openBridgeTestStore(t)
+	marker := filepath.Join(t.TempDir(), "agy-ran-on-bad-taint")
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy.sh")
+	if err := os.WriteFile(mockAgy, []byte("#!/bin/sh\ntouch '"+marker+"'\necho '{\"status\":\"SUCCESS\",\"response\":\"bad\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var (
+		mu       sync.Mutex
+		compReq  completeHandoffRequest
+		gotComp  bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/mem-gw/handoffs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"handoffs": []remoteHandoffJob{
+					{
+						TaintLevel: "malformed_taint_xyz",
+						HandoffJob: model.HandoffJob{
+							ID:      "h-audit-bad-taint-e2e",
+							Target:  "audit",
+							Status:  "pending",
+							Payload: json.RawMessage(`{"mode":"audit_only","prompt":"should fail taint"}`),
+						},
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/claim"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "fencing_token": 4})
+		case strings.HasSuffix(r.URL.Path, "/complete"):
+			mu.Lock()
+			_ = json.NewDecoder(r.Body).Decode(&compReq)
+			gotComp = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	br := New(st, Config{MasterURL: srv.URL, AgyBin: mockAgy})
+	if _, err := br.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if err := br.WaitExec(); err != nil {
+		t.Fatalf("WaitExec: %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("agy MUST NOT run for audit_only with unknown taint")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !gotComp || compReq.Status != "failed" || !strings.Contains(compReq.Summary, "taint_level") {
+		t.Fatalf("expected failed complete callback for bad audit_only taint, got called=%v req=%+v", gotComp, compReq)
+	}
+}
+
+func TestRunPatchAndMRWithBadgeVerifiesIsolatedWorktreeAndBranchPrefix(t *testing.T) {
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+
+	var (
+		mu       sync.Mutex
+		lsPrompt string
+	)
+	lsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req createConversationRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		if len(req.Prompt) > 0 {
+			lsPrompt = req.Prompt[0].Text
+		}
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"conversationId":"conv-ls-wt-1"}`))
+	}))
+	defer lsSrv.Close()
+
+	br := New(nil, Config{LSAddress: strings.TrimPrefix(lsSrv.URL, "http://")})
+
+	// 1. Invalid BranchPrefix fails closed before creating worktree or calling LS.
+	if _, _, err := br.runPatchAndMRWithBadge(context.Background(), model.HandoffJob{ID: "h-ls-bad-prefix", Target: "antigravity"}, handoffPayload{
+		Mode:         "patch_and_mr",
+		Prompt:       "fix",
+		RepoRoot:     repoDir,
+		BranchPrefix: "../evil/",
+	}, 1, ""); err == nil {
+		t.Fatal("expected invalid BranchPrefix to fail closed on LS patch path")
+	}
+
+	// 2. Custom BranchPrefix creates isolated worktree checked out on custom-auto/* and verifies it.
+	localID, resJSON, err := br.runPatchAndMRWithBadge(context.Background(), model.HandoffJob{ID: "h-ls-good-wt", Target: "antigravity"}, handoffPayload{
+		Mode:         "patch_and_mr",
+		Prompt:       "fix bug",
+		RepoRoot:     repoDir,
+		BranchPrefix: "custom-auto/",
+	}, 2, "")
+	if err != nil || localID != "conv-ls-wt-1" {
+		t.Fatalf("runPatchAndMRWithBadge failed: id=%q err=%v", localID, err)
+	}
+	var disp dispatchResultPayload
+	if err := json.Unmarshal(resJSON, &disp); err != nil {
+		t.Fatalf("unmarshal dispatchResultPayload: %v", err)
+	}
+	if disp.WorktreePath == "" {
+		t.Fatal("expected isolated WorktreePath populated on LS dispatch result")
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("git", "-C", repoDir, "worktree", "remove", "--force", disp.WorktreePath).Run()
+		_ = os.RemoveAll(disp.WorktreePath)
+	})
+	if err := verifyWorktreePatchBranchWithPrefix(context.Background(), disp.WorktreePath, "custom-auto/"); err != nil {
+		t.Fatalf("expected LS isolated worktree verified on custom-auto/* branch, got %v", err)
+	}
+	mu.Lock()
+	gotPrompt := lsPrompt
+	mu.Unlock()
+	if !strings.Contains(gotPrompt, "custom-auto/") || !strings.Contains(gotPrompt, disp.WorktreePath) {
+		t.Fatalf("expected LS prompt to contain custom-auto/ and isolated worktree path, got:\n%s", gotPrompt)
 	}
 }

@@ -1127,7 +1127,10 @@ if [ "$1" = "server" ] && [ "$2" = "status" ]; then
   exit 0
 fi
 pwd > '` + pwdLog + `'
-echo '{"conversation_id":"conv-wt-1","status":"SUCCESS","summary":"ok","mr_url":"https://gitlab.example.com/group/repo/-/merge_requests/42","commit_sha":"abc1234"}'
+if [ -e .git ]; then
+  git checkout -b coord-auto/wt-clean >/dev/null 2>&1
+fi
+echo '{"conversation_id":"conv-wt-1","status":"SUCCESS","summary":"ok","branch":"coord-auto/wt-clean","mr_url":"https://gitlab.example.com/group/repo/-/merge_requests/42","commit_sha":"abc1234"}'
 `
 	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -1190,5 +1193,31 @@ echo '{"conversation_id":"conv-wt-1","status":"SUCCESS","summary":"ok","mr_url":
 	wantNonGit, _ := filepath.EvalSymlinks(nonGitDir)
 	if gotNonGit != wantNonGit {
 		t.Fatalf("expected non-git fallback cmd.Dir=%q, got %q", wantNonGit, gotNonGit)
+	}
+
+	// 3. Staying on detached HEAD in an isolated worktree MUST fail closed.
+	detachedAgy := filepath.Join(t.TempDir(), "fake-agy-detached.sh")
+	detachedScript := `#!/bin/sh
+if [ "$1" = "server" ] && [ "$2" = "status" ]; then
+  echo "status: running"
+  exit 0
+fi
+echo '{"conversation_id":"conv-wt-det","status":"SUCCESS","summary":"ok","mr_url":"https://gitlab.example.com/group/repo/-/merge_requests/43","commit_sha":"abc1235"}'
+`
+	if err := os.WriteFile(detachedAgy, []byte(detachedScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	brDet := New(st, Config{
+		MasterURL:          "http://127.0.0.1:1",
+		AgyBin:             detachedAgy,
+		AllowHeadlessPatch: true,
+	})
+	t.Cleanup(func() { brDet.ShutdownAndWait(2 * time.Second) })
+	if _, _, _, _, err := brDet.runHeadlessPatchAndMR(context.Background(), model.HandoffJob{ID: "job-wt-detached"}, handoffPayload{
+		Mode:     "patch_and_mr",
+		RepoRoot: repoDir,
+		Prompt:   "stay detached",
+	}, 9); err == nil || !strings.Contains(err.Error(), "detached") {
+		t.Fatalf("expected detached HEAD worktree to fail closed, got err=%v", err)
 	}
 }
