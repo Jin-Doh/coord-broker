@@ -38,16 +38,16 @@ func TestBuildHeadlessArgsWarmAndCold(t *testing.T) {
 }
 
 func TestParseHeadlessPatchEnvelopeDirectAndNested(t *testing.T) {
-	direct := `{"summary":"fixed bug","mr_url":"https://gitlab.example/mr/99","commit_sha":"abc123","changed_files":["core/a.go"]}`
-	raw, summary, mrURL, sha := parseHeadlessPatchEnvelope(direct)
-	if summary != "fixed bug" || mrURL != "https://gitlab.example/mr/99" || sha != "abc123" || !json.Valid(raw) {
-		t.Fatalf("direct parse mismatch: summary=%q mr=%q sha=%q raw=%s", summary, mrURL, sha, string(raw))
+	direct := `{"summary":"fixed bug","branch":"pinch-auto/fix-99","mr_url":"https://gitlab.example/mr/99","commit_sha":"abc123","changed_files":["core/a.go"]}`
+	raw, summary, mrURL, sha, branch := parseHeadlessPatchEnvelope(direct)
+	if summary != "fixed bug" || branch != "pinch-auto/fix-99" || mrURL != "https://gitlab.example/mr/99" || sha != "abc123" || !json.Valid(raw) {
+		t.Fatalf("direct parse mismatch: summary=%q branch=%q mr=%q sha=%q raw=%s", summary, branch, mrURL, sha, string(raw))
 	}
 
-	nested := `{"result":"{\"summary\":\"nested ok\",\"mr_url\":\"https://gitlab.example/mr/100\",\"commit_sha\":\"def456\"}"}`
-	nraw, nsum, nmr, nsha := parseHeadlessPatchEnvelope(nested)
-	if nsum != "nested ok" || nmr != "https://gitlab.example/mr/100" || nsha != "def456" || !json.Valid(nraw) {
-		t.Fatalf("nested parse mismatch: summary=%q mr=%q sha=%q raw=%s", nsum, nmr, nsha, string(nraw))
+	nested := `{"result":"{\"summary\":\"nested ok\",\"branch\":\"pinch-auto/fix-100\",\"mr_url\":\"https://gitlab.example/mr/100\",\"commit_sha\":\"def456\"}"}`
+	nraw, nsum, nmr, nsha, nbranch := parseHeadlessPatchEnvelope(nested)
+	if nsum != "nested ok" || nbranch != "pinch-auto/fix-100" || nmr != "https://gitlab.example/mr/100" || nsha != "def456" || !json.Valid(nraw) {
+		t.Fatalf("nested parse mismatch: summary=%q branch=%q mr=%q sha=%q raw=%s", nsum, nbranch, nmr, nsha, string(nraw))
 	}
 }
 

@@ -34,10 +34,10 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 	auditPayload, _ := json.Marshal(map[string]any{"mode": "audit_only", "prompt": "review auth", "repo_root": repoDir, "files": []string{"auth.go"}})
 	patchPayload, _ := json.Marshal(map[string]any{"mode": "patch_and_mr", "taint_level": "trusted_master", "prompt": "fix typo in README", "repo_root": repoDir, "title": "Fix typo"})
 
-	// Create mock ergo executable emitting JSON.
-	mockErgo := filepath.Join(t.TempDir(), "mock-ergo.sh")
-	script := "#!/bin/sh\necho '{\"response\":\"audit clean\",\"args\":\"'\"$*\"'\"}'\n"
-	if err := os.WriteFile(mockErgo, []byte(script), 0o755); err != nil {
+	// Create mock agy executable emitting repo-bound read-only JSON.
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy.sh")
+	script := "#!/bin/sh\nif [ \"$1\" = \"server\" ]; then echo 'Status: running'; exit 0; fi\necho '{\"conversation_id\":\"conv-audit-1\",\"status\":\"SUCCESS\",\"response\":\"audit clean\",\"cwd\":\"'\"$(pwd)\"'\",\"args\":\"'\"$*\"'\"}'\n"
+	if err := os.WriteFile(mockAgy, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -164,7 +164,7 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 		AuthToken: authSecret,
 		LSAddress: strings.TrimPrefix(lsSrv.URL, "http://"),
 		CSRFToken: csrfSecret,
-		ErgoBin:   mockErgo,
+		AgyBin:    mockAgy,
 	})
 	t.Cleanup(func() { br.ShutdownAndWait(2 * time.Second) })
 
@@ -193,7 +193,7 @@ func TestBridgePollOnceAuditAndPatchAndDedup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if auditJob.Status != "completed" || !strings.Contains(string(auditJob.Result), "audit clean") || !strings.Contains(string(auditJob.Result), "--fast") {
+	if auditJob.Status != "completed" || !strings.Contains(string(auditJob.Result), "audit clean") || !strings.Contains(string(auditJob.Result), "--mode plan") || strings.Contains(string(auditJob.Result), "--fast") {
 		t.Fatalf("unexpected audit job: %+v result=%s", auditJob, string(auditJob.Result))
 	}
 
@@ -282,7 +282,11 @@ func TestBridgeClaim409SkipsCleanly(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	br := New(st, Config{MasterURL: srv.URL})
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy.sh")
+	if err := os.WriteFile(mockAgy, []byte("#!/bin/sh\nif [ \"$1\" = \"server\" ]; then echo 'Status: running'; exit 0; fi\necho '{\"status\":\"SUCCESS\",\"response\":\"audit ok\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	br := New(st, Config{MasterURL: srv.URL, AgyBin: mockAgy})
 	n, err := br.PollOnce(context.Background())
 	if err != nil {
 		t.Fatalf("expected clean skip on claim 409, got err=%v", err)
@@ -299,8 +303,8 @@ func TestBridgeHeartbeat409RevokesAndCancels(t *testing.T) {
 	st := openBridgeTestStore(t)
 
 	// Slow script that waits 5s unless cancelled by ctx.
-	slowErgo := filepath.Join(t.TempDir(), "slow-ergo.sh")
-	if err := os.WriteFile(slowErgo, []byte("#!/bin/sh\nsleep 5\necho '{\"ok\":true}'\n"), 0o755); err != nil {
+	slowAgy := filepath.Join(t.TempDir(), "slow-agy.sh")
+	if err := os.WriteFile(slowAgy, []byte("#!/bin/sh\nif [ \"$1\" = \"server\" ]; then echo 'Status: running'; exit 0; fi\nsleep 5\necho '{\"status\":\"SUCCESS\",\"response\":\"audit ok\"}'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -337,7 +341,7 @@ func TestBridgeHeartbeat409RevokesAndCancels(t *testing.T) {
 
 	br := New(st, Config{
 		MasterURL:         srv.URL,
-		ErgoBin:           slowErgo,
+		AgyBin:            slowAgy,
 		HeartbeatInterval: 25 * time.Millisecond,
 	})
 
@@ -370,8 +374,8 @@ func TestBridgeHeartbeat409RevokesAndCancels(t *testing.T) {
 
 func TestBridgeComplete409MarksRevokedWithoutRetry(t *testing.T) {
 	st := openBridgeTestStore(t)
-	mockErgo := filepath.Join(t.TempDir(), "mock-ergo.sh")
-	if err := os.WriteFile(mockErgo, []byte("#!/bin/sh\necho '{\"ok\":true}'\n"), 0o755); err != nil {
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy.sh")
+	if err := os.WriteFile(mockAgy, []byte("#!/bin/sh\nif [ \"$1\" = \"server\" ]; then echo 'Status: running'; exit 0; fi\necho '{\"status\":\"SUCCESS\",\"response\":\"audit findings clean\"}'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	var completeHits atomic.Int32
@@ -394,7 +398,7 @@ func TestBridgeComplete409MarksRevokedWithoutRetry(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	br := New(st, Config{MasterURL: srv.URL, ErgoBin: mockErgo})
+	br := New(st, Config{MasterURL: srv.URL, AgyBin: mockAgy})
 	if _, err := br.PollOnce(context.Background()); err != nil {
 		t.Fatalf("expected no error on complete 409, got %v", err)
 	}
@@ -558,9 +562,9 @@ func TestBridgeCoreSpecPayloadCompatibility(t *testing.T) {
 	if err := os.MkdirAll(argsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	mockErgo := filepath.Join(t.TempDir(), "mock-ergo.sh")
-	script := "#!/bin/sh\nprintf '%s' \"$*\" > '" + argsDir + "/'\"$$\"'.txt'\necho '{\"response\":\"core spec audited\"}'\n"
-	if err := os.WriteFile(mockErgo, []byte(script), 0o755); err != nil {
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy.sh")
+	script := "#!/bin/sh\nif [ \"$1\" = \"server\" ]; then echo 'Status: running'; exit 0; fi\nprintf '%s' \"$*\" > '" + argsDir + "/'\"$$\"'.txt'\necho '{\"status\":\"SUCCESS\",\"response\":\"core spec audited\"}'\n"
+	if err := os.WriteFile(mockAgy, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -646,7 +650,7 @@ func TestBridgeCoreSpecPayloadCompatibility(t *testing.T) {
 	br := New(st, Config{
 		MasterURL: srv.URL,
 		LSAddress: strings.TrimPrefix(lsSrv.URL, "http://"),
-		ErgoBin:   mockErgo,
+		AgyBin:    mockAgy,
 	})
 	processed, err := br.PollOnce(context.Background())
 	if err != nil {
@@ -859,9 +863,9 @@ func TestBridgeRedactsSecretsOnError(t *testing.T) {
 func TestBridgeCompleteFailureMarksReportFailed(t *testing.T) {
 	st := openBridgeTestStore(t)
 
-	mockErgo := filepath.Join(t.TempDir(), "mock-ergo.sh")
-	script := "#!/bin/sh\necho '{\"response\":\"audit ok\"}'\n"
-	if err := os.WriteFile(mockErgo, []byte(script), 0o755); err != nil {
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy.sh")
+	script := "#!/bin/sh\nif [ \"$1\" = \"server\" ]; then echo 'Status: running'; exit 0; fi\necho '{\"status\":\"SUCCESS\",\"response\":\"audit ok\"}'\n"
+	if err := os.WriteFile(mockAgy, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -892,7 +896,7 @@ func TestBridgeCompleteFailureMarksReportFailed(t *testing.T) {
 
 	br := New(st, Config{
 		MasterURL: srv.URL,
-		ErgoBin:   mockErgo,
+		AgyBin:    mockAgy,
 	})
 
 	processed, pollErr := br.PollOnce(context.Background())

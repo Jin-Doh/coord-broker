@@ -531,8 +531,8 @@ func New(st *store.Store, cfg Config) *Bridge {
 	}
 	for _, rawKey := range extraKeys {
 		k := strings.TrimSpace(rawKey)
-		// COORD_SWARM_BOT and COORD_ROLE are hard invariants and cannot be passed through from host env.
-		if k == "" || k == "COORD_SWARM_BOT" || k == "COORD_ROLE" {
+		// COORD_SWARM_BOT, COORD_ROLE, and host SSH/git-ssh vars are hard invariants and cannot be passed through.
+		if k == "" || k == "COORD_SWARM_BOT" || k == "COORD_ROLE" || k == "SSH_AUTH_SOCK" || k == "SSH_AGENT_PID" || k == "GIT_SSH_COMMAND" {
 			continue
 		}
 		envAllow[k] = struct{}{}
@@ -709,7 +709,15 @@ func (b *Bridge) PollOnce(ctx context.Context) (int, error) {
 		}
 
 		useHeadlessAgy := false
-		if strings.TrimSpace(b.cfg.LSAddress) == "" && (mode == "censor_review" || (mode == "patch_and_mr" && b.cfg.AllowHeadlessPatch)) {
+		if mode == "audit_only" {
+			if _, ok := resolveExecutableAgyBin(b.cfg.AgyBin); !ok {
+				retryErr := fmt.Errorf("bridge: no executable AgyBin configured for audit_only handoff %s; will retry when agy CLI is available", job.ID)
+				fmt.Fprintf(os.Stderr, "%v\n", retryErr)
+				reportErrs = append(reportErrs, retryErr)
+				continue
+			}
+			useHeadlessAgy = true
+		} else if strings.TrimSpace(b.cfg.LSAddress) == "" && (mode == "censor_review" || (mode == "patch_and_mr" && b.cfg.AllowHeadlessPatch)) {
 			if _, ok := resolveExecutableAgyBin(b.cfg.AgyBin); !ok {
 				retryErr := fmt.Errorf("bridge: LSAddress is empty and no executable AgyBin configured for %s handoff %s; will retry when Antigravity LS or agy CLI is available", mode, job.ID)
 				fmt.Fprintf(os.Stderr, "%v\n", retryErr)
@@ -1163,11 +1171,19 @@ func (b *Bridge) processJobWithLease(ctx context.Context, masterURL string, rjob
 
 	mode := strings.ToLower(strings.TrimSpace(payload.Mode))
 	taint := effectiveTaint(rjob.TaintLevel, payload.TaintLevel)
+	taintBadge := externalTaintBadge(taint, payload)
 	if (mode == "patch_and_mr" || mode == "censor_review") && taint != taintTrustedMaster {
 		return false, false, false, fmt.Errorf("handoff %s rejected: %s requires taint_level=%q (got %q)", job.ID, mode, taintTrustedMaster, taint)
 	}
 	useHeadlessAgy := false
-	if strings.TrimSpace(b.cfg.LSAddress) == "" && (mode == "censor_review" || (mode == "patch_and_mr" && b.cfg.AllowHeadlessPatch)) {
+	if mode == "audit_only" {
+		if _, ok := resolveExecutableAgyBin(b.cfg.AgyBin); !ok {
+			retryErr := fmt.Errorf("bridge: no executable AgyBin configured for audit_only handoff %s; will retry when agy CLI is available", job.ID)
+			fmt.Fprintf(os.Stderr, "%v\n", retryErr)
+			return true, false, false, retryErr
+		}
+		useHeadlessAgy = true
+	} else if strings.TrimSpace(b.cfg.LSAddress) == "" && (mode == "censor_review" || (mode == "patch_and_mr" && b.cfg.AllowHeadlessPatch)) {
 		if _, ok := resolveExecutableAgyBin(b.cfg.AgyBin); !ok {
 			retryErr := fmt.Errorf("bridge: LSAddress is empty and no executable AgyBin configured for %s handoff %s; will retry when Antigravity LS or agy CLI is available", mode, job.ID)
 			fmt.Fprintf(os.Stderr, "%v\n", retryErr)
@@ -1209,7 +1225,7 @@ func (b *Bridge) processJobWithLease(ctx context.Context, masterURL string, rjob
 	)
 	switch mode {
 	case "audit_only":
-		resJSON, err = b.runAuditOnly(execCtx, payload)
+		resJSON, headlessSummary, err = b.runHeadlessAuditOnly(execCtx, job, payload, fencingToken, taintBadge)
 	case "patch_and_mr":
 		if useHeadlessAgy {
 			resJSON, headlessSummary, headlessMRURL, headlessSHA, err = b.runHeadlessPatchAndMR(execCtx, job, payload, fencingToken)
@@ -1304,6 +1320,12 @@ func (b *Bridge) processJobWithLease(ctx context.Context, masterURL string, rjob
 	if useHeadlessAgy && strings.TrimSpace(headlessSummary) != "" {
 		summary = b.redact(headlessSummary)
 	}
+	if gateErr := validateCompletionOutput(mode, string(redactedRes), summary); gateErr != nil {
+		return false, false, false, gateErr
+	}
+	if taintBadge != "" && !strings.Contains(summary, taintBadge) {
+		summary = truncateSummary(taintBadge + " " + summary)
+	}
 	completeErr := b.completeHandoff(ctx, masterURL, job.ID, completeHandoffRequest{
 		Summary:        summary,
 		MRURL:          headlessMRURL,
@@ -1312,7 +1334,7 @@ func (b *Bridge) processJobWithLease(ctx context.Context, masterURL string, rjob
 		FencingToken:   fencingToken,
 		LocalSessionID: localSessionID,
 	})
-	job.Result = attachResultMeta(redactedRes, fencingToken, "")
+	job.Result = attachResultMetaWithBadge(redactedRes, fencingToken, "", taintBadge)
 	job.LocalSessionID = localSessionID
 	job.UpdatedAt = b.nowFn()
 	if errors.Is(completeErr, errHandoffRevoked) {
@@ -1337,50 +1359,6 @@ func (b *Bridge) processJobWithLease(ctx context.Context, masterURL string, rjob
 		}
 	}
 	return false, false, false, nil
-}
-
-func (b *Bridge) runAuditOnly(ctx context.Context, payload handoffPayload) (json.RawMessage, error) {
-	if strings.TrimSpace(payload.Prompt) == "" {
-		return nil, errors.New("audit_only handoff requires non-empty prompt")
-	}
-	args := []string{"--fast", "--json", "--prompt", payload.Prompt}
-	if strings.TrimSpace(payload.RepoRoot) != "" {
-		args = append(args, "--cwd", payload.RepoRoot)
-	}
-	for _, f := range payload.Files {
-		if sf := strings.TrimSpace(f); sf != "" {
-			args = append(args, "--file", sf)
-		}
-	}
-
-	cmd := exec.CommandContext(ctx, b.cfg.ErgoBin, args...)
-	cmd.Env = b.scrubbedEnvWithRole(os.Environ(), "maker")
-	configureProcessGroup(cmd)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		errText := strings.TrimSpace(stderr.String())
-		if errText == "" {
-			errText = err.Error()
-		}
-		return nil, fmt.Errorf("ergo audit failed: %s", b.redact(errText))
-	}
-
-	out := bytes.TrimSpace(stdout.Bytes())
-	if len(out) == 0 {
-		return json.RawMessage(`{"status":"ok"}`), nil
-	}
-	if json.Valid(out) {
-		return json.RawMessage(b.redact(string(out))), nil
-	}
-	wrapped, err := json.Marshal(struct {
-		Output string `json:"output"`
-	}{Output: b.redact(string(out))})
-	if err != nil {
-		return nil, err
-	}
-	return json.RawMessage(wrapped), nil
 }
 
 func (b *Bridge) runPatchAndMR(ctx context.Context, job model.HandoffJob, payload handoffPayload, fencingToken int64) (string, json.RawMessage, error) {
@@ -2057,6 +2035,10 @@ func mustMarshalJSON(v any) json.RawMessage {
 }
 
 func attachResultMeta(raw json.RawMessage, fencingToken int64, idemKey string) json.RawMessage {
+	return attachResultMetaWithBadge(raw, fencingToken, idemKey, "")
+}
+
+func attachResultMetaWithBadge(raw json.RawMessage, fencingToken int64, idemKey, taintBadge string) json.RawMessage {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
 		var obj map[string]json.RawMessage
@@ -2071,6 +2053,11 @@ func attachResultMeta(raw json.RawMessage, fencingToken int64, idemKey string) j
 					}
 				}
 			}
+			if badge := strings.TrimSpace(taintBadge); badge != "" {
+				if enc, merr := json.Marshal(badge); merr == nil {
+					obj["taint_badge"] = enc
+				}
+			}
 			if updated, merr := json.Marshal(obj); merr == nil {
 				return updated
 			}
@@ -2080,6 +2067,33 @@ func attachResultMeta(raw json.RawMessage, fencingToken int64, idemKey string) j
 		FencingToken:   fencingToken,
 		IdempotencyKey: strings.TrimSpace(idemKey),
 	})
+}
+
+func externalTaintBadge(taint string, payload handoffPayload) string {
+	t := strings.ToLower(strings.TrimSpace(taint))
+	trig := strings.TrimSpace(payload.Trigger)
+	fbID := strings.TrimSpace(payload.FeedbackID)
+	trigLower := strings.ToLower(trig)
+	isExternalTaint := t != "" && t != taintTrustedMaster
+	isExternalTrigger := strings.Contains(trigLower, "customer") ||
+		strings.Contains(trigLower, "external") ||
+		fbID != ""
+	if !isExternalTaint && !isExternalTrigger {
+		return ""
+	}
+	parts := make([]string, 0, 3)
+	if t != "" {
+		parts = append(parts, "taint="+t)
+	} else {
+		parts = append(parts, "taint=external")
+	}
+	if trig != "" {
+		parts = append(parts, "trigger="+trig)
+	}
+	if fbID != "" {
+		parts = append(parts, "feedback_id="+fbID)
+	}
+	return "[external-taint: " + strings.Join(parts, " ") + "]"
 }
 
 func buildCompletionSummary(mode, localSessionID string, redactedRes json.RawMessage) string {
@@ -2107,6 +2121,9 @@ func buildPatchAndMRPromptWithPolicy(job model.HandoffJob, payload handoffPayloa
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "[coord-broker handoff id=%s target=%s mode=patch_and_mr fencing_token=%d]\n", job.ID, job.Target, fencingToken)
+	if badge := externalTaintBadge(payload.TaintLevel, payload); badge != "" {
+		fmt.Fprintf(&sb, "%s\n", badge)
+	}
 	if strings.TrimSpace(payload.RepoRoot) != "" {
 		fmt.Fprintf(&sb, "Repository: %s\n", payload.RepoRoot)
 	}
@@ -2118,7 +2135,7 @@ func buildPatchAndMRPromptWithPolicy(job model.HandoffJob, payload handoffPayloa
 	sb.WriteString("2. First call `coord_register_session` with your session_id, worktree_path, and claimed_paths before editing any file.\n")
 	sb.WriteString("3. Coordinate via `coord_coordinate_session` if sibling sessions touch overlapping paths or resources.\n")
 	sb.WriteString("4. Do NOT edit, write, or stage Tier-0 Constitution paths (`" + strings.Join(protectedPaths, "`, `") + "`), any `COORD_PROTECTED_PATHS`, or `evals/golden_replay/**`.\n")
-	sb.WriteString("5. Do NOT auto-merge any MR and do NOT auto-deploy to staging or production without explicit human approval.\n")
+	sb.WriteString("5. Commit and push ONLY to a `pinch-auto/*` feature branch with non-force push (`git push -u origin pinch-auto/<slug>`). NEVER push directly to `main`/`master` and NEVER force-push. Do NOT auto-merge any MR and do NOT auto-deploy to staging or production without explicit human approval.\n")
 	fmt.Fprintf(&sb, "6. When finished, report completion (summary, mr_url, commit_sha) via `%s` passing handoff_id=%q and fencing_token=%d.\n", toolName, job.ID, fencingToken)
 	sb.WriteString("\nTask:\n")
 	sb.WriteString(strings.TrimSpace(payload.Prompt))

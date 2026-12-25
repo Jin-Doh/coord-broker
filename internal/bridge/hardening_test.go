@@ -24,8 +24,8 @@ func TestBridgeAsyncWorkerPoolRunsConcurrently(t *testing.T) {
 	st := openBridgeTestStore(t)
 
 	// Script sleeps 250ms before completing. Two jobs running concurrently must finish well under 450ms.
-	slowErgo := filepath.Join(t.TempDir(), "slow-ergo.sh")
-	if err := os.WriteFile(slowErgo, []byte("#!/bin/sh\nsleep 0.25\necho '{\"ok\":true}'\n"), 0o755); err != nil {
+	slowAgy := filepath.Join(t.TempDir(), "slow-agy.sh")
+	if err := os.WriteFile(slowAgy, []byte("#!/bin/sh\nif [ \"$1\" = \"server\" ]; then echo 'Status: running'; exit 0; fi\nsleep 0.25\necho '{\"status\":\"SUCCESS\",\"response\":\"audit ok\"}'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -50,7 +50,7 @@ func TestBridgeAsyncWorkerPoolRunsConcurrently(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	br := New(st, Config{MasterURL: srv.URL, ErgoBin: slowErgo})
+	br := New(st, Config{MasterURL: srv.URL, AgyBin: slowAgy})
 	t.Cleanup(func() { br.ShutdownAndWait(2 * time.Second) })
 
 	start := time.Now()
@@ -163,8 +163,8 @@ func TestBridgePreClaimAtomicReservationRollbackOnClaimError(t *testing.T) {
 func TestBridgeRequeueReacceptanceAllEligibleStatuses(t *testing.T) {
 	st := openBridgeTestStore(t)
 
-	mockErgo := filepath.Join(t.TempDir(), "mock-ergo.sh")
-	if err := os.WriteFile(mockErgo, []byte("#!/bin/sh\necho '{\"ok\":true}'\n"), 0o755); err != nil {
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy.sh")
+	if err := os.WriteFile(mockAgy, []byte("#!/bin/sh\nif [ \"$1\" = \"server\" ]; then echo 'Status: running'; exit 0; fi\necho '{\"status\":\"SUCCESS\",\"response\":\"requeue audit ok\"}'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -228,7 +228,7 @@ func TestBridgeRequeueReacceptanceAllEligibleStatuses(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	br := New(st, Config{MasterURL: srv.URL, ErgoBin: mockErgo, MaxLegions: 5})
+	br := New(st, Config{MasterURL: srv.URL, AgyBin: mockAgy, MaxLegions: 5})
 	t.Cleanup(func() { br.ShutdownAndWait(2 * time.Second) })
 
 	n, err := br.PollOnce(context.Background())
@@ -250,8 +250,8 @@ func TestBridgeRequeueReacceptanceAllEligibleStatuses(t *testing.T) {
 
 func TestBridgeActiveOnlyIdemKeysAllowsSameDayRetryAfterTerminalFinish(t *testing.T) {
 	st := openBridgeTestStore(t)
-	mockErgo := filepath.Join(t.TempDir(), "mock-ergo.sh")
-	if err := os.WriteFile(mockErgo, []byte("#!/bin/sh\necho '{\"ok\":true}'\n"), 0o755); err != nil {
+	mockAgy := filepath.Join(t.TempDir(), "mock-agy.sh")
+	if err := os.WriteFile(mockAgy, []byte("#!/bin/sh\nif [ \"$1\" = \"server\" ]; then echo 'Status: running'; exit 0; fi\necho '{\"status\":\"SUCCESS\",\"response\":\"requeue audit ok\"}'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -276,7 +276,7 @@ func TestBridgeActiveOnlyIdemKeysAllowsSameDayRetryAfterTerminalFinish(t *testin
 	}))
 	defer srv.Close()
 
-	br := New(st, Config{MasterURL: srv.URL, ErgoBin: mockErgo})
+	br := New(st, Config{MasterURL: srv.URL, AgyBin: mockAgy})
 	t.Cleanup(func() { br.ShutdownAndWait(2 * time.Second) })
 
 	// Poll 1: job-a and job-b share the same idemKey in one batch -> job-b deduplicated while job-a is active.
@@ -309,7 +309,7 @@ func TestBridgeActiveOnlyIdemKeysAllowsSameDayRetryAfterTerminalFinish(t *testin
 	}
 
 	// Fresh Bridge instance loading from SQLite must ALSO not block on completed jobs.
-	br2 := New(st, Config{MasterURL: srv.URL, ErgoBin: mockErgo})
+	br2 := New(st, Config{MasterURL: srv.URL, AgyBin: mockAgy})
 	t.Cleanup(func() { br2.ShutdownAndWait(2 * time.Second) })
 	mu.Lock()
 	jobs = []remoteHandoffJob{
@@ -440,8 +440,8 @@ func TestBridgeProcessGroupKillReapsOrphanGrandchild(t *testing.T) {
 	st := openBridgeTestStore(t)
 
 	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
-	scriptPath := filepath.Join(t.TempDir(), "forking-ergo.sh")
-	script := "#!/bin/sh\nsleep 30 &\nCHILD=$!\necho \"$CHILD\" > '" + pidFile + "'\nwait \"$CHILD\"\n"
+	scriptPath := filepath.Join(t.TempDir(), "forking-agy.sh")
+	script := "#!/bin/sh\nif [ \"$1\" = \"server\" ]; then echo 'Status: running'; exit 0; fi\nsleep 30 &\nCHILD=$!\necho \"$CHILD\" > '" + pidFile + "'\nwait \"$CHILD\"\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -464,7 +464,7 @@ func TestBridgeProcessGroupKillReapsOrphanGrandchild(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	br := New(st, Config{MasterURL: srv.URL, ErgoBin: scriptPath})
+	br := New(st, Config{MasterURL: srv.URL, AgyBin: scriptPath})
 	if _, err := br.PollOnce(context.Background()); err != nil {
 		t.Fatalf("PollOnce: %v", err)
 	}
@@ -862,8 +862,8 @@ func TestBridgeHeartbeatWallClock7mAbortAndDynamicLeaseTTL(t *testing.T) {
 		t.Fatalf("leaseAbortCutoff(100s) = %s, want 70s", got)
 	}
 
-	slowErgo := filepath.Join(t.TempDir(), "slow-ergo.sh")
-	if err := os.WriteFile(slowErgo, []byte("#!/bin/sh\nsleep 5\necho '{\"ok\":true}'\n"), 0o755); err != nil {
+	slowAgy := filepath.Join(t.TempDir(), "slow-agy.sh")
+	if err := os.WriteFile(slowAgy, []byte("#!/bin/sh\nif [ \"$1\" = \"server\" ]; then echo 'Status: running'; exit 0; fi\nsleep 5\necho '{\"status\":\"SUCCESS\",\"response\":\"audit ok\"}'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -915,7 +915,7 @@ func TestBridgeHeartbeatWallClock7mAbortAndDynamicLeaseTTL(t *testing.T) {
 
 	br := New(st, Config{
 		MasterURL:         srv.URL,
-		ErgoBin:           slowErgo,
+		AgyBin:            slowAgy,
 		HeartbeatInterval: 20 * time.Millisecond,
 		Now:               nowFn,
 	})

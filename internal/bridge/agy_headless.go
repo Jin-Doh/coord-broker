@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -61,6 +62,7 @@ type headlessPatchOutput struct {
 	Text            string          `json:"text,omitempty"`
 	MRURL           string          `json:"mr_url,omitempty"`
 	CommitSHA       string          `json:"commit_sha,omitempty"`
+	Branch          string          `json:"branch,omitempty"`
 	EvidenceKind    string          `json:"evidence_kind,omitempty"`
 	EvidenceURLs    []string        `json:"evidence_urls,omitempty"`
 	EvidenceSummary string          `json:"evidence_summary,omitempty"`
@@ -114,14 +116,27 @@ type agyCLIDeniedAction struct {
 type agyCLIWrapperCheck struct {
 	ConversationID string               `json:"conversation_id,omitempty"`
 	Status         string               `json:"status,omitempty"`
+	Model          string               `json:"model,omitempty"`
+	Provider       string               `json:"provider,omitempty"`
 	Summary        string               `json:"summary,omitempty"`
 	Result         string               `json:"result,omitempty"`
 	Response       string               `json:"response,omitempty"`
 	Text           string               `json:"text,omitempty"`
+	Output         string               `json:"output,omitempty"`
+	Verdict        string               `json:"verdict,omitempty"`
+	Findings       json.RawMessage      `json:"findings,omitempty"`
 	DeniedActions  []agyCLIDeniedAction `json:"denied_actions,omitempty"`
 }
 
-var validMRPathRe = regexp.MustCompile(`/(?:(?:-/)?merge_requests|pull|mr)/[1-9][0-9]*(?:/.*)?$`)
+const patchBranchPrefix = "pinch-auto/"
+
+var (
+	validMRPathRe              = regexp.MustCompile(`/(?:(?:-/)?merge_requests|pull|mr)/[1-9][0-9]*(?:/.*)?$`)
+	validPatchBranchRe         = regexp.MustCompile(`^pinch-auto/[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+	hallucinatedToolCallRe     = regexp.MustCompile(`(?i)(?:\{\s*"(?:name|tool)"\s*:\s*"(?:bash|shell|exec|sh|terminal|run_command|read_file|view_file|grep_search|find_by_name|list_dir|edit_file|write_file)"\s*,\s*"(?:arguments|args|parameters|input)"\s*:|\{\s*"function"\s*:\s*\{\s*"name"\s*:\s*"(?:bash|shell|exec|sh|terminal|run_command|read_file|view_file)"|<\s*/?\s*tool_call\s*>)`)
+	blockedVerdictAnchorRe     = regexp.MustCompile(`(?im)^\s*(?:\[?BLOCKED\]?(?:\s*[:\-]|$)|(?:status|verdict)\s*[:=]\s*blocked\b)`)
+	unavailableRepoOrToolsRe   = regexp.MustCompile(`(?i)(?:no\s+(?:codebase|repository|repo|workspace)\s+(?:is\s+)?mounted|(?:codebase|repository|repo|workspace)\s+(?:is\s+)?(?:not|un)mounted|(?:cannot|can't|unable\s+to)\s+access\s+(?:the\s+)?(?:codebase|repository|repo|workspace|files?)|no\s+tools?\s+(?:are\s+)?available|tools?\s+(?:are\s+)?(?:unavailable|not\s+available)|(?:do\s+not|don't)\s+have\s+access\s+to\s+(?:any\s+)?(?:tools?|files?|the\s+repository|the\s+codebase)|without\s+(?:file\s*system|filesystem|repo|repository|tool)\s+access|워크스페이스에\s*(?:첨부\s*)?(?:코드베이스|저장소|리포지토리)가?\s*마운트되어\s*있지|(?:코드베이스|저장소|리포지토리)(?:가|이)?\s*마운트(?:되어\s*있지|되지| 안\s*됨|안됨)|(?:리포지토리|코드베이스|저장소|파일\s*시스템)(?:에|의)?\s*접근(?:할\s*수\s*없|이?\s*불가|권한이\s*없)|(?:사용\s*가능한\s*)?도구(?:가\s*없|를\s*사용할\s*수\s*없))`)
+)
 
 func validateMRURL(raw string) error {
 	trimmed := strings.TrimSpace(raw)
@@ -138,34 +153,160 @@ func validateMRURL(raw string) error {
 	return nil
 }
 
+func validatePatchBranch(raw string) error {
+	branch := strings.TrimSpace(raw)
+	if branch == "" {
+		return errors.New("patch_and_mr branch is empty; expected pinch-auto/* feature branch")
+	}
+	lower := strings.ToLower(branch)
+	if lower == "main" || lower == "master" || branch == "HEAD" {
+		return fmt.Errorf("patch_and_mr refused protected/detached branch %q; must use %s* feature branch", branch, patchBranchPrefix)
+	}
+	if strings.Contains(branch, "..") || strings.HasSuffix(branch, "/") || strings.HasSuffix(branch, ".lock") || !validPatchBranchRe.MatchString(branch) {
+		return fmt.Errorf("patch_and_mr invalid branch %q; must match %s* non-main feature branch", branch, patchBranchPrefix)
+	}
+	return nil
+}
+
+func verifyWorktreePatchBranch(ctx context.Context, wtDir string) error {
+	wt := strings.TrimSpace(wtDir)
+	if wt == "" {
+		return nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(pctx, "git", "-C", wt, "rev-parse", "--abbrev-ref", "HEAD")
+	configureProcessGroup(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	branch := strings.TrimSpace(string(out))
+	if branch == "" || branch == "HEAD" {
+		// Detached HEAD is the initial worktree state before any checkout; if the agent
+		// stays detached without checking out main/master, allow fake-binary tests that
+		// don't mutate git while still rejecting any checkout to main/master or bad branch.
+		return nil
+	}
+	return validatePatchBranch(branch)
+}
+
+func hasSubstantiveJSONFindings(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte(`""`)) {
+		return false
+	}
+	return true
+}
+
+func unwrapCompletionText(raw string) (text string, isEmptyWrapper bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", true
+	}
+	candidate := extractJSONObject(trimmed)
+	if candidate == "" || !json.Valid([]byte(candidate)) {
+		return trimmed, false
+	}
+	var chk agyCLIWrapperCheck
+	if err := json.Unmarshal([]byte(candidate), &chk); err != nil {
+		return trimmed, false
+	}
+	content := strings.TrimSpace(firstNonEmpty(chk.Summary, chk.Result, chk.Response, chk.Text, chk.Output, chk.Verdict))
+	if content != "" {
+		// Unwrap nested JSON string payloads (e.g. agy wrapper around inner JSON).
+		if nested := extractJSONObject(content); nested != "" && nested != candidate && json.Valid([]byte(nested)) {
+			var inner agyCLIWrapperCheck
+			if err := json.Unmarshal([]byte(nested), &inner); err == nil {
+				if innerText := strings.TrimSpace(firstNonEmpty(inner.Summary, inner.Result, inner.Response, inner.Text, inner.Output, inner.Verdict)); innerText != "" {
+					return innerText, false
+				}
+				if hasSubstantiveJSONFindings(inner.Findings) {
+					return string(inner.Findings), false
+				}
+			}
+		}
+		return content, false
+	}
+	if hasSubstantiveJSONFindings(chk.Findings) {
+		return string(chk.Findings), false
+	}
+	// JSON object had no substantive content fields — treat as empty raw wrapper
+	// (e.g. {"status":"ok"}, {"model":"amazon/ergo-1.0-ultrafast","response":""}, {"conversation_id":"...","status":"SUCCESS"}).
+	return "", true
+}
+
+// validateCompletionOutput is the fail-closed completion gate for audit_only,
+// censor_review, and patch_and_mr outputs. It rejects empty output, raw wrappers
+// with no findings, explicit repo/tool-unmounted or BLOCKED refusals, and
+// hallucinated unexecuted JSON tool-call text.
+func validateCompletionOutput(mode, redactedOut, summary string) error {
+	rawTrimmed := strings.TrimSpace(redactedOut)
+	sumTrimmed := strings.TrimSpace(summary)
+	if rawTrimmed == "" && sumTrimmed == "" {
+		return fmt.Errorf("%s completion rejected (fail-closed): empty output", mode)
+	}
+
+	unwrapped, isEmptyWrapper := unwrapCompletionText(rawTrimmed)
+	if isEmptyWrapper && sumTrimmed == "" {
+		return fmt.Errorf("%s completion rejected (fail-closed): raw wrapper contained no substantive findings", mode)
+	}
+	if isEmptyWrapper {
+		// If summary itself is just the same empty JSON wrapper, reject.
+		if sumUnwrapped, sumEmpty := unwrapCompletionText(sumTrimmed); sumEmpty || strings.TrimSpace(sumUnwrapped) == "" {
+			return fmt.Errorf("%s completion rejected (fail-closed): raw wrapper contained no substantive findings", mode)
+		}
+	}
+
+	// Inspect both unwrapped content and summary (and raw output) for failure signatures.
+	candidates := []string{unwrapped, sumTrimmed}
+	if unwrapped == "" {
+		candidates = append(candidates, rawTrimmed)
+	}
+	for _, text := range candidates {
+		t := strings.TrimSpace(text)
+		if t == "" {
+			continue
+		}
+		if hallucinatedToolCallRe.MatchString(t) {
+			return fmt.Errorf("%s completion rejected (fail-closed): output contains hallucinated unexecuted JSON tool-call text", mode)
+		}
+		if blockedVerdictAnchorRe.MatchString(t) {
+			return fmt.Errorf("%s completion rejected (fail-closed): agent reported BLOCKED status", mode)
+		}
+		if unavailableRepoOrToolsRe.MatchString(t) {
+			return fmt.Errorf("%s completion rejected (fail-closed): agent reported repository or tools unavailable/unmounted", mode)
+		}
+	}
+	return nil
+}
+
 func validateAgyCLIOutput(mode, redactedOut string) error {
 	trimmed := strings.TrimSpace(redactedOut)
 	if trimmed == "" {
 		return fmt.Errorf("agy %s returned empty output", mode)
 	}
 	candidate := extractJSONObject(trimmed)
-	if candidate == "" || !json.Valid([]byte(candidate)) {
-		return nil
-	}
-	var chk agyCLIWrapperCheck
-	if err := json.Unmarshal([]byte(candidate), &chk); err != nil {
-		return nil
-	}
-	if st := strings.ToUpper(strings.TrimSpace(chk.Status)); st != "" && st != "SUCCESS" && st != "OK" && st != "COMPLETED" {
-		return fmt.Errorf("agy %s reported non-success status=%q", mode, chk.Status)
-	}
-	if len(chk.DeniedActions) > 0 {
-		names := make([]string, 0, len(chk.DeniedActions))
-		for _, d := range chk.DeniedActions {
-			names = append(names, firstNonEmpty(d.DisplayName, d.Action, "unknown"))
+	if candidate != "" && json.Valid([]byte(candidate)) {
+		var chk agyCLIWrapperCheck
+		if err := json.Unmarshal([]byte(candidate), &chk); err == nil {
+			if st := strings.ToUpper(strings.TrimSpace(chk.Status)); st != "" && st != "SUCCESS" && st != "OK" && st != "COMPLETED" {
+				return fmt.Errorf("agy %s reported non-success status=%q", mode, chk.Status)
+			}
+			if len(chk.DeniedActions) > 0 {
+				names := make([]string, 0, len(chk.DeniedActions))
+				for _, d := range chk.DeniedActions {
+					names = append(names, firstNonEmpty(d.DisplayName, d.Action, "unknown"))
+				}
+				return fmt.Errorf("agy %s blocked by denied_actions (%s)", mode, strings.Join(names, ","))
+			}
+			hasContent := strings.TrimSpace(firstNonEmpty(chk.Summary, chk.Result, chk.Response, chk.Text, chk.Output, chk.Verdict)) != "" || hasSubstantiveJSONFindings(chk.Findings)
+			if !hasContent {
+				return fmt.Errorf("agy %s returned empty response (status=%s conversation_id=%s)", mode, chk.Status, chk.ConversationID)
+			}
 		}
-		return fmt.Errorf("agy %s blocked by denied_actions (%s)", mode, strings.Join(names, ","))
 	}
-	hasContent := strings.TrimSpace(firstNonEmpty(chk.Summary, chk.Result, chk.Response, chk.Text)) != ""
-	if chk.ConversationID != "" && !hasContent {
-		return fmt.Errorf("agy %s returned empty response (status=%s conversation_id=%s)", mode, chk.Status, chk.ConversationID)
-	}
-	return nil
+	return validateCompletionOutput(mode, trimmed, "")
 }
 
 const headlessCensorToolPolicyMarker = "[HEADLESS CENSOR TOOL POLICY]"
@@ -205,6 +346,53 @@ func buildHeadlessCensorArgsWithTimeout(prompt string, useServer bool, timeout t
 	return args
 }
 
+func buildHeadlessAuditArgs(prompt string, useServer bool) []string {
+	return buildHeadlessAuditArgsWithTimeout(prompt, useServer, defaultPrintTimeout)
+}
+
+// buildHeadlessAuditArgsWithTimeout builds repo-bound READ-ONLY agy args for
+// audit_only handoffs. Unlike censor_review (--mode plan --sandbox), audit_only
+// omits --sandbox so the agent can inspect the mounted repository using built-in
+// read-only file/search tools while --mode plan prevents file modifications.
+func buildHeadlessAuditArgsWithTimeout(prompt string, useServer bool, timeout time.Duration) []string {
+	if timeout <= 0 {
+		timeout = defaultPrintTimeout
+	}
+	args := []string{
+		"-p", prompt,
+		"--output-format", "json",
+		"--mode", "plan",
+		"--print-timeout", formatDurationCompact(timeout),
+	}
+	if useServer {
+		args = append(args, "--effort", "medium")
+	}
+	return args
+}
+
+func buildHeadlessAuditPrompt(job model.HandoffJob, payload handoffPayload, fencingToken int64, taintBadge string) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[coord-broker handoff id=%s target=%s mode=audit_only fencing_token=%d]\n", job.ID, job.Target, fencingToken)
+	if badge := strings.TrimSpace(taintBadge); badge != "" {
+		fmt.Fprintf(&sb, "%s\n", badge)
+	}
+	if strings.TrimSpace(payload.RepoRoot) != "" {
+		fmt.Fprintf(&sb, "Repository: %s\n", payload.RepoRoot)
+	}
+	if len(payload.Files) > 0 {
+		fmt.Fprintf(&sb, "Relevant files: %s\n", strings.Join(payload.Files, ", "))
+	}
+	sb.WriteString("\nMandatory Repo-Bound READ-ONLY Audit policy:\n")
+	sb.WriteString("1. This audit session runs with COORD_SWARM_BOT=1 and COORD_ROLE=breaker bound to the repository working directory.\n")
+	sb.WriteString("2. STRICT READ-ONLY: ZERO file edits, ZERO git commits, ZERO pushes, ZERO merges, and ZERO deploys.\n")
+	sb.WriteString("3. Inspect the actual repository files directly using built-in read-only file/search tools and cite exact file:line evidence. Never emit raw unexecuted JSON tool-call text.\n")
+	sb.WriteString("4. If the repository or required files cannot be accessed, start your response with `BLOCKED:` and state the reason.\n")
+	fmt.Fprintf(&sb, "5. Return concise, evidence-backed findings to stdout; coord-broker will report them for handoff_id=%q with fencing_token=%d.\n", job.ID, fencingToken)
+	sb.WriteString("\nAudit Scope:\n")
+	sb.WriteString(strings.TrimSpace(payload.Prompt))
+	return sb.String()
+}
+
 func buildHeadlessPatchArgs(prompt string, useServer bool) []string {
 	return buildHeadlessPatchArgsWithTimeout(prompt, useServer, defaultPatchTimeout)
 }
@@ -238,8 +426,9 @@ func buildHeadlessPatchPromptWithPolicy(job model.HandoffJob, payload handoffPay
 		sb.WriteString("You are running inside an isolated detached git worktree so your edits do NOT collide with interactive sessions in the main workspace. Pass this exact path as `worktree_path` to `coord_register_session` and create/checkout a new feature branch here before committing.\n")
 	}
 	fmt.Fprintf(&sb, "\n\nFencing token: %d\n", fencingToken)
-	sb.WriteString("Push an explicit non-main feature branch to origin (e.g. `git push -u origin <branch>`), open a GitLab Merge Request via `gitlab_create_merge_request` (never merge), and mark your coord-broker session `status=\"done\"` via `coord_register_session` before returning.\n")
-	sb.WriteString("Return ONLY a valid JSON object containing: summary, mr_url, commit_sha, evidence_kind, evidence_urls, evidence_summary, changed_files, before_text, after_text, playbook_rule, html_preview, file_ids, metrics.\n")
+	suggestedBranch := patchBranchPrefix + sanitizeWorktreeSlug(job.ID)
+	fmt.Fprintf(&sb, "Create and checkout a non-main feature branch under `%s*` (e.g. `git checkout -b %s`), push with non-force push ONLY (`git push -u origin %s`; NEVER push directly to `main`/`master` and NEVER use `--force`/`-f`/`--force-with-lease`), open a GitLab Merge Request via `gitlab_create_merge_request` (never merge), and mark your coord-broker session `status=\"done\"` via `coord_register_session` before returning.\n", patchBranchPrefix, suggestedBranch, suggestedBranch)
+	sb.WriteString("Return ONLY a valid JSON object containing: summary, branch, mr_url, commit_sha, evidence_kind, evidence_urls, evidence_summary, changed_files, before_text, after_text, playbook_rule, html_preview, file_ids, metrics.\n")
 	sb.WriteString("Never auto-merge or auto-deploy.")
 	return sb.String()
 }
@@ -397,10 +586,10 @@ func hasDirtyOrUnpushedWorktree(ctx context.Context, wtDir, baseHEAD string) boo
 	return len(strings.TrimSpace(string(remOut))) == 0
 }
 
-func parseHeadlessPatchEnvelope(redactedOut string) (raw json.RawMessage, summary, mrURL, commitSHA string) {
+func parseHeadlessPatchEnvelope(redactedOut string) (raw json.RawMessage, summary, mrURL, commitSHA, branch string) {
 	trimmed := strings.TrimSpace(redactedOut)
 	if trimmed == "" {
-		return json.RawMessage(`{"output":""}`), "patch_and_mr completed", "", ""
+		return json.RawMessage(`{"output":""}`), "", "", "", ""
 	}
 	candidate := extractJSONObject(trimmed)
 	if candidate != "" && json.Valid([]byte(candidate)) {
@@ -417,17 +606,17 @@ func parseHeadlessPatchEnvelope(redactedOut string) (raw json.RawMessage, summar
 					}
 				}
 			}
-			summary = truncateSummary(firstNonEmpty(env.Summary, env.Result, env.Response, env.Text, "patch_and_mr completed"))
-			return json.RawMessage(candidate), summary, strings.TrimSpace(env.MRURL), strings.TrimSpace(env.CommitSHA)
+			summary = truncateSummary(firstNonEmpty(env.Summary, env.Result, env.Response, env.Text))
+			return json.RawMessage(candidate), summary, strings.TrimSpace(env.MRURL), strings.TrimSpace(env.CommitSHA), strings.TrimSpace(env.Branch)
 		}
 	}
 	wrapped, err := json.Marshal(struct {
 		Output string `json:"output"`
 	}{Output: trimmed})
 	if err != nil {
-		return json.RawMessage(`{}`), truncateSummary(trimmed), "", ""
+		return json.RawMessage(`{}`), truncateSummary(trimmed), "", "", ""
 	}
-	return json.RawMessage(wrapped), truncateSummary(trimmed), "", ""
+	return json.RawMessage(wrapped), truncateSummary(trimmed), "", "", ""
 }
 
 func extractJSONObject(s string) string {
@@ -514,10 +703,78 @@ func (b *Bridge) runHeadlessPatchAndMR(ctx context.Context, job model.HandoffJob
 	if verr := validateAgyCLIOutput("patch_and_mr", redactedOut); verr != nil {
 		return nil, "", "", "", verr
 	}
-	raw, summary, mrURL, commitSHA := parseHeadlessPatchEnvelope(redactedOut)
+	raw, summary, mrURL, commitSHA, branch := parseHeadlessPatchEnvelope(redactedOut)
+	if cerr := validateCompletionOutput("patch_and_mr", redactedOut, summary); cerr != nil {
+		return nil, "", "", "", cerr
+	}
+	if branch != "" {
+		if berr := validatePatchBranch(branch); berr != nil {
+			return nil, "", "", "", fmt.Errorf("agy patch_and_mr rejected (%w)", berr)
+		}
+	}
+	if berr := verifyWorktreePatchBranch(ctx, isolatedWT); berr != nil {
+		return nil, "", "", "", fmt.Errorf("agy patch_and_mr rejected (%w)", berr)
+	}
 	if merr := validateMRURL(mrURL); merr != nil {
 		return nil, "", "", "", fmt.Errorf("agy patch_and_mr rejected (%w): %s", merr, truncateSummary(summary))
 	}
 	runSucceeded = true
 	return raw, summary, mrURL, commitSHA, nil
+}
+
+func (b *Bridge) runHeadlessAuditOnly(ctx context.Context, job model.HandoffJob, payload handoffPayload, fencingToken int64, taintBadge string) (json.RawMessage, string, error) {
+	if strings.TrimSpace(payload.Prompt) == "" {
+		return nil, "", errors.New("audit_only handoff requires non-empty prompt")
+	}
+	agyPath, ok := resolveExecutableAgyBin(b.cfg.AgyBin)
+	if !ok {
+		return nil, "", fmt.Errorf("bridge: no executable AgyBin configured for audit_only handoff %s", job.ID)
+	}
+
+	useServer := ensureWarmAgyServer(ctx, agyPath)
+	prompt := buildHeadlessAuditPrompt(job, payload, fencingToken, taintBadge)
+	cmd := exec.CommandContext(ctx, agyPath, buildHeadlessAuditArgsWithTimeout(prompt, useServer, b.printTimeout)...)
+	cmd.Env = b.scrubbedEnvWithRole(os.Environ(), "breaker")
+	configureProcessGroup(cmd)
+	if dir := strings.TrimSpace(payload.RepoRoot); dir != "" {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			cmd.Dir = dir
+		}
+	}
+
+	stdout := &limitedBuffer{max: maxAgyOutputBytes}
+	stderr := &limitedBuffer{max: maxAgyOutputBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	defer func() {
+		b.markHeadlessSessionDone("", extractAgyConversationID(stdout.String(), stderr.String()), job.LocalSessionID)
+	}()
+
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(firstNonEmpty(stderr.String(), stdout.String(), err.Error()))
+		prefix := fmt.Sprintf("agy audit_only failed (%v): ", err)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			prefix = "agy audit_only timed out: "
+		}
+		return nil, "", fmt.Errorf("%s", truncateSummary(b.redact(prefix+detail)))
+	}
+
+	redactedOut := strings.TrimSpace(b.redact(stdout.String()))
+	if verr := validateAgyCLIOutput("audit_only", redactedOut); verr != nil {
+		return nil, "", verr
+	}
+	summary := extractAgySummary(redactedOut)
+	if cerr := validateCompletionOutput("audit_only", redactedOut, summary); cerr != nil {
+		return nil, "", cerr
+	}
+	if json.Valid([]byte(redactedOut)) {
+		return json.RawMessage(redactedOut), summary, nil
+	}
+	wrapped, err := json.Marshal(struct {
+		Output string `json:"output"`
+	}{Output: redactedOut})
+	if err != nil {
+		return nil, "", err
+	}
+	return json.RawMessage(wrapped), summary, nil
 }
