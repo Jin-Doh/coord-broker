@@ -128,6 +128,10 @@ export interface Messages {
   decOperatorSigHint: (decisionId: string) => string;
   decAstLabel: string;
   decTreeLabel: string;
+  decPayloadLabel: string;
+  decSecretRule: string;
+  decSecretLocation: string;
+  decSecretOneShot: string;
   decApproveObligation: string;
   decApproveAllGoal: (count: number) => string;
   decAcceptRisk: string;
@@ -147,6 +151,7 @@ export interface Messages {
   chipGoals: string;
   chipInv: string;
   chipHeal: string;
+  chipFriction: string;
   // Traceknot Goals & Session Detail Drawer
   secGoals: string;
   goalObl: string;
@@ -240,6 +245,10 @@ export interface Messages {
   emptyInvariants: string;
   secHealing: string;
   emptyHealing: string;
+  secFriction: string;
+  emptyFriction: string;
+  frictionTopRules: string;
+  frictionRecent: string;
   trainEjections: (n: number) => string;
   invHits: (trueHits: number, overrideHits: number) => string;
   healRetries: (n: number) => string;
@@ -425,6 +434,10 @@ const EN: Messages = {
     `Ed25519 operator signature required — unsigned UI approval blocked for ${id} (use signed coord-broker exec --verdict-file <path> / ResolveDecision API)`,
   decAstLabel: "ast",
   decTreeLabel: "tree",
+  decPayloadLabel: "hash",
+  decSecretRule: "rule",
+  decSecretLocation: "location",
+  decSecretOneShot: "1-shot",
   decApproveObligation: "Approve Obligation",
   decApproveAllGoal: (n) => `Approve All (${n})`,
   decAcceptRisk: "Accept Risk",
@@ -443,6 +456,7 @@ const EN: Messages = {
   },
   decKindLabels: {
     L3_MUTATION_APPROVAL: "L3 Mutation",
+    L3_SECRET_HEURISTIC_APPROVAL: "Heuristic Secret",
     CONSTITUTION_AMENDMENT: "Constitution",
     ESCALATED_CONFLICT_OR_BISECT: "Escalated Conflict",
     BUDGET_OR_LOOP_BREACH: "Budget / Loop Breach",
@@ -465,6 +479,7 @@ const EN: Messages = {
   chipGoals: "Goals",
   chipInv: "Inv",
   chipHeal: "Heal",
+  chipFriction: "Friction",
   secGoals: "Goal Contracts",
   goalObl: "OBL",
   goalDef: "DEF",
@@ -555,6 +570,10 @@ const EN: Messages = {
   emptyInvariants: "No invariants registered.",
   secHealing: "Self-Healing Jobs",
   emptyHealing: "No active self-healing jobs.",
+  secFriction: "Hook Friction (24h)",
+  emptyFriction: "No hook denials in the last 24h.",
+  frictionTopRules: "Top Rules",
+  frictionRecent: "Recent Denials",
   trainEjections: (n) => `eject ×${n}`,
   invHits: (tr, ov) => `hit ${tr} · ovr ${ov}`,
   healRetries: (n) => `retry ${n}`,
@@ -751,6 +770,10 @@ const KO: Messages = {
     `Ed25519 운영자 서명 필요 — ${id} 미서명 UI 승인 차단됨 (서명된 coord-broker exec --verdict-file <path> / ResolveDecision API 사용)`,
   decAstLabel: "ast",
   decTreeLabel: "tree",
+  decPayloadLabel: "hash",
+  decSecretRule: "규칙",
+  decSecretLocation: "위치",
+  decSecretOneShot: "1회 승인",
   decApproveObligation: "의무 승인",
   decApproveAllGoal: (n) => `전체 일괄 승인 (${n})`,
   decAcceptRisk: "위험 수용",
@@ -769,6 +792,7 @@ const KO: Messages = {
   },
   decKindLabels: {
     L3_MUTATION_APPROVAL: "L3 변경 승인",
+    L3_SECRET_HEURISTIC_APPROVAL: "시크릿 휴리스틱",
     CONSTITUTION_AMENDMENT: "헌법 개정",
     ESCALATED_CONFLICT_OR_BISECT: "에스컬레이션 충돌",
     BUDGET_OR_LOOP_BREACH: "예산/루프 위반",
@@ -791,6 +815,7 @@ const KO: Messages = {
   chipGoals: "목표",
   chipInv: "불변",
   chipHeal: "치유",
+  chipFriction: "차단",
   secGoals: "목표 계약 (Goal Contracts)",
   goalObl: "의무",
   goalDef: "결함",
@@ -881,6 +906,10 @@ const KO: Messages = {
   emptyInvariants: "등록된 불변성 규칙이 없습니다.",
   secHealing: "자가 치유 작업",
   emptyHealing: "실행 중인 자가 치유 작업이 없습니다.",
+  secFriction: "훅 마찰 (24시간)",
+  emptyFriction: "최근 24시간 내 훅 차단 이력이 없습니다.",
+  frictionTopRules: "상위 규칙",
+  frictionRecent: "최근 차단",
   trainEjections: (n) => `퇴출 ×${n}`,
   invHits: (tr, ov) => `적중 ${tr} · 우회 ${ov}`,
   healRetries: (n) => `재시도 ${n}`,
@@ -1077,6 +1106,10 @@ const ZH: Messages = {
     `需要 Ed25519 操作员签名 — 已阻止 ${id} 的未签名 UI 批准（请使用已签名的 coord-broker exec --verdict-file <path> / ResolveDecision API）`,
   decAstLabel: "ast",
   decTreeLabel: "tree",
+  decPayloadLabel: "hash",
+  decSecretRule: "规则",
+  decSecretLocation: "位置",
+  decSecretOneShot: "单次审批",
   decApproveObligation: "批准义务",
   decApproveAllGoal: (n) => `一键全部批准 (${n})`,
   decAcceptRisk: "接受风险",
@@ -1095,6 +1128,7 @@ const ZH: Messages = {
   },
   decKindLabels: {
     L3_MUTATION_APPROVAL: "L3 变更审批",
+    L3_SECRET_HEURISTIC_APPROVAL: "启发式密钥",
     CONSTITUTION_AMENDMENT: "宪章修订",
     ESCALATED_CONFLICT_OR_BISECT: "升级冲突/二分",
     BUDGET_OR_LOOP_BREACH: "预算/循环越界",
@@ -1117,6 +1151,7 @@ const ZH: Messages = {
   chipGoals: "目标",
   chipInv: "不变量",
   chipHeal: "自愈",
+  chipFriction: "拦截",
   secGoals: "目标契约 (Goal Contracts)",
   goalObl: "义务",
   goalDef: "缺陷",
@@ -1207,6 +1242,10 @@ const ZH: Messages = {
   emptyInvariants: "暂无已注册的不变量规则。",
   secHealing: "自愈任务",
   emptyHealing: "暂无活跃的自愈任务。",
+  secFriction: "Hook 拦截 (24h)",
+  emptyFriction: "过去 24 小时内无 Hook 拦截记录。",
+  frictionTopRules: "高频规则",
+  frictionRecent: "最近拦截",
   trainEjections: (n) => `剔除 ×${n}`,
   invHits: (tr, ov) => `命中 ${tr} · 豁免 ${ov}`,
   healRetries: (n) => `重试 ${n}`,
@@ -1403,6 +1442,10 @@ const JA: Messages = {
     `Ed25519 オペレーター署名が必要 — ${id} の未署名 UI 承認はブロックされています（署名付き coord-broker exec --verdict-file <path> / ResolveDecision API を使用）`,
   decAstLabel: "ast",
   decTreeLabel: "tree",
+  decPayloadLabel: "hash",
+  decSecretRule: "ルール",
+  decSecretLocation: "場所",
+  decSecretOneShot: "1回承認",
   decApproveObligation: "義務を承認",
   decApproveAllGoal: (n) => `一括承認 (${n})`,
   decAcceptRisk: "リスク受容",
@@ -1421,6 +1464,7 @@ const JA: Messages = {
   },
   decKindLabels: {
     L3_MUTATION_APPROVAL: "L3 変更承認",
+    L3_SECRET_HEURISTIC_APPROVAL: "ヒューリスティック機密",
     CONSTITUTION_AMENDMENT: "憲法改正",
     ESCALATED_CONFLICT_OR_BISECT: "競合エスカレーション",
     BUDGET_OR_LOOP_BREACH: "予算/ループ違反",
@@ -1443,6 +1487,7 @@ const JA: Messages = {
   chipGoals: "目標",
   chipInv: "不変",
   chipHeal: "修復",
+  chipFriction: "ブロック",
   secGoals: "目標契約 (Goal Contracts)",
   goalObl: "義務",
   goalDef: "欠陥",
@@ -1533,6 +1578,10 @@ const JA: Messages = {
   emptyInvariants: "登録された不変条件はありません。",
   secHealing: "自己修復ジョブ",
   emptyHealing: "稼働中の自己修復ジョブはありません。",
+  secFriction: "フック摩擦 (24時間)",
+  emptyFriction: "過去24時間のフックブロックはありません。",
+  frictionTopRules: "上位ルール",
+  frictionRecent: "最近のブロック",
   trainEjections: (n) => `除外 ×${n}`,
   invHits: (tr, ov) => `検出 ${tr} · 上書き ${ov}`,
   healRetries: (n) => `再試行 ${n}`,

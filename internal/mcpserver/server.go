@@ -188,7 +188,17 @@ type replyCoordinationArgs struct {
 
 type coordToolOutput struct {
 	store.CoordResult
-	Wakeup *wakeup.Summary `json:"wakeup,omitempty"`
+	Wakeup               *wakeup.Summary `json:"wakeup,omitempty"`
+	ReroutedFromSubagent string          `json:"rerouted_from_subagent,omitempty"`
+}
+
+type coordOwnSubagentOutput struct {
+	Skipped              bool   `json:"skipped"`
+	Reason               string `json:"reason"`
+	TargetSession        string `json:"target_session"`
+	RootSession          string `json:"root_session"`
+	ReroutedFromSubagent string `json:"rerouted_from_subagent"`
+	Message              string `json:"message"`
 }
 
 type commitCoordinationArgs struct {
@@ -955,15 +965,60 @@ func resolveCoordRecipient(th model.CoordThread, sender string) string {
 	return strings.TrimSpace(th.InitiatorSession)
 }
 
+func (s *server) resolveRootSessionID(targetSession string) (string, bool) {
+	orig := strings.TrimSpace(targetSession)
+	if orig == "" {
+		return "", false
+	}
+	cur := orig
+	seen := map[string]struct{}{cur: {}}
+	for hop := 0; hop < 4; hop++ {
+		sess, err := s.store.GetSession(cur)
+		if err != nil {
+			break
+		}
+		parent := strings.TrimSpace(sess.ParentConversationID)
+		if parent == "" {
+			break
+		}
+		if _, cycle := seen[parent]; cycle {
+			break
+		}
+		seen[parent] = struct{}{}
+		cur = parent
+	}
+	return cur, cur != orig
+}
+
 func (s *server) toolCoordinateSession(ctx context.Context, args coordinateSessionArgs) callToolResult {
 	if strings.TrimSpace(args.RepoRoot) == "" || strings.TrimSpace(args.InitiatorSession) == "" || strings.TrimSpace(args.TargetSession) == "" || strings.TrimSpace(args.Intent) == "" {
 		return errResult(errors.New("repo_root, initiator_session, target_session, and intent are required"))
 	}
+	initiator := strings.TrimSpace(args.InitiatorSession)
+	origTarget := strings.TrimSpace(args.TargetSession)
+	effectiveTarget := origTarget
+	reroutedFrom := ""
+
+	if rootID, rerouted := s.resolveRootSessionID(origTarget); rerouted {
+		if rootID == initiator {
+			return jsonResult(coordOwnSubagentOutput{
+				Skipped:              true,
+				Reason:               "own_subagent",
+				TargetSession:        origTarget,
+				RootSession:          rootID,
+				ReroutedFromSubagent: origTarget,
+				Message:              fmt.Sprintf("target_session %s is your own subagent (root=%s); no coordination thread is needed — wait for or communicate with your subagent directly", origTarget, rootID),
+			})
+		}
+		effectiveTarget = rootID
+		reroutedFrom = origTarget
+	}
+
 	res, err := s.store.OpenOrAdvanceCoordination(store.CoordRequest{
 		ThreadID:         args.ThreadID,
 		RepoRoot:         args.RepoRoot,
-		InitiatorSession: args.InitiatorSession,
-		TargetSession:    args.TargetSession,
+		InitiatorSession: initiator,
+		TargetSession:    effectiveTarget,
 		Intent:           args.Intent,
 		Round:            args.Round,
 		Payload:          normalizeJSONPayload(args.Payload),
@@ -978,8 +1033,9 @@ func (s *server) toolCoordinateSession(ctx context.Context, args coordinateSessi
 	s.invalidateInspectCache()
 	if res.Escalated || res.Thread.Status != model.ThreadOpen {
 		return jsonResult(coordToolOutput{
-			CoordResult: res,
-			Wakeup:      &wakeup.Summary{Status: wakeup.StatusSkipped, SkipReason: "thread_not_open"},
+			CoordResult:          res,
+			Wakeup:               &wakeup.Summary{Status: wakeup.StatusSkipped, SkipReason: "thread_not_open"},
+			ReroutedFromSubagent: reroutedFrom,
 		})
 	}
 	roundNum := res.PostedRound
@@ -993,14 +1049,18 @@ func (s *server) toolCoordinateSession(ctx context.Context, args coordinateSessi
 		ThreadID:         res.Thread.ThreadID,
 		Round:            roundNum,
 		RepoRoot:         res.Thread.RepoRoot,
-		SenderSession:    strings.TrimSpace(args.InitiatorSession),
-		RecipientSession: resolveCoordRecipient(res.Thread, args.InitiatorSession),
+		SenderSession:    initiator,
+		RecipientSession: resolveCoordRecipient(res.Thread, initiator),
 		Intent:           args.Intent,
 		ThreadStatus:     res.Thread.Status,
 		Escalated:        res.Escalated,
 		AutoWake:         args.AutoWake,
 	})
-	return jsonResult(coordToolOutput{CoordResult: res, Wakeup: wk})
+	return jsonResult(coordToolOutput{
+		CoordResult:          res,
+		Wakeup:               wk,
+		ReroutedFromSubagent: reroutedFrom,
+	})
 }
 
 func (s *server) toolReplyCoordination(ctx context.Context, args replyCoordinationArgs) callToolResult {

@@ -2377,3 +2377,379 @@ func TestV032ControlRoomApprovalWakeupTriggersAndBatching(t *testing.T) {
 		t.Fatalf("expected 1 wakeup each for both thread participants, got sess-wk-a=%d sess-wk-b=%d", na, nb)
 	}
 }
+
+func TestCoordinateSessionSubagentAutoReroute(t *testing.T) {
+	t.Setenv("COORD_AUTO_WAKE", "1")
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	for _, rec := range []model.SessionRecord{
+		{SessionID: "root-a", RepoRoot: repoDir, Status: model.StatusImplementing},
+		{SessionID: "root-b", RepoRoot: repoDir, Status: model.StatusImplementing},
+		{SessionID: "sub-b1", RepoRoot: repoDir, Status: model.StatusImplementing, ParentConversationID: "root-b"},
+		{SessionID: "sub-b2", RepoRoot: repoDir, Status: model.StatusImplementing, ParentConversationID: "sub-b1"},
+		{SessionID: "sub-a1", RepoRoot: repoDir, Status: model.StatusImplementing, ParentConversationID: "root-a"},
+		{SessionID: "cyc-1", RepoRoot: repoDir, Status: model.StatusImplementing, ParentConversationID: "cyc-2"},
+		{SessionID: "cyc-2", RepoRoot: repoDir, Status: model.StatusImplementing, ParentConversationID: "cyc-1"},
+	} {
+		if _, err := st.UpsertSession(rec); err != nil {
+			t.Fatalf("upsert %s: %v", rec.SessionID, err)
+		}
+	}
+
+	// 1. Targeting a 2-hop subagent of another root reroutes automatically to root-b.
+	rerouteArgs, _ := json.Marshal(map[string]any{
+		"repo_root":         repoDir,
+		"initiator_session": "root-a",
+		"target_session":    "sub-b2",
+		"intent":            "claim_split",
+		"payload":           map[string]any{"paths": []string{"internal/a.go"}},
+	})
+	resps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"coord_coordinate_session","arguments":` + string(rerouteArgs) + `}}`,
+	})
+	tr := decodeToolResult(t, resps[0])
+	if tr.IsError {
+		t.Fatalf("expected reroute success, got error: %s", tr.Content[0].Text)
+	}
+	var out coordToolOutput
+	if err := json.Unmarshal([]byte(tr.Content[0].Text), &out); err != nil {
+		t.Fatalf("unmarshal coordToolOutput: %v (raw=%s)", err, tr.Content[0].Text)
+	}
+	if out.Thread.TargetSession != "root-b" {
+		t.Fatalf("expected rerouted target_session=root-b, got %q", out.Thread.TargetSession)
+	}
+	if out.ReroutedFromSubagent != "sub-b2" {
+		t.Fatalf("expected rerouted_from_subagent=sub-b2, got %q", out.ReroutedFromSubagent)
+	}
+	var wkRecipient string
+	if err := st.DB().QueryRow(`SELECT recipient_session FROM wakeup_events WHERE thread_id = ?`, out.Thread.ThreadID).Scan(&wkRecipient); err != nil {
+		t.Fatalf("query wakeup recipient: %v", err)
+	}
+	if wkRecipient != "root-b" {
+		t.Fatalf("expected wakeup recipient root-b, got %q", wkRecipient)
+	}
+
+	// 2. Targeting initiator's own subagent returns a clean non-error response without creating a thread.
+	ownArgs, _ := json.Marshal(map[string]any{
+		"repo_root":         repoDir,
+		"initiator_session": "root-a",
+		"target_session":    "sub-a1",
+		"intent":            "claim_split",
+	})
+	ownResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coord_coordinate_session","arguments":` + string(ownArgs) + `}}`,
+	})
+	ownTR := decodeToolResult(t, ownResps[0])
+	if ownTR.IsError {
+		t.Fatalf("expected non-error response for own subagent, got error: %s", ownTR.Content[0].Text)
+	}
+	var ownOut coordOwnSubagentOutput
+	if err := json.Unmarshal([]byte(ownTR.Content[0].Text), &ownOut); err != nil {
+		t.Fatalf("unmarshal ownOut: %v (raw=%s)", err, ownTR.Content[0].Text)
+	}
+	if !ownOut.Skipped || ownOut.Reason != "own_subagent" || ownOut.RootSession != "root-a" || ownOut.ReroutedFromSubagent != "sub-a1" {
+		t.Fatalf("unexpected own-subagent output: %+v", ownOut)
+	}
+	if !strings.Contains(strings.ToLower(ownOut.Message), "own subagent") {
+		t.Fatalf("expected clear own-subagent guidance in message, got %q", ownOut.Message)
+	}
+	var thrCount int
+	if err := st.DB().QueryRow(`SELECT COUNT(1) FROM coord_threads WHERE target_session = 'sub-a1' OR (initiator_session = 'root-a' AND target_session = 'root-a')`).Scan(&thrCount); err != nil {
+		t.Fatal(err)
+	}
+	if thrCount != 0 {
+		t.Fatalf("expected 0 threads created for own subagent, got %d", thrCount)
+	}
+
+	// 3. Cyclic parent pointers terminate safely without hanging.
+	cycArgs, _ := json.Marshal(map[string]any{
+		"repo_root":         repoDir,
+		"initiator_session": "root-a",
+		"target_session":    "cyc-1",
+		"intent":            "sync",
+	})
+	cycResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"coord_coordinate_session","arguments":` + string(cycArgs) + `}}`,
+	})
+	cycTR := decodeToolResult(t, cycResps[0])
+	if cycTR.IsError {
+		t.Fatalf("expected cycle-guarded reroute to succeed, got error: %s", cycTR.Content[0].Text)
+	}
+	var cycOut coordToolOutput
+	if err := json.Unmarshal([]byte(cycTR.Content[0].Text), &cycOut); err != nil {
+		t.Fatalf("unmarshal cycOut: %v", err)
+	}
+	if cycOut.Thread.TargetSession != "cyc-2" || cycOut.ReroutedFromSubagent != "cyc-1" {
+		t.Fatalf("unexpected cycle reroute result: target=%q from=%q", cycOut.Thread.TargetSession, cycOut.ReroutedFromSubagent)
+	}
+}
+
+func TestBoardSnapshotFrictionSummary(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	repoA := filepath.Join(t.TempDir(), "repo-a")
+	repoB := filepath.Join(t.TempDir(), "repo-b")
+	now := time.Now().UTC()
+
+	denials := []model.HookDenialRecord{
+		{
+			SessionID: "sess-f1", RepoRoot: repoA, HookEvent: "PreToolUse",
+			Rule: "zero_secret_exfil_heuristic", Target: "src/config.ts",
+			Reason: "heuristic secret pattern matched", CreatedAt: now.Add(-10 * time.Minute),
+		},
+		{
+			SessionID: "sess-f1", RepoRoot: repoA, HookEvent: "PreToolUse",
+			Rule: "zero_secret_exfil_heuristic", Target: "src/auth.ts",
+			Reason: "heuristic secret pattern matched again", CreatedAt: now.Add(-5 * time.Minute),
+		},
+		{
+			SessionID: "sess-f2", RepoRoot: repoA, HookEvent: "PreToolUse",
+			Rule: "sibling_conflict_edit", Target: "internal/api.go",
+			Reason: "path claimed by sibling session", CreatedAt: now.Add(-2 * time.Minute),
+		},
+		{
+			SessionID: "sess-f3", RepoRoot: repoB, HookEvent: "Stop",
+			Rule: "stop_guard", Target: "goal-1",
+			Reason: "unmet mandatory obligation", CreatedAt: now.Add(-1 * time.Minute),
+		},
+		{
+			SessionID: "sess-old", RepoRoot: repoA, HookEvent: "PreToolUse",
+			Rule: "blind_timer", Target: "sleep 30",
+			Reason: "old denial outside 24h window", CreatedAt: now.Add(-30 * time.Hour),
+		},
+	}
+	for _, rec := range denials {
+		if err := st.RecordHookDenial(ctx, rec); err != nil {
+			t.Fatalf("RecordHookDenial(%s): %v", rec.Rule, err)
+		}
+	}
+
+	// Filtered to repoA: should include only the 3 denials within 24h for repoA.
+	argsA, _ := json.Marshal(map[string]any{"repo_root": repoA})
+	resps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"coord_app_snapshot","arguments":` + string(argsA) + `}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coord_app_snapshot","arguments":{}}}`,
+	})
+
+	var snapA boardSnapshot
+	rawA, _ := json.Marshal(decodeToolResult(t, resps[0]).StructuredContent)
+	if err := json.Unmarshal(rawA, &snapA); err != nil {
+		t.Fatalf("unmarshal snapA: %v", err)
+	}
+	if snapA.Friction == nil {
+		t.Fatalf("expected non-nil Friction summary in board snapshot")
+	}
+	if snapA.Friction.Total != 3 {
+		t.Fatalf("expected repoA 24h friction total=3, got %d (%+v)", snapA.Friction.Total, snapA.Friction)
+	}
+	if len(snapA.Friction.ByRule) != 2 || snapA.Friction.ByRule[0].Rule != "zero_secret_exfil_heuristic" || snapA.Friction.ByRule[0].Count != 2 {
+		t.Fatalf("unexpected repoA friction by_rule: %+v", snapA.Friction.ByRule)
+	}
+	if len(snapA.Friction.Recent) != 3 {
+		t.Fatalf("expected 3 recent denials for repoA, got %d", len(snapA.Friction.Recent))
+	}
+
+	// All Repos snapshot: should include repoA (3) + repoB (1) = 4, still excluding >24h denial.
+	var snapAll boardSnapshot
+	rawAll, _ := json.Marshal(decodeToolResult(t, resps[1]).StructuredContent)
+	if err := json.Unmarshal(rawAll, &snapAll); err != nil {
+		t.Fatalf("unmarshal snapAll: %v", err)
+	}
+	if snapAll.Friction == nil || snapAll.Friction.Total != 4 {
+		t.Fatalf("expected all-repos 24h friction total=4, got %+v", snapAll.Friction)
+	}
+}
+
+func TestAppResolveSecretHeuristicDecision(t *testing.T) {
+	t.Setenv("COORD_AUTO_WAKE", "1")
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "")
+	t.Setenv("COORD_OPERATOR_PUB", "")
+
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	repoDir := filepath.Join(t.TempDir(), "repo-sec")
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "sess-sec-ui", RepoRoot: repoDir, Status: model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pol, err := policy.New(st, policy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := json.RawMessage(`{"file":"src/config.ts","line":42,"rule":"high_entropy_assignment","is_heuristic":true,"action":"write_file"}`)
+	card1, _, err := pol.UpsertPendingSecretHeuristicDecision(ctx, repoDir, "sess-sec-ui", "payload-hash-1", "Approve heuristic secret in src/config.ts:42", ev)
+	if err != nil {
+		t.Fatalf("UpsertPendingSecretHeuristicDecision(1): %v", err)
+	}
+
+	// 1. Snapshot exposes L3_SECRET_HEURISTIC_APPROVAL with operator_sig_required=false when COORD_OPERATOR_PUB unset.
+	snapArgs, _ := json.Marshal(map[string]any{"repo_root": repoDir})
+	snapResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"coord_app_snapshot","arguments":` + string(snapArgs) + `}}`,
+	})
+	var snap boardSnapshot
+	rawSnap, _ := json.Marshal(decodeToolResult(t, snapResps[0]).StructuredContent)
+	if err := json.Unmarshal(rawSnap, &snap); err != nil {
+		t.Fatal(err)
+	}
+	var found *boardDecisionCard
+	for i := range snap.Decisions {
+		if snap.Decisions[i].DecisionID == card1.DecisionID {
+			found = &snap.Decisions[i]
+			break
+		}
+	}
+	if found == nil || found.Kind != policy.DecisionKindSecretHeuristic || found.OperatorSigRequired {
+		t.Fatalf("expected pending L3_SECRET_HEURISTIC_APPROVAL with operator_sig_required=false, got %+v", found)
+	}
+
+	// 2. With COORD_OPERATOR_PUB set, snapshot reports operator_sig_required=true.
+	kp, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COORD_OPERATOR_PUB", crypto.PublicBase64(kp.Public))
+	snapPubResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coord_app_snapshot","arguments":` + string(snapArgs) + `}}`,
+	})
+	var snapPub boardSnapshot
+	rawPub, _ := json.Marshal(decodeToolResult(t, snapPubResps[0]).StructuredContent)
+	if err := json.Unmarshal(rawPub, &snapPub); err != nil {
+		t.Fatal(err)
+	}
+	var foundPub *boardDecisionCard
+	for i := range snapPub.Decisions {
+		if snapPub.Decisions[i].DecisionID == card1.DecisionID {
+			foundPub = &snapPub.Decisions[i]
+			break
+		}
+	}
+	if foundPub == nil || !foundPub.OperatorSigRequired {
+		t.Fatalf("expected operator_sig_required=true when COORD_OPERATOR_PUB is set, got %+v", foundPub)
+	}
+	t.Setenv("COORD_OPERATOR_PUB", "")
+
+	// 3. Strictly reject scope="session_pattern" (both explicit field and via note convention).
+	badScopeArgs, _ := json.Marshal(map[string]any{
+		"decision_id":             card1.DecisionID,
+		"verdict":                 "approved",
+		"expected_diff_tree_hash": "payload-hash-1",
+		"scope":                   "session_pattern",
+		"repo_root":               repoDir,
+	})
+	badNoteArgs, _ := json.Marshal(map[string]any{
+		"decision_id":             card1.DecisionID,
+		"verdict":                 "approved",
+		"expected_diff_tree_hash": "payload-hash-1",
+		"note":                    "scope=session_pattern",
+		"repo_root":               repoDir,
+	})
+	badResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"coord_app_resolve_decision","arguments":` + string(badScopeArgs) + `}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"coord_app_resolve_decision","arguments":` + string(badNoteArgs) + `}}`,
+	})
+	if r := decodeToolResult(t, badResps[0]); !r.IsError || !strings.Contains(r.Content[0].Text, "session_pattern") {
+		t.Fatalf("expected session_pattern scope rejected cleanly, got %+v", r)
+	}
+	if r := decodeToolResult(t, badResps[1]); !r.IsError || !strings.Contains(r.Content[0].Text, "session_pattern") {
+		t.Fatalf("expected note scope=session_pattern rejected cleanly, got %+v", r)
+	}
+
+	// 4. One-shot approval succeeds, enqueues urgent injection + wakeup event, and can be consumed once.
+	approveArgs, _ := json.Marshal(map[string]any{
+		"decision_id":             card1.DecisionID,
+		"verdict":                 "approved",
+		"expected_diff_tree_hash": "payload-hash-1",
+		"repo_root":               repoDir,
+	})
+	appResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"coord_app_resolve_decision","arguments":` + string(approveArgs) + `}}`,
+	})
+	appTR := decodeToolResult(t, appResps[0])
+	if appTR.IsError {
+		t.Fatalf("expected one-shot approve to succeed, got error: %s", appTR.Content[0].Text)
+	}
+	var snapApp boardSnapshot
+	rawApp, _ := json.Marshal(appTR.StructuredContent)
+	if err := json.Unmarshal(rawApp, &snapApp); err != nil {
+		t.Fatal(err)
+	}
+	if snapApp.LastActionWakeup == nil || snapApp.LastActionWakeup.Status != "queued" {
+		t.Fatalf("expected approve to queue wakeup, got %+v", snapApp.LastActionWakeup)
+	}
+	injsApp, err := daemon.PopPendingInjections(ctx, st, "sess-sec-ui", true)
+	if err != nil || len(injsApp) != 1 {
+		t.Fatalf("expected 1 urgent control-room injection on approve, got len=%d err=%v injs=%+v", len(injsApp), err, injsApp)
+	}
+	if injsApp[0].Source != "control-room" || injsApp[0].Priority != "urgent" || !strings.Contains(injsApp[0].Body, card1.DecisionID) || !strings.Contains(injsApp[0].Body, "one-shot") {
+		t.Fatalf("unexpected control-room injection on approve: %+v", injsApp[0])
+	}
+	var wkCount int
+	if err := st.DB().QueryRow(`SELECT COUNT(1) FROM wakeup_events WHERE thread_id = ? AND recipient_session = 'sess-sec-ui'`, "control-room:dec:"+card1.DecisionID+":approved").Scan(&wkCount); err != nil || wkCount != 1 {
+		t.Fatalf("expected 1 wakeup event for approved secret heuristic card, got count=%d err=%v", wkCount, err)
+	}
+	consumed, decID, err := pol.ConsumeApprovedSecretHeuristicDecision(ctx, "sess-sec-ui", "payload-hash-1")
+	if err != nil || !consumed || decID != card1.DecisionID {
+		t.Fatalf("expected one-shot consume to succeed, got consumed=%v decID=%q err=%v", consumed, decID, err)
+	}
+	if consumed2, _, err := pol.ConsumeApprovedSecretHeuristicDecision(ctx, "sess-sec-ui", "payload-hash-1"); err != nil || consumed2 {
+		t.Fatalf("expected replay consume to fail, got consumed2=%v err=%v", consumed2, err)
+	}
+
+	// 5. Rejecting a secret heuristic card also enqueues urgent injection + wakeup event.
+	card2, _, err := pol.UpsertPendingSecretHeuristicDecision(ctx, repoDir, "sess-sec-ui", "payload-hash-2", "Approve heuristic secret in src/other.ts:9", ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejectArgs, _ := json.Marshal(map[string]any{
+		"decision_id":             card2.DecisionID,
+		"verdict":                 "rejected",
+		"expected_diff_tree_hash": "payload-hash-2",
+		"note":                    "real token detected",
+		"repo_root":               repoDir,
+	})
+	rejResps := runRPC(t, st, []string{
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"coord_app_resolve_decision","arguments":` + string(rejectArgs) + `}}`,
+	})
+	rejTR := decodeToolResult(t, rejResps[0])
+	if rejTR.IsError {
+		t.Fatalf("expected reject to succeed, got error: %s", rejTR.Content[0].Text)
+	}
+	var snapRej boardSnapshot
+	rawRej, _ := json.Marshal(rejTR.StructuredContent)
+	if err := json.Unmarshal(rawRej, &snapRej); err != nil {
+		t.Fatal(err)
+	}
+	if snapRej.LastActionWakeup == nil || snapRej.LastActionWakeup.Status != "queued" {
+		t.Fatalf("expected reject to queue wakeup, got %+v", snapRej.LastActionWakeup)
+	}
+	injsRej, err := daemon.PopPendingInjections(ctx, st, "sess-sec-ui", true)
+	if err != nil || len(injsRej) != 1 || injsRej[0].Source != "control-room" || injsRej[0].Priority != "urgent" || !strings.Contains(injsRej[0].Body, card2.DecisionID) {
+		t.Fatalf("expected 1 urgent control-room injection on reject, got len=%d err=%v injs=%+v", len(injsRej), err, injsRej)
+	}
+	var wkRejCount int
+	if err := st.DB().QueryRow(`SELECT COUNT(1) FROM wakeup_events WHERE thread_id = ? AND recipient_session = 'sess-sec-ui'`, "control-room:dec:"+card2.DecisionID+":rejected").Scan(&wkRejCount); err != nil || wkRejCount != 1 {
+		t.Fatalf("expected 1 wakeup event for rejected secret heuristic card, got count=%d err=%v", wkRejCount, err)
+	}
+}

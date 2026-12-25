@@ -1744,4 +1744,168 @@ describe("Coord Broker Control Room UI", () => {
     await user.click(within(liveDialog).getByRole("button", { name: "잠금 해제 확인" }));
     expect(document.getElementById("coord-toast")?.textContent).toContain("세션 자동 깨움 요청됨");
   });
+
+  test("L3_SECRET_HEURISTIC_APPROVAL renders localized badge across 4 locales, safe file:line + rule metadata, and ONLY Approve/Reject (no Approve Similar / Downgrade)", async () => {
+    const now = new Date().toISOString();
+    const snap = makeBaseSnapshot({
+      decisions: [
+        {
+          decision_id: "dec-sec-heur-1",
+          source: "policy",
+          kind: "L3_SECRET_HEURISTIC_APPROVAL",
+          tier: "L3",
+          repo_uid: "/repo/coord-broker",
+          session_id: "sess-alpha-1111",
+          diff_tree_hash: "sha256payload999",
+          title: "Approve heuristic secret in src/auth/token.ts:42",
+          evidence: {
+            file: "src/auth/token.ts",
+            line: 42,
+            rule: "high_entropy_assignment",
+            is_heuristic: true,
+            action: "write_file",
+          },
+          status: "pending",
+          created_at: now,
+        },
+      ],
+    });
+
+    const { client, calls } = createMockClient(() => ({ structuredContent: snap }));
+    activeController = createBoardController({ client, initialLocale: "en", pollIntervalMs: 60_000 });
+    await activeController.boot();
+    const user = userEvent.setup({ document: domWindow.document });
+
+    const expectedBadges: Array<{ loc: Locale; badge: string; approve: string; reject: string }> = [
+      { loc: "en", badge: "Heuristic Secret", approve: "Approve", reject: "Reject" },
+      { loc: "ko", badge: "시크릿 휴리스틱", approve: "승인", reject: "반려" },
+      { loc: "zh", badge: "启发式密钥", approve: "批准", reject: "拒绝" },
+      { loc: "ja", badge: "ヒューリスティック機密", approve: "承認", reject: "却下" },
+    ];
+
+    const langSel = () => document.getElementById("lang-select") as HTMLSelectElement;
+    for (const row of expectedBadges) {
+      await user.selectOptions(langSel(), row.loc);
+      const card = document.getElementById("decision-card-dec-sec-heur-1")!;
+      expect(card).toBeTruthy();
+      expect(card.classList.contains("is-secret-heuristic")).toBe(true);
+      expect(within(card).getByText(row.badge)).toBeTruthy();
+      expect(within(card).getByText("src/auth/token.ts:42")).toBeTruthy();
+      expect(within(card).getByText("high_entropy_assignment")).toBeTruthy();
+
+      const footerActions = card.querySelectorAll(".decision-footer .decision-actions")[1] as HTMLElement;
+      const actionLabels = Array.from(footerActions.querySelectorAll("button")).map((b) => b.textContent);
+      expect(actionLabels).toEqual([row.approve, row.reject]);
+      expect(card.textContent).not.toContain("Approve Similar");
+      expect(card.textContent).not.toContain("session_pattern");
+      expect(card.textContent).not.toContain("Downgrade");
+    }
+
+    await user.selectOptions(langSel(), "en");
+    calls.length = 0;
+    const cardEn = document.getElementById("decision-card-dec-sec-heur-1")!;
+    await user.click(within(cardEn).getByRole("button", { name: "Approve" }));
+    const resolveCall = calls.find((c) => c.name === "coord_app_resolve_decision");
+    expect(resolveCall).toBeTruthy();
+    expect(resolveCall?.arguments?.decision_id).toBe("dec-sec-heur-1");
+    expect(resolveCall?.arguments?.verdict).toBe("approved");
+    expect(resolveCall?.arguments?.expected_diff_tree_hash).toBe("sha256payload999");
+    expect(resolveCall?.arguments?.scope).toBeUndefined();
+  });
+
+  test("Hook Friction (24h) renders count badge on telemetry toggle, top rules + recent denials across 4 locales, and prevents XSS injection", async () => {
+    const now = new Date().toISOString();
+    const xssPayload = `<img src=x onerror="window.__xss=1"><script>window.__xss=2</script>`;
+    const snap = makeBaseSnapshot({
+      sessions: [],
+      goals: [],
+      decisions: [],
+      threads: [],
+      waivers: [],
+      friction: {
+        since: now,
+        repo_root: "/repo/coord-broker",
+        total: 4,
+        by_rule: [
+          { hook_event: "PreToolUse", rule: "zero_secret_exfil_heuristic", count: 3 },
+          { hook_event: "PreToolUse", rule: xssPayload, count: 1 },
+        ],
+        recent: [
+          {
+            id: 11,
+            session_id: "sess-alpha-1111",
+            hook_event: "PreToolUse",
+            rule: "zero_secret_exfil_heuristic",
+            target: "src/config.ts",
+            reason: "heuristic secret pattern matched",
+            created_at: now,
+          },
+          {
+            id: 10,
+            session_id: "sess-beta-2222",
+            hook_event: "PreToolUse",
+            rule: xssPayload,
+            target: `bad/${xssPayload}`,
+            reason: `blocked: ${xssPayload}`,
+            created_at: now,
+          },
+        ],
+      },
+    });
+
+    const { client } = createMockClient(() => ({ structuredContent: snap }));
+    activeController = createBoardController({ client, initialLocale: "en", pollIntervalMs: 60_000 });
+    await activeController.boot();
+    const user = userEvent.setup({ document: domWindow.document });
+
+    // Compact count badge shown on collapsed telemetry drawer toggle when total > 0.
+    const fChip = document.querySelector<HTMLElement>('[data-telemetry-chip="friction"]')!;
+    expect(fChip).toBeTruthy();
+    expect(fChip.textContent).toBe("Friction 4");
+
+    // Expand telemetry drawer to inspect Hook Friction (24h) section.
+    const toggle = document.querySelector<HTMLButtonElement>(".telemetry-toggle")!;
+    await user.click(toggle);
+
+    const frictionSec = document.getElementById("section-friction")!;
+    expect(frictionSec).toBeTruthy();
+    expect(within(frictionSec).getByText("Hook Friction (24h)")).toBeTruthy();
+    expect(within(frictionSec).getByText("×3")).toBeTruthy();
+    expect(within(frictionSec).getAllByText("zero_secret_exfil_heuristic").length).toBeGreaterThanOrEqual(1);
+    expect(within(frictionSec).getAllByText("src/config.ts").length).toBeGreaterThanOrEqual(1);
+
+    // XSS check: raw HTML payloads must NEVER materialize as <img> or <script> elements.
+    expect(frictionSec.querySelectorAll("img").length).toBe(0);
+    expect(frictionSec.querySelectorAll("script").length).toBe(0);
+    expect(frictionSec.textContent).toContain(xssPayload);
+
+    // Verify localized friction headings & toggle chip across all 4 locales.
+    const localeChecks: Array<{ loc: Locale; heading: string; chipPrefix: string }> = [
+      { loc: "ko", heading: "훅 마찰 (24시간)", chipPrefix: "차단 4" },
+      { loc: "zh", heading: "Hook 拦截 (24h)", chipPrefix: "拦截 4" },
+      { loc: "ja", heading: "フック摩擦 (24時間)", chipPrefix: "ブロック 4" },
+    ];
+    for (const check of localeChecks) {
+      await user.selectOptions(document.getElementById("lang-select") as HTMLSelectElement, check.loc);
+      expect(document.querySelector('[data-telemetry-chip="friction"]')?.textContent).toBe(check.chipPrefix);
+      expect(within(document.getElementById("section-friction")!).getByText(check.heading)).toBeTruthy();
+    }
+
+    // When friction total is 0, compact count badge is omitted and empty state is rendered.
+    activeController.destroy();
+    const zeroSnap = makeBaseSnapshot({
+      sessions: [],
+      goals: [],
+      decisions: [],
+      threads: [],
+      waivers: [],
+      friction: { total: 0, by_rule: [], recent: [] },
+    });
+    const zeroMock = createMockClient(() => ({ structuredContent: zeroSnap }));
+    activeController = createBoardController({ client: zeroMock.client, initialLocale: "en", pollIntervalMs: 60_000 });
+    await activeController.boot();
+    expect(document.querySelector('[data-telemetry-chip="friction"]')).toBeNull();
+    await user.click(document.querySelector<HTMLButtonElement>(".telemetry-toggle")!);
+    expect(within(document.getElementById("section-friction")!).getByText("No hook denials in the last 24h.")).toBeTruthy();
+  });
 });

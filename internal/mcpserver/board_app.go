@@ -224,6 +224,8 @@ type appResolveDecisionArgs struct {
 	Verdict              string `json:"verdict"`
 	ExpectedDiffTreeHash string `json:"expected_diff_tree_hash"`
 	Note                 string `json:"note"`
+	Scope                string `json:"scope"`
+	Pattern              string `json:"pattern"`
 	IncludeDone          bool   `json:"include_done"`
 	RepoRoot             string `json:"repo_root"`
 }
@@ -276,25 +278,26 @@ type boardSummary struct {
 }
 
 type boardSnapshot struct {
-	GeneratedAt    string                       `json:"generated_at"`
-	FilterRepo     string                       `json:"filter_repo,omitempty"`
-	Repos          []string                     `json:"repos"`
-	Sessions       []model.ReconciledSession    `json:"sessions"`
-	Worktrees      []model.WorktreeSnapshot     `json:"worktrees"`
-	Threads        []model.CoordThread          `json:"threads"`
-	Locks          []model.ResourceLock         `json:"locks"`
-	Handoffs       []model.HandoffJob           `json:"handoffs"`
-	Notes          []model.OverseerNote         `json:"notes"`
-	Decisions      []boardDecisionCard          `json:"decisions,omitempty"`
-	Waivers        []model.PairPathWaiver       `json:"waivers,omitempty"`
-	ActiveVerifies []string                     `json:"active_verifies,omitempty"`
-	Warnings       []string                     `json:"warnings,omitempty"`
-	KillSwitch     *model.KillSwitchState       `json:"kill_switch,omitempty"`
-	Budgets        []model.AutonomyBudget       `json:"budgets,omitempty"`
-	TrainItems     []model.ShipItem             `json:"train_items,omitempty"`
+	GeneratedAt      string                       `json:"generated_at"`
+	FilterRepo       string                       `json:"filter_repo,omitempty"`
+	Repos            []string                     `json:"repos"`
+	Sessions         []model.ReconciledSession    `json:"sessions"`
+	Worktrees        []model.WorktreeSnapshot     `json:"worktrees"`
+	Threads          []model.CoordThread          `json:"threads"`
+	Locks            []model.ResourceLock         `json:"locks"`
+	Handoffs         []model.HandoffJob           `json:"handoffs"`
+	Notes            []model.OverseerNote         `json:"notes"`
+	Decisions        []boardDecisionCard          `json:"decisions,omitempty"`
+	Waivers          []model.PairPathWaiver       `json:"waivers,omitempty"`
+	ActiveVerifies   []string                     `json:"active_verifies,omitempty"`
+	Warnings         []string                     `json:"warnings,omitempty"`
+	KillSwitch       *model.KillSwitchState       `json:"kill_switch,omitempty"`
+	Budgets          []model.AutonomyBudget       `json:"budgets,omitempty"`
+	TrainItems       []model.ShipItem             `json:"train_items,omitempty"`
 	Invariants       []model.InvariantRecord      `json:"invariants,omitempty"`
 	HealingJobs      []model.HealingJob           `json:"healing_jobs,omitempty"`
 	Goals            []traceknot.GoalBoardSummary `json:"goals,omitempty"`
+	Friction         *model.FrictionSummary       `json:"friction,omitempty"`
 	LastActionWakeup *wakeup.Summary              `json:"last_action_wakeup,omitempty"`
 	Summary          boardSummary                 `json:"summary"`
 }
@@ -496,6 +499,8 @@ func boardToolDefinitions() []toolDef {
 					"verdict":                 {Type: "string", Description: "approved|rejected|downgraded"},
 					"expected_diff_tree_hash": {Type: "string", Description: "Optional expected diff_tree_hash binding."},
 					"note":                    {Type: "string", Description: "Optional operator note."},
+					"scope":                   {Type: "string", Description: "Optional approval scope: one_shot|session_pattern (session_pattern is only permitted for L3_MUTATION_APPROVAL)."},
+					"pattern":                 {Type: "string", Description: "Optional command pattern override when scope is session_pattern."},
 					"include_done":            {Type: "boolean", Description: "Include sessions marked done in refreshed snapshot."},
 					"repo_root":               {Type: "string", Description: "Optional repository root filter for refreshed snapshot."},
 				},
@@ -1559,8 +1564,16 @@ func (s *server) buildBoardSnapshot(ctx context.Context, filterRepo, cwd string,
 		waivers = ws
 	}
 
+	nowUTC := time.Now().UTC()
+	var friction *model.FrictionSummary
+	if fs, fErr := s.store.SummarizeHookFriction(ctx, resolvedRepo, nowUTC.Add(-24*time.Hour), 15); fErr != nil {
+		addWarning(fmt.Sprintf("summarize hook friction: %v", fErr))
+	} else {
+		friction = &fs
+	}
+
 	return boardSnapshot{
-		GeneratedAt:    time.Now().UTC().Format(time.RFC3339),
+		GeneratedAt:    nowUTC.Format(time.RFC3339),
 		FilterRepo:     resolvedRepo,
 		Repos:          repos,
 		Sessions:       reconciled,
@@ -1579,6 +1592,7 @@ func (s *server) buildBoardSnapshot(ctx context.Context, filterRepo, cwd string,
 		Invariants:     invariants,
 		HealingJobs:    healingJobs,
 		Goals:          goals,
+		Friction:       friction,
 		Summary:        summary,
 	}, nil
 }
@@ -1741,11 +1755,25 @@ func (s *server) toolAppResolveDecision(ctx context.Context, args appResolveDeci
 	if err != nil {
 		return errResult(fmt.Errorf("init policy engine: %w", err))
 	}
+	decisionID := strings.TrimSpace(args.DecisionID)
+	scope := strings.TrimSpace(args.Scope)
+	note := strings.TrimSpace(args.Note)
+	lowerNote := strings.ToLower(note)
+	wantsSessionPattern := strings.EqualFold(scope, policy.DecisionScopeSessionPattern) ||
+		strings.Contains(lowerNote, "scope=session_pattern") ||
+		strings.Contains(lowerNote, "scope:session_pattern")
+	if wantsSessionPattern {
+		if existing, getErr := pol.GetDecision(ctx, decisionID); getErr == nil && existing.Kind == policy.DecisionKindSecretHeuristic {
+			return errResult(errors.New("resolve decision failed: session_pattern scope is not permitted for L3_SECRET_HEURISTIC_APPROVAL decisions (only one-shot approval is allowed)"))
+		}
+	}
 	card, err := pol.ResolveDecision(ctx, policy.ResolveDecisionRequest{
-		DecisionID:           strings.TrimSpace(args.DecisionID),
+		DecisionID:           decisionID,
 		Status:               strings.TrimSpace(args.Verdict),
 		ExpectedDiffTreeHash: strings.TrimSpace(args.ExpectedDiffTreeHash),
-		Note:                 strings.TrimSpace(args.Note),
+		Note:                 note,
+		Scope:                scope,
+		Pattern:              strings.TrimSpace(args.Pattern),
 		LocalHumanUI:         true,
 	})
 	if err != nil {
@@ -1760,6 +1788,8 @@ func (s *server) toolAppResolveDecision(ctx context.Context, args appResolveDeci
 		body := fmt.Sprintf("[CONTROL ROOM] Decision %s (%s: %s) resolved as %s.%s", card.DecisionID, card.Kind, card.Title, card.Status, noteSuffix)
 		if card.Kind == "L3_MUTATION_APPROVAL" && card.Status == "approved" {
 			body += " You may retry the approved command within 10 minutes."
+		} else if card.Kind == policy.DecisionKindSecretHeuristic && card.Status == "approved" {
+			body += " You may retry the approved one-shot action within 10 minutes."
 		}
 		s.enqueueControlRoomInjection(ctx, card.SessionID, body)
 		wk = s.triggerControlRoomWakeup(ctx, wakeup.ControlRoomRequest{

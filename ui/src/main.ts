@@ -455,6 +455,30 @@ export interface WakeupSummary {
   skip_reason?: string;
   error?: string;
 }
+export interface HookDenialRecord {
+  id?: number;
+  session_id: string;
+  repo_root?: string;
+  hook_event: string;
+  rule: string;
+  target?: string;
+  reason?: string;
+  created_at: string;
+}
+export interface FrictionRuleStat {
+  hook_event: string;
+  rule: string;
+  count: number;
+  sample_target?: string;
+}
+export interface FrictionSummary {
+  since?: string;
+  repo_root?: string;
+  total: number;
+  total_denials?: number;
+  by_rule: FrictionRuleStat[];
+  recent: HookDenialRecord[];
+}
 export interface BoardSnapshot {
   generated_at: string;
   filter_repo?: string;
@@ -476,6 +500,7 @@ export interface BoardSnapshot {
   invariants?: InvariantRecord[];
   healing_jobs?: HealingJob[];
   goals?: GoalBoardSummary[];
+  friction?: FrictionSummary;
   last_action_wakeup?: WakeupSummary;
 }
 
@@ -2095,6 +2120,50 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     return det;
   }
 
+  function renderSecretHeuristicEvidence(evidence: unknown, msg: Messages): HTMLElement {
+    const wrap = el("div", "decision-evidence secret-heuristic-meta");
+    if (!isRecord(evidence)) {
+      wrap.appendChild(el("span", "summary-note", msg.decNoEvidence));
+      return wrap;
+    }
+    const file = typeof evidence.file === "string" ? evidence.file.trim() : "";
+    const lineRaw = evidence.line;
+    const lineNum = typeof lineRaw === "number" && Number.isFinite(lineRaw) && lineRaw > 0
+      ? String(Math.trunc(lineRaw))
+      : typeof lineRaw === "string" && lineRaw.trim() !== "" && lineRaw.trim() !== "0"
+        ? lineRaw.trim()
+        : "";
+    const location = file ? (lineNum ? `${file}:${lineNum}` : file) : "";
+    const rule = typeof evidence.rule === "string" ? evidence.rule.trim() : "";
+    const action = typeof evidence.action === "string" ? evidence.action.trim() : "";
+
+    const list = el("div", "evidence-kv-list");
+    if (location) {
+      const row = el("div", "evidence-kv");
+      row.appendChild(el("span", "evidence-key", msg.decSecretLocation));
+      row.appendChild(el("span", "evidence-val secret-meta-location", location));
+      list.appendChild(row);
+    }
+    if (rule) {
+      const row = el("div", "evidence-kv");
+      row.appendChild(el("span", "evidence-key", msg.decSecretRule));
+      row.appendChild(el("span", "evidence-val secret-meta-rule", rule));
+      list.appendChild(row);
+    }
+    if (action) {
+      const row = el("div", "evidence-kv");
+      row.appendChild(el("span", "evidence-key", "action"));
+      row.appendChild(el("span", "evidence-val", action));
+      list.appendChild(row);
+    }
+    if (list.childElementCount === 0) {
+      wrap.appendChild(el("span", "summary-note", msg.decNoEvidence));
+      return wrap;
+    }
+    wrap.appendChild(list);
+    return wrap;
+  }
+
   function renderEvidence(evidence: unknown, msg: Messages): HTMLElement {
     const wrap = el("div", "decision-evidence");
     if (evidence === null || evidence === undefined || evidence === "") {
@@ -2358,16 +2427,19 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     const source: DecisionSource = d.source ?? "policy";
     const isPending = d.status === "pending";
     const isL3 = (d.tier || "").toUpperCase() === "L3";
+    const isSecretHeuristic = d.kind === "L3_SECRET_HEURISTIC_APPROVAL";
     const isHighlighted = !inDrawer && highlightedDecisionId === d.decision_id;
-    const cardCls = !isPending
+    const baseCardCls = !isPending
       ? "card decision-card is-resolved"
       : isL3
         ? "card decision-card is-l3"
         : "card decision-card";
+    const cardCls = isSecretHeuristic ? `${baseCardCls} is-secret-heuristic` : baseCardCls;
     const card = el("article", isHighlighted ? `${cardCls} is-highlighted` : cardCls);
     if (!inDrawer) card.id = `decision-card-${d.decision_id}`;
     card.setAttribute("data-decision-id", d.decision_id);
     card.setAttribute("data-decision-source", source);
+    card.setAttribute("data-decision-kind", d.kind);
 
     const keys = decisionBusyKeys(d);
     const busy = isDecisionBusy(keys);
@@ -2398,9 +2470,14 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
 
     const kindLabel = msg.decKindLabels[d.kind] ?? d.kind;
     const kindTone =
+      isSecretHeuristic ? "amber" :
       d.kind === "CONSTITUTION_AMENDMENT" || d.kind === "BUDGET_OR_LOOP_BREACH" ? "lav" :
       isL3 ? "coral" : "sky";
-    tg.appendChild(el("span", `badge ${kindTone}`, kindLabel));
+    const kindBadge = el("span", `badge ${kindTone}${isSecretHeuristic ? " secret-heuristic-badge" : ""}`, kindLabel);
+    tg.appendChild(kindBadge);
+    if (isSecretHeuristic) {
+      tg.appendChild(el("span", "meta-tag", msg.decSecretOneShot));
+    }
 
     const allKnownRepos = snapshot?.repos ?? [];
     const repoShort = d.repo_uid
@@ -2466,7 +2543,10 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       meta.appendChild(hBtn);
     }
     if (d.diff_tree_hash) {
-      const hashPrefix = d.kind === "L3_MUTATION_APPROVAL" ? msg.decAstLabel : msg.decTreeLabel;
+      const hashPrefix =
+        d.kind === "L3_MUTATION_APPROVAL" ? msg.decAstLabel :
+        isSecretHeuristic ? msg.decPayloadLabel :
+        msg.decTreeLabel;
       const tBtn = el("button", "hash-chip", `${hashPrefix}:${shortHash(d.diff_tree_hash)}`);
       tBtn.type = "button";
       tBtn.title = d.diff_tree_hash;
@@ -2475,7 +2555,7 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     }
     card.appendChild(meta);
 
-    card.appendChild(renderEvidence(d.evidence, msg));
+    card.appendChild(isSecretHeuristic ? renderSecretHeuristicEvidence(d.evidence, msg) : renderEvidence(d.evidence, msg));
 
     const sigRequired = Boolean(d.operator_sig_required) || d.kind === "CONSTITUTION_AMENDMENT";
     if (isPending && source === "policy" && sigRequired) {
@@ -2608,11 +2688,13 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
         approveBtn.addEventListener("click", () => void resolvePolicyDecision(d, "approved"));
         acts.appendChild(approveBtn);
 
-        const downBtn = el("button", "btn-amber", msg.decDowngrade);
-        downBtn.type = "button";
-        downBtn.disabled = busy;
-        downBtn.addEventListener("click", () => void resolvePolicyDecision(d, "downgraded"));
-        acts.appendChild(downBtn);
+        if (!isSecretHeuristic) {
+          const downBtn = el("button", "btn-amber", msg.decDowngrade);
+          downBtn.type = "button";
+          downBtn.disabled = busy;
+          downBtn.addEventListener("click", () => void resolvePolicyDecision(d, "downgraded"));
+          acts.appendChild(downBtn);
+        }
 
         const rejectBtn = el("button", "btn-danger", msg.decReject);
         rejectBtn.type = "button";
@@ -3335,6 +3417,16 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     const invariants = snap.invariants ?? [];
     const healingJobs = snap.healing_jobs ?? [];
     const goals = snap.goals ?? [];
+    const friction = snap.friction;
+    const frictionRules = friction?.by_rule ?? [];
+    const frictionRecent = friction?.recent ?? [];
+    const frictionTotal = friction
+      ? (typeof friction.total === "number"
+        ? friction.total
+        : (typeof friction.total_denials === "number"
+          ? friction.total_denials
+          : frictionRules.reduce((acc, r) => acc + (r.count || 0), 0)))
+      : 0;
     const failedTrainCount = trainItems.filter(isTrainAttention).length;
     const failedHealingCount = healingJobs.filter(isHealingAttention).length;
     const failedGoalCount = goals.filter(
@@ -3916,6 +4008,11 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
     addChip(`${msg.chipGoals} ${goals.length}`, failedGoalCount > 0 ? "is-alert" : "");
     addChip(`${msg.chipInv} ${invariants.length}`);
     addChip(`${msg.chipHeal} ${healingJobs.length}`, failedHealingCount > 0 ? "is-alert" : "");
+    if (frictionTotal > 0) {
+      const fChip = el("span", "telemetry-chip is-warn", `${msg.chipFriction} ${frictionTotal}`);
+      fChip.setAttribute("data-telemetry-chip", "friction");
+      tChips.appendChild(fChip);
+    }
     tChips.appendChild(el("span", "btn-link", telemetryOpen ? msg.telemetryCollapse : msg.telemetryExpand));
     drawerToggle.appendChild(tChips);
     telemetryDrawer.appendChild(drawerToggle);
@@ -4765,6 +4862,69 @@ export function createBoardController(options: BoardControllerOptions = {}): Boa
       healSec.appendChild(list);
     }
     kernelRight.appendChild(healSec);
+
+    const frictionSec = el("section", "section-block");
+    frictionSec.id = "section-friction";
+    frictionSec.setAttribute("data-section", "friction");
+    frictionSec.appendChild(makeSectionHead("FRICTION", msg.secFriction, frictionTotal));
+    if (frictionTotal === 0 && frictionRules.length === 0 && frictionRecent.length === 0) {
+      frictionSec.appendChild(el("div", "empty-state", msg.emptyFriction));
+    } else {
+      if (frictionRules.length > 0) {
+        frictionSec.appendChild(el("h3", "friction-subheading", msg.frictionTopRules));
+        const rList = el("div", "friction-rule-list");
+        for (const stat of frictionRules.slice(0, 10)) {
+          const sampleTarget =
+            (stat.sample_target && stat.sample_target.trim()) ||
+            frictionRecent.find((r) => r.rule === stat.rule && r.hook_event === stat.hook_event && r.target)?.target ||
+            frictionRecent.find((r) => r.rule === stat.rule && r.target)?.target ||
+            "";
+          const row = el("div", "card kernel-row-card friction-rule-row");
+          const top = el("div", "card-row");
+          const tg = el("div", "card-title-group");
+          tg.appendChild(el("span", `badge ${stat.count >= 5 ? "coral" : "amber"}`, `×${stat.count}`));
+          tg.appendChild(el("span", "friction-rule-name", stat.rule));
+          if (stat.hook_event) {
+            tg.appendChild(el("span", "meta-tag", stat.hook_event));
+          }
+          top.appendChild(tg);
+          row.appendChild(top);
+          if (sampleTarget) {
+            const tgt = el("span", "friction-target", sampleTarget);
+            tgt.title = sampleTarget;
+            row.appendChild(tgt);
+          }
+          rList.appendChild(row);
+        }
+        frictionSec.appendChild(rList);
+      }
+      if (frictionRecent.length > 0) {
+        frictionSec.appendChild(el("h3", "friction-subheading", msg.frictionRecent));
+        const recList = el("div", "friction-recent-list");
+        for (const rec of frictionRecent.slice(0, 15)) {
+          const item = el("div", "card kernel-row-card friction-recent-item");
+          const top = el("div", "card-row");
+          const tg = el("div", "card-title-group");
+          if (rec.hook_event) tg.appendChild(el("span", "badge neutral", rec.hook_event));
+          tg.appendChild(el("span", "friction-rule-name", rec.rule));
+          if (rec.session_id) tg.appendChild(el("span", "sid-badge", shortID(rec.session_id)));
+          top.appendChild(tg);
+          top.appendChild(el("span", "brand-sub", formatRelative(rec.created_at)));
+          item.appendChild(top);
+          if (rec.target) {
+            const tgt = el("span", "friction-target", rec.target);
+            tgt.title = rec.target;
+            item.appendChild(tgt);
+          }
+          if (rec.reason) {
+            item.appendChild(el("p", "summary-note friction-reason", rec.reason));
+          }
+          recList.appendChild(item);
+        }
+        frictionSec.appendChild(recList);
+      }
+    }
+    kernelRight.appendChild(frictionSec);
     rightCol.appendChild(kernelRight);
 
     grid.appendChild(leftCol);
