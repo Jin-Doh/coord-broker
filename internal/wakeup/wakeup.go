@@ -22,6 +22,7 @@ import (
 	"github.com/Jin-Doh/coord-broker/internal/crypto"
 	"github.com/Jin-Doh/coord-broker/internal/daemon"
 	"github.com/Jin-Doh/coord-broker/internal/model"
+	"github.com/Jin-Doh/coord-broker/internal/reconcile"
 	"github.com/Jin-Doh/coord-broker/internal/store"
 )
 
@@ -42,14 +43,18 @@ const (
 	StatusSkipped = "skipped"
 	StatusFailed  = "failed"
 
-	DefaultRecipientCooldown = 60 * time.Second
-	DefaultPairCooldown      = 45 * time.Second
-	DefaultMaxPerThread      = 3
-	DefaultMaxPerHour        = 12
-	DefaultGlobalCap15m      = 20
-	DefaultSendTimeout       = 8 * time.Second
-	DefaultStaleSendingAge   = 30 * time.Second
-	DefaultMaxAttempts       = 3
+	DefaultRecipientCooldown      = 60 * time.Second
+	DefaultPairCooldown           = 45 * time.Second
+	DefaultMaxPerThread           = 3
+	DefaultMaxPerHour             = 12
+	DefaultGlobalCap15m           = 20
+	DefaultSendTimeout            = 8 * time.Second
+	DefaultStaleSendingAge        = 30 * time.Second
+	DefaultMaxAttempts            = 3
+	DefaultParentSyncInterval     = 5 * time.Second
+	DefaultParentNegativeCacheTTL = 60 * time.Second
+	DefaultParentSyncMaxSessions  = 16
+	maxRerouteHops                = 4
 )
 
 var (
@@ -59,31 +64,37 @@ var (
 
 // Config controls cooldowns, loop-prevention caps, and agentapi execution.
 type Config struct {
-	AgentAPIBin       string
-	RecipientCooldown time.Duration
-	PairCooldown      time.Duration
-	MaxPerThread      int
-	MaxPerHour        int
-	GlobalCap15m      int
-	SendTimeout       time.Duration
-	StaleSendingAge   time.Duration
-	MaxAttempts       int
-	Now               func() time.Time
+	AgentAPIBin            string
+	RecipientCooldown      time.Duration
+	PairCooldown           time.Duration
+	MaxPerThread           int
+	MaxPerHour             int
+	GlobalCap15m           int
+	SendTimeout            time.Duration
+	StaleSendingAge        time.Duration
+	MaxAttempts            int
+	ParentSyncInterval     time.Duration
+	ParentNegativeCacheTTL time.Duration
+	ParentSyncMaxSessions  int
+	Now                    func() time.Time
 }
 
 // DefaultConfig returns production defaults with optional env var overrides.
 func DefaultConfig() Config {
 	cfg := Config{
-		AgentAPIBin:       resolveAgentAPIBin(),
-		RecipientCooldown: envDurationSec("COORD_WAKE_COOLDOWN_SECONDS", DefaultRecipientCooldown, 5*time.Second),
-		PairCooldown:      envDurationSec("COORD_WAKE_PAIR_COOLDOWN_SECONDS", DefaultPairCooldown, 5*time.Second),
-		MaxPerThread:      envInt("COORD_WAKE_MAX_PER_THREAD", DefaultMaxPerThread, 1, 20),
-		MaxPerHour:        envInt("COORD_WAKE_MAX_PER_HOUR", DefaultMaxPerHour, 1, 120),
-		GlobalCap15m:      envInt("COORD_WAKE_GLOBAL_CAP_15M", DefaultGlobalCap15m, 1, 200),
-		SendTimeout:       DefaultSendTimeout,
-		StaleSendingAge:   DefaultStaleSendingAge,
-		MaxAttempts:       envInt("COORD_WAKE_MAX_ATTEMPTS", DefaultMaxAttempts, 1, 10),
-		Now:               func() time.Time { return time.Now().UTC() },
+		AgentAPIBin:            resolveAgentAPIBin(),
+		RecipientCooldown:      envDurationSec("COORD_WAKE_COOLDOWN_SECONDS", DefaultRecipientCooldown, 5*time.Second),
+		PairCooldown:           envDurationSec("COORD_WAKE_PAIR_COOLDOWN_SECONDS", DefaultPairCooldown, 5*time.Second),
+		MaxPerThread:           envInt("COORD_WAKE_MAX_PER_THREAD", DefaultMaxPerThread, 1, 20),
+		MaxPerHour:             envInt("COORD_WAKE_MAX_PER_HOUR", DefaultMaxPerHour, 1, 120),
+		GlobalCap15m:           envInt("COORD_WAKE_GLOBAL_CAP_15M", DefaultGlobalCap15m, 1, 200),
+		SendTimeout:            DefaultSendTimeout,
+		StaleSendingAge:        DefaultStaleSendingAge,
+		MaxAttempts:            envInt("COORD_WAKE_MAX_ATTEMPTS", DefaultMaxAttempts, 1, 10),
+		ParentSyncInterval:     DefaultParentSyncInterval,
+		ParentNegativeCacheTTL: DefaultParentNegativeCacheTTL,
+		ParentSyncMaxSessions:  DefaultParentSyncMaxSessions,
+		Now:                    func() time.Time { return time.Now().UTC() },
 	}
 	return cfg
 }
@@ -115,6 +126,15 @@ func (c Config) normalized() Config {
 	}
 	if c.MaxAttempts <= 0 {
 		c.MaxAttempts = DefaultMaxAttempts
+	}
+	if c.ParentSyncInterval <= 0 {
+		c.ParentSyncInterval = DefaultParentSyncInterval
+	}
+	if c.ParentNegativeCacheTTL <= 0 {
+		c.ParentNegativeCacheTTL = DefaultParentNegativeCacheTTL
+	}
+	if c.ParentSyncMaxSessions <= 0 {
+		c.ParentSyncMaxSessions = DefaultParentSyncMaxSessions
 	}
 	if c.Now == nil {
 		c.Now = func() time.Time { return time.Now().UTC() }
@@ -255,10 +275,12 @@ func isControlRoomEvent(threadID, sender string) bool {
 
 // RecipientState describes optional pre-send inspection of the target conversation.
 type RecipientState struct {
-	Known      bool
-	NotFound   bool
-	RunState   string // RUN_STATE_IDLE | RUN_STATE_RUNNING | RUN_STATE_CANCELLING
-	IsSubagent bool
+	Known                bool
+	NotFound             bool
+	RunState             string // RUN_STATE_IDLE | RUN_STATE_RUNNING | RUN_STATE_CANCELLING
+	IsSubagent           bool
+	ParentConversationID string
+	RootConversationID   string
 }
 
 // Runner abstracts agentapi delivery and optional conversation state checks for testing.
@@ -333,6 +355,7 @@ func (r *AgentAPIRunner) InspectRecipient(ctx context.Context, recipientID strin
 	var parsed struct {
 		Metadata struct {
 			ParentConversationID string `json:"parentConversationId"`
+			RootConversationID   string `json:"rootConversationId"`
 		} `json:"metadata"`
 		State struct {
 			RunState string `json:"runState"`
@@ -341,10 +364,21 @@ func (r *AgentAPIRunner) InspectRecipient(ctx context.Context, recipientID strin
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
 		return RecipientState{}
 	}
+	recID := strings.TrimSpace(recipientID)
+	parentID := strings.TrimSpace(parsed.Metadata.ParentConversationID)
+	rootID := strings.TrimSpace(parsed.Metadata.RootConversationID)
+	if parentID == recID {
+		parentID = ""
+	}
+	if rootID == recID {
+		rootID = ""
+	}
 	return RecipientState{
-		Known:      true,
-		RunState:   strings.TrimSpace(parsed.State.RunState),
-		IsSubagent: strings.TrimSpace(parsed.Metadata.ParentConversationID) != "",
+		Known:                true,
+		RunState:             strings.TrimSpace(parsed.State.RunState),
+		IsSubagent:           parentID != "" || rootID != "",
+		ParentConversationID: parentID,
+		RootConversationID:   rootID,
 	}
 }
 
@@ -456,6 +490,22 @@ func sanitizeMessage(s string, maxRunes int) string {
 	return out
 }
 
+func resolveSubagentRootID(recipientID string, rstate RecipientState) string {
+	rec := strings.TrimSpace(recipientID)
+	if root := strings.TrimSpace(rstate.RootConversationID); root != "" && root != rec {
+		return root
+	}
+	if parent := strings.TrimSpace(rstate.ParentConversationID); parent != "" && parent != rec {
+		return parent
+	}
+	return ""
+}
+
+func formatReroutedMessage(origRecipient, origMessage string) string {
+	prefix := fmt.Sprintf("[rerouted from subagent %s]\n", shortID(origRecipient))
+	return sanitizeMessage(prefix+origMessage, 600)
+}
+
 func shortID(id string) string {
 	id = strings.TrimSpace(id)
 	if len(id) > 8 {
@@ -551,13 +601,14 @@ func checkRateLimitsLocked(ctx context.Context, conn *sql.Conn, cfg Config, thre
 		return "thread_wake_cap", true, nil
 	}
 
-	// 2. Per-recipient cooldown (prevents rapid re-waking the same session).
+	// 2. Per-recipient cooldown (prevents rapid re-waking the same session, including wakes rerouted from its subagents).
 	recipCutoff := now.Add(-cfg.RecipientCooldown).UTC().Format(timeLayout)
 	var recentRecip int
 	if err := conn.QueryRowContext(ctx,
 		`SELECT COUNT(1) FROM wakeup_events
-		 WHERE recipient_session = ? AND status = ? AND dispatched_at > ?`,
-		recipient, StatusSent, recipCutoff,
+		 WHERE (recipient_session = ? OR recipient_session IN (SELECT session_id FROM sessions WHERE parent_conversation_id = ?))
+		   AND status = ? AND dispatched_at > ?`,
+		recipient, recipient, StatusSent, recipCutoff,
 	).Scan(&recentRecip); err != nil {
 		return "", false, err
 	}
@@ -607,13 +658,14 @@ func checkRateLimitsLocked(ctx context.Context, conn *sql.Conn, cfg Config, thre
 		return "pair_pingpong_cooldown", true, nil
 	}
 
-	// 4. Per-recipient rolling hourly budget.
+	// 4. Per-recipient rolling hourly budget (including wakes rerouted from its subagents).
 	hourCutoff := now.Add(-time.Hour).UTC().Format(timeLayout)
 	var recipHour int
 	if err := conn.QueryRowContext(ctx,
 		`SELECT COUNT(1) FROM wakeup_events
-		 WHERE recipient_session = ? AND status = ? AND dispatched_at > ?`,
-		recipient, StatusSent, hourCutoff,
+		 WHERE (recipient_session = ? OR recipient_session IN (SELECT session_id FROM sessions WHERE parent_conversation_id = ?))
+		   AND status = ? AND dispatched_at > ?`,
+		recipient, recipient, StatusSent, hourCutoff,
 	).Scan(&recipHour); err != nil {
 		return "", false, err
 	}
@@ -969,9 +1021,12 @@ func DrainPending(ctx context.Context, st *store.Store, cfg Config, runner Runne
 			continue
 		}
 
-		// Optional pre-send inspection of target conversation (skip if subagent; inject urgent notice if RUNNING;
-		// skip if LS explicitly reports conversation not_found, e.g. finished headless agy -p session,
-		// while allowing retries on transient LS 5xx/timeout blips where NotFound is false).
+		// Optional pre-send inspection of target conversation:
+		// - If subagent: immediately cache parent/root lineage in broker.db, skip if own subagent,
+		//   otherwise reroute to root parent (respecting opt-out, done status, and cooldowns).
+		// - If target is RUNNING: enqueue urgent session_injection instead of SendMessage.
+		// - If LS explicitly reports not_found (e.g. finished headless agy -p session): skip cleanly,
+		//   while allowing retries on transient LS 5xx/timeout blips where NotFound is false.
 		inspectCtx, inspectCancel := context.WithTimeout(ctx, 2*time.Second)
 		rstate := runner.InspectRecipient(inspectCtx, claimed.RecipientSession)
 		inspectCancel()
@@ -981,27 +1036,40 @@ func DrainPending(ctx context.Context, st *store.Store, cfg Config, runner Runne
 			result.Events = append(result.Events, ev)
 			continue
 		}
-		if rstate.Known {
-			if rstate.IsSubagent {
-				ev, _ := finalizeEvent(ctx, st, cfg, claimed.EventID, StatusSkipped, "recipient_is_subagent", "")
+
+		targetRecipient := claimed.RecipientSession
+		targetMessage := claimed.Message
+		targetState := rstate
+
+		if targetState.Known && (targetState.IsSubagent || resolveSubagentRootID(targetRecipient, targetState) != "") {
+			reroutedRecipient, reroutedState, skipReason, err := resolveAndValidateSubagentReroute(ctx, st, cfg, runner, claimed, targetState)
+			if err != nil {
+				return result, err
+			}
+			if skipReason != "" {
+				ev, _ := finalizeEvent(ctx, st, cfg, claimed.EventID, StatusSkipped, skipReason, "")
 				result.Skipped++
 				result.Events = append(result.Events, ev)
 				continue
 			}
-			if rstate.RunState == "RUN_STATE_RUNNING" {
-				injErrText := ""
-				if _, injErr := daemon.EnqueueInjection(ctx, st, claimed.RecipientSession, "wakeup", "urgent", claimed.Message); injErr != nil {
-					injErrText = sanitizeSingleLine(redactSecrets(injErr.Error()), 200)
-				}
-				ev, _ := finalizeEvent(ctx, st, cfg, claimed.EventID, StatusSkipped, "recipient_already_running", injErrText)
-				result.Skipped++
-				result.Events = append(result.Events, ev)
-				continue
+			targetRecipient = reroutedRecipient
+			targetMessage = formatReroutedMessage(claimed.RecipientSession, claimed.Message)
+			targetState = reroutedState
+		}
+
+		if targetState.Known && targetState.RunState == "RUN_STATE_RUNNING" {
+			injErrText := ""
+			if _, injErr := daemon.EnqueueInjection(ctx, st, targetRecipient, "wakeup", "urgent", targetMessage); injErr != nil {
+				injErrText = sanitizeSingleLine(redactSecrets(injErr.Error()), 200)
 			}
+			ev, _ := finalizeEvent(ctx, st, cfg, claimed.EventID, StatusSkipped, "recipient_already_running", injErrText)
+			result.Skipped++
+			result.Events = append(result.Events, ev)
+			continue
 		}
 
 		sendCtx, sendCancel := context.WithTimeout(ctx, cfg.SendTimeout)
-		sendErr := runner.SendMessage(sendCtx, claimed.Title, claimed.RecipientSession, claimed.Message)
+		sendErr := runner.SendMessage(sendCtx, claimed.Title, targetRecipient, targetMessage)
 		sendCancel()
 
 		if sendErr != nil {
@@ -1146,9 +1214,12 @@ func checkRateLimitsAtDispatchLocked(ctx context.Context, conn *sql.Conn, cfg Co
 	var recentRecip int
 	if err := conn.QueryRowContext(ctx,
 		`SELECT COUNT(1) FROM wakeup_events
-		 WHERE recipient_session = ? AND event_id != ?
-		   AND ((status = ? AND dispatched_at > ?) OR status = ?)`,
-		recipient, selfEventID, StatusSent, recipCutoff, StatusSending,
+		 WHERE event_id != ?
+		   AND (
+		     (recipient_session = ? AND ((status = ? AND dispatched_at > ?) OR status = ?))
+		     OR (recipient_session IN (SELECT session_id FROM sessions WHERE parent_conversation_id = ?) AND status = ? AND dispatched_at > ?)
+		   )`,
+		selfEventID, recipient, StatusSent, recipCutoff, StatusSending, recipient, StatusSent, recipCutoff,
 	).Scan(&recentRecip); err != nil {
 		return "", false, err
 	}
@@ -1201,9 +1272,12 @@ func checkRateLimitsAtDispatchLocked(ctx context.Context, conn *sql.Conn, cfg Co
 	var recipHour int
 	if err := conn.QueryRowContext(ctx,
 		`SELECT COUNT(1) FROM wakeup_events
-		 WHERE recipient_session = ? AND event_id != ?
-		   AND ((status = ? AND dispatched_at > ?) OR status = ?)`,
-		recipient, selfEventID, StatusSent, hourCutoff, StatusSending,
+		 WHERE event_id != ?
+		   AND (
+		     (recipient_session = ? AND ((status = ? AND dispatched_at > ?) OR status = ?))
+		     OR (recipient_session IN (SELECT session_id FROM sessions WHERE parent_conversation_id = ?) AND status = ? AND dispatched_at > ?)
+		   )`,
+		selfEventID, recipient, StatusSent, hourCutoff, StatusSending, recipient, StatusSent, hourCutoff,
 	).Scan(&recipHour); err != nil {
 		return "", false, err
 	}
@@ -1404,22 +1478,135 @@ func scanEvent(row interface{ Scan(...any) error }) (Event, error) {
 	return ev, err
 }
 
+func resolveAndValidateSubagentReroute(
+	ctx context.Context,
+	st *store.Store,
+	cfg Config,
+	runner Runner,
+	claimed Event,
+	initialState RecipientState,
+) (targetID string, targetState RecipientState, skipReason string, err error) {
+	curID := claimed.RecipientSession
+	curState := initialState
+	visited := map[string]bool{curID: true}
+
+	for hop := 0; hop < maxRerouteHops; hop++ {
+		nextRoot := resolveSubagentRootID(curID, curState)
+		if nextRoot == "" || visited[nextRoot] || !ValidateSessionID(nextRoot) {
+			return "", RecipientState{}, "recipient_is_subagent", nil
+		}
+		// Immediately cache lineage for both current hop and original subagent so hooks recognize it right away.
+		_ = st.SetSessionParent(curID, nextRoot)
+		if curID != claimed.RecipientSession {
+			_ = st.SetSessionParent(claimed.RecipientSession, nextRoot)
+		}
+		if nextRoot == claimed.SenderSession {
+			return "", RecipientState{}, "recipient_is_own_subagent", nil
+		}
+		visited[nextRoot] = true
+
+		inspectCtx, inspectCancel := context.WithTimeout(ctx, 2*time.Second)
+		nextState := runner.InspectRecipient(inspectCtx, nextRoot)
+		inspectCancel()
+
+		if nextState.NotFound && EnvReady() {
+			return "", RecipientState{}, "recipient_not_in_ls", nil
+		}
+		if nextState.Known && (nextState.IsSubagent || resolveSubagentRootID(nextRoot, nextState) != "") {
+			curID = nextRoot
+			curState = nextState
+			continue
+		}
+
+		// Final root target resolved: enforce opt-out, done-status, duplicate, and cooldown/budget guards on root.
+		reason, checkErr := checkRerouteTargetAllowed(ctx, st, cfg, claimed, nextRoot)
+		if checkErr != nil {
+			return "", RecipientState{}, "", checkErr
+		}
+		if reason != "" {
+			return "", RecipientState{}, reason, nil
+		}
+		return nextRoot, nextState, "", nil
+	}
+
+	return "", RecipientState{}, "recipient_is_subagent", nil
+}
+
+func checkRerouteTargetAllowed(ctx context.Context, st *store.Store, cfg Config, claimed Event, rootID string) (string, error) {
+	now := cfg.Now().UTC()
+	var skipReason string
+	err := st.WithImmediateTx(ctx, func(conn *sql.Conn) error {
+		if reason, optedOut := checkOptOutLocked(ctx, conn, rootID); optedOut {
+			skipReason = reason
+			return nil
+		}
+		var sessStatus string
+		if err := conn.QueryRowContext(ctx, `SELECT status FROM sessions WHERE session_id = ?`, rootID).Scan(&sessStatus); err == nil && strings.TrimSpace(sessStatus) == model.StatusDone {
+			skipReason = "recipient_done"
+			return nil
+		}
+		var alreadyNotified int
+		if err := conn.QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM wakeup_events
+			 WHERE thread_id = ? AND round = ? AND recipient_session = ? AND status IN (?, ?)`,
+			claimed.ThreadID, claimed.Round, rootID, StatusSending, StatusSent,
+		).Scan(&alreadyNotified); err != nil {
+			return err
+		}
+		if alreadyNotified > 0 {
+			skipReason = "root_already_notified"
+			return nil
+		}
+		if reason, capped, err := checkRateLimitsAtDispatchLocked(ctx, conn, cfg, claimed.EventID, claimed.ThreadID, claimed.SenderSession, rootID, now); err != nil {
+			return err
+		} else if capped {
+			skipReason = reason
+			return nil
+		}
+		return nil
+	})
+	return skipReason, err
+}
+
 // RunWorker polls wakeup_events cleanly at interval until ctx is cancelled (intended for Antigravity Sidecar).
+// It also runs a throttled periodic SyncSubagentParents sweep (using in-memory LS env credentials and a
+// negative cache for confirmed top-level sessions) so newly spawned subagents have parent_conversation_id
+// cached in broker.db within seconds.
 func RunWorker(ctx context.Context, st *store.Store, cfg Config, runner Runner, interval time.Duration) error {
+	cfg = cfg.normalized()
 	if interval <= 0 {
 		interval = time.Second
 	}
 	if runner == nil {
 		runner = NewAgentAPIRunner(cfg.AgentAPIBin)
 	}
-	// Initial drain on startup.
+	parentSyncer := reconcile.NewSubagentParentSyncer(cfg.ParentNegativeCacheTTL, cfg.Now)
+	runParentSync := func() {
+		if st == nil || ctx.Err() != nil {
+			return
+		}
+		lsAddr := strings.TrimSpace(os.Getenv("ANTIGRAVITY_LS_ADDRESS"))
+		csrf := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CSRF_TOKEN"))
+		if lsAddr == "" || csrf == "" {
+			return
+		}
+		parentSyncer.Sync(ctx, st, lsAddr, csrf, cfg.ParentSyncMaxSessions)
+	}
+
+	// Initial parent sync & drain on startup.
+	runParentSync()
 	_, _ = DrainPending(ctx, st, cfg, runner)
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	syncTicker := time.NewTicker(cfg.ParentSyncInterval)
+	defer syncTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-syncTicker.C:
+			runParentSync()
 		case <-ticker.C:
 			_, _ = DrainPending(ctx, st, cfg, runner)
 		}

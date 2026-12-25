@@ -55,6 +55,7 @@ type PromptPart struct {
 // ConversationMetadata contains immutable routing and parent linkage metadata.
 type ConversationMetadata struct {
 	ParentConversationID string   `json:"parentConversationId,omitempty"`
+	RootConversationID   string   `json:"rootConversationId,omitempty"`
 	Tags                 []string `json:"tags,omitempty"`
 	ProjectID            string   `json:"projectId,omitempty"`
 	EnvironmentID        string   `json:"environmentId,omitempty"`

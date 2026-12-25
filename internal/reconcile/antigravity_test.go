@@ -8,9 +8,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Jin-Doh/coord-broker/internal/agclient"
 	"github.com/Jin-Doh/coord-broker/internal/model"
 	"github.com/Jin-Doh/coord-broker/internal/store"
 )
@@ -441,4 +444,261 @@ func TestReconcileZombieAutoReap(t *testing.T) {
 	if gotRecent.Status != model.StatusDone {
 		t.Fatalf("expected recent-impl marked done, got %q", gotRecent.Status)
 	}
+}
+
+func TestReconcileMultiHopRootConversationIDAndSelfEcho(t *testing.T) {
+	// Verify agclient.ConversationMetadata decodes rootConversationId alongside parentConversationId.
+	var agConv agclient.Conversation
+	if err := json.Unmarshal([]byte(`{
+		"id": "sub-hop2",
+		"metadata": {"parentConversationId": "sub-hop1", "rootConversationId": "root-main"}
+	}`), &agConv); err != nil {
+		t.Fatalf("unmarshal agclient.Conversation: %v", err)
+	}
+	if agConv.Metadata.ParentConversationID != "sub-hop1" || agConv.Metadata.RootConversationID != "root-main" {
+		t.Fatalf("agclient metadata = %+v, want parent=sub-hop1 root=root-main", agConv.Metadata)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "multihop.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	seeds := []model.SessionRecord{
+		{SessionID: "root-main", RepoRoot: "/r", Status: model.StatusImplementing},
+		{SessionID: "sub-hop2-run", RepoRoot: "/r", Status: model.StatusImplementing},
+		{SessionID: "sub-hop2-idle", RepoRoot: "/r", Status: model.StatusAnalyzing},
+		{SessionID: "sub-root-only-idle", RepoRoot: "/r", Status: model.StatusAnalyzing},
+	}
+	for _, s := range seeds {
+		if _, err := st.UpsertSession(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req agGetConvRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad req", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.ConversationID {
+		case "root-main":
+			// Simulate LS echoing rootConversationId == own ID for a top-level conversation.
+			_ = json.NewEncoder(w).Encode(agGetConvResponse{
+				ID:       "root-main",
+				Metadata: agConvMetadata{RootConversationID: "root-main"},
+				State:    agConvState{RunState: "RUN_STATE_IDLE"},
+			})
+		case "sub-hop2-run":
+			_ = json.NewEncoder(w).Encode(agGetConvResponse{
+				ID: "sub-hop2-run",
+				Metadata: agConvMetadata{
+					ParentConversationID: "sub-hop1",
+					RootConversationID:   "root-main",
+				},
+				State: agConvState{RunState: "RUN_STATE_RUNNING"},
+			})
+		case "sub-hop2-idle":
+			_ = json.NewEncoder(w).Encode(agGetConvResponse{
+				ID: "sub-hop2-idle",
+				Metadata: agConvMetadata{
+					ParentConversationID: "sub-hop1",
+					RootConversationID:   "root-main",
+				},
+				State: agConvState{RunState: "RUN_STATE_IDLE"},
+			})
+		case "sub-root-only-idle":
+			_ = json.NewEncoder(w).Encode(agGetConvResponse{
+				ID:       "sub-root-only-idle",
+				Metadata: agConvMetadata{RootConversationID: "root-main"},
+				State:    agConvState{RunState: "RUN_STATE_IDLE"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pruned, _ := ReconcileAntigravitySessions(context.Background(), st, srv.URL, "tok-1", 20*time.Minute)
+	if pruned != 2 {
+		t.Fatalf("expected pruned=2 (sub-hop2-idle + sub-root-only-idle), got %d", pruned)
+	}
+
+	rootSess, _ := st.GetSession("root-main")
+	if rootSess.ParentConversationID != "" || rootSess.Status == model.StatusDone {
+		t.Fatalf("root-main must remain top-level active even if LS echoes rootConversationId==id, got %+v", rootSess)
+	}
+
+	hop2Run, _ := st.GetSession("sub-hop2-run")
+	if hop2Run.ParentConversationID != "root-main" || hop2Run.Status == model.StatusDone {
+		t.Fatalf("sub-hop2-run should cache root-main and remain active while running, got %+v", hop2Run)
+	}
+
+	for _, id := range []string{"sub-hop2-idle", "sub-root-only-idle"} {
+		got, _ := st.GetSession(id)
+		if got.ParentConversationID != "root-main" || got.Status != model.StatusDone {
+			t.Fatalf("%s should cache root-main and be marked done, got %+v", id, got)
+		}
+	}
+}
+
+func TestSyncSubagentParentsAndNegativeCache(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "sync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// Seed:
+	// - already-cached: has ParentConversationID -> MUST NOT be queried
+	// - already-done: status=done -> MUST NOT be queried
+	// - root-1, root-2: top-level active sessions
+	// - sub-run: 2-hop running subagent -> caches rootConversationId, stays active
+	// - sub-idle: 1-hop idle subagent -> caches parentConversationId, marked done
+	// - flaky-503: transient LS error -> must not fail caller, must not be negative-cached
+	seeds := []model.SessionRecord{
+		{SessionID: "already-cached", RepoRoot: "/r", Status: model.StatusImplementing, ParentConversationID: "root-1"},
+		{SessionID: "already-done", RepoRoot: "/r", Status: model.StatusDone},
+		{SessionID: "root-1", RepoRoot: "/r", Status: model.StatusImplementing},
+		{SessionID: "root-2", RepoRoot: "/r", Status: model.StatusAnalyzing},
+		{SessionID: "sub-run", RepoRoot: "/r", Status: model.StatusImplementing},
+		{SessionID: "sub-idle", RepoRoot: "/r", Status: model.StatusAnalyzing},
+		{SessionID: "flaky-503", RepoRoot: "/r", Status: model.StatusImplementing},
+	}
+	for _, s := range seeds {
+		if _, err := st.UpsertSession(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		mu       sync.Mutex
+		calls    = map[string]int{}
+		flakyFix atomic.Bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req agGetConvRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad req", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		calls[req.ConversationID]++
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch req.ConversationID {
+		case "root-1", "root-2":
+			_ = json.NewEncoder(w).Encode(agGetConvResponse{
+				ID:       req.ConversationID,
+				Metadata: agConvMetadata{RootConversationID: req.ConversationID},
+				State:    agConvState{RunState: "RUN_STATE_IDLE"},
+			})
+		case "sub-run":
+			_ = json.NewEncoder(w).Encode(agGetConvResponse{
+				ID: "sub-run",
+				Metadata: agConvMetadata{
+					ParentConversationID: "sub-mid",
+					RootConversationID:   "root-1",
+				},
+				State: agConvState{RunState: "RUN_STATE_RUNNING"},
+			})
+		case "sub-idle":
+			_ = json.NewEncoder(w).Encode(agGetConvResponse{
+				ID:       "sub-idle",
+				Metadata: agConvMetadata{ParentConversationID: "root-2"},
+				State:    agConvState{RunState: "RUN_STATE_IDLE"},
+			})
+		case "flaky-503":
+			if !flakyFix.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(agGetConvResponse{
+				ID:       "flaky-503",
+				Metadata: agConvMetadata{RootConversationID: "root-1"},
+				State:    agConvState{RunState: "RUN_STATE_RUNNING"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Direct SyncSubagentParents with maxSessions=2 MUST cap LS queries to at most 2 sessions.
+	updatedLimited := SyncSubagentParents(context.Background(), st, srv.URL, "tok-1", 2)
+	mu.Lock()
+	totalFirst := 0
+	for id, n := range calls {
+		totalFirst += n
+		if id == "already-cached" || id == "already-done" {
+			t.Errorf("SyncSubagentParents queried excluded session %q", id)
+		}
+	}
+	mu.Unlock()
+	if totalFirst != 2 {
+		t.Fatalf("maxSessions=2 expected exactly 2 LS queries, got %d (updated=%d)", totalFirst, updatedLimited)
+	}
+
+	// Reset call counts and test SubagentParentSyncer with negative cache TTL.
+	mu.Lock()
+	calls = map[string]int{}
+	mu.Unlock()
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	syncer := NewSubagentParentSyncer(60*time.Second, func() time.Time { return now })
+
+	// Sweep 1: caches remaining uncached subagents (sub-run, sub-idle) and negatively caches root-1, root-2.
+	syncer.Sync(context.Background(), st, srv.URL, "tok-1", 16)
+
+	subRun, _ := st.GetSession("sub-run")
+	if subRun.ParentConversationID != "root-1" || subRun.Status == model.StatusDone {
+		t.Fatalf("sub-run = %+v, want parent=root-1 active", subRun)
+	}
+	subIdle, _ := st.GetSession("sub-idle")
+	if subIdle.ParentConversationID != "root-2" || subIdle.Status != model.StatusDone {
+		t.Fatalf("sub-idle = %+v, want parent=root-2 done", subIdle)
+	}
+
+	mu.Lock()
+	r1After1 := calls["root-1"]
+	r2After1 := calls["root-2"]
+	flakyAfter1 := calls["flaky-503"]
+	mu.Unlock()
+	if r1After1 != 1 || r2After1 != 1 || flakyAfter1 != 1 {
+		t.Fatalf("sweep 1 calls: root-1=%d root-2=%d flaky-503=%d, want 1 each", r1After1, r2After1, flakyAfter1)
+	}
+
+	// Sweep 2 (10s later, within 60s TTL): root-1 and root-2 MUST NOT be re-queried!
+	// flaky-503 recovers and gets cached because transient 503 was NOT negative-cached.
+	now = now.Add(10 * time.Second)
+	flakyFix.Store(true)
+	updated2 := syncer.Sync(context.Background(), st, srv.URL, "tok-1", 16)
+	if updated2 != 1 {
+		t.Fatalf("sweep 2 expected updated=1 (flaky-503 recovered), got %d", updated2)
+	}
+	gotFlaky, _ := st.GetSession("flaky-503")
+	if gotFlaky.ParentConversationID != "root-1" {
+		t.Fatalf("flaky-503 parent = %q, want root-1", gotFlaky.ParentConversationID)
+	}
+	mu.Lock()
+	if calls["root-1"] != 1 || calls["root-2"] != 1 {
+		t.Fatalf("negative cache failed: root-1=%d root-2=%d, want 1 each", calls["root-1"], calls["root-2"])
+	}
+	mu.Unlock()
+
+	// Sweep 3 (after 60s TTL expires): root-1 and root-2 are re-queried once.
+	now = now.Add(65 * time.Second)
+	syncer.Sync(context.Background(), st, srv.URL, "tok-1", 16)
+	mu.Lock()
+	if calls["root-1"] != 2 || calls["root-2"] != 2 {
+		t.Fatalf("post-TTL sweep expected root-1=2 root-2=2, got %d and %d", calls["root-1"], calls["root-2"])
+	}
+	if calls["already-cached"] != 0 || calls["already-done"] != 0 {
+		t.Fatalf("excluded sessions queried: already-cached=%d already-done=%d", calls["already-cached"], calls["already-done"])
+	}
+	mu.Unlock()
 }

@@ -18,11 +18,13 @@ import (
 )
 
 const (
-	agTotalTimeout        = 1500 * time.Millisecond
-	agCallTimeout         = 400 * time.Millisecond
-	agNotFoundStrikeLimit = 3
-	agNotFoundMinSpacing  = 30 * time.Second
-	agFetchConcurrency    = 4
+	agTotalTimeout                 = 1500 * time.Millisecond
+	agCallTimeout                  = 400 * time.Millisecond
+	agNotFoundStrikeLimit          = 3
+	agNotFoundMinSpacing           = 30 * time.Second
+	agFetchConcurrency             = 4
+	defaultSyncSubagentMaxSessions = 16
+	defaultParentNegativeCacheTTL  = 60 * time.Second
 
 	defaultZombieReapThreshold = 2 * time.Hour
 	minZombieReapThreshold     = 30 * time.Minute
@@ -70,6 +72,29 @@ type agGetConvRequest struct {
 
 type agConvMetadata struct {
 	ParentConversationID string `json:"parentConversationId"`
+	RootConversationID   string `json:"rootConversationId"`
+}
+
+func resolveParentOrRootID(sessID string, meta agConvMetadata) string {
+	sid := strings.TrimSpace(sessID)
+	if root := strings.TrimSpace(meta.RootConversationID); root != "" && root != sid {
+		return root
+	}
+	if parent := strings.TrimSpace(meta.ParentConversationID); parent != "" && parent != sid {
+		return parent
+	}
+	return ""
+}
+
+func normalizeLSBaseURL(lsAddr string) string {
+	addr := strings.TrimSpace(lsAddr)
+	if addr == "" {
+		return ""
+	}
+	if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
+		addr = "http://" + addr
+	}
+	return strings.TrimRight(addr, "/")
 }
 
 type agConvAnnotations struct {
@@ -142,6 +167,191 @@ func fetchConversation(ctx context.Context, client *http.Client, baseURL, csrfTo
 	return &parsed, false, nil
 }
 
+// SubagentParentSyncer wraps SyncSubagentParents with an in-memory negative cache
+// for confirmed top-level sessions so periodic sweeps never hammer LS repeatedly
+// for sessions already confirmed to have no parent lineage.
+type SubagentParentSyncer struct {
+	mu          sync.Mutex
+	negativeTTL time.Duration
+	now         func() time.Time
+	confirmed   map[string]time.Time // sessionID -> negative-cache expiry
+}
+
+// NewSubagentParentSyncer constructs a syncer with the given negative-cache TTL
+// (defaults to 60s when <= 0).
+func NewSubagentParentSyncer(negativeTTL time.Duration, now func() time.Time) *SubagentParentSyncer {
+	if negativeTTL <= 0 {
+		negativeTTL = defaultParentNegativeCacheTTL
+	}
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	return &SubagentParentSyncer{
+		negativeTTL: negativeTTL,
+		now:         now,
+		confirmed:   make(map[string]time.Time),
+	}
+}
+
+// Sync runs a bounded subagent parent lookup sweep while skipping top-level sessions
+// still fresh in the in-memory negative cache.
+func (s *SubagentParentSyncer) Sync(ctx context.Context, st *store.Store, lsAddr, csrfToken string, maxSessions int) (updated int) {
+	if s == nil {
+		return SyncSubagentParents(ctx, st, lsAddr, csrfToken, maxSessions)
+	}
+	return syncSubagentParents(ctx, st, lsAddr, csrfToken, maxSessions, s)
+}
+
+func (s *SubagentParentSyncer) isConfirmedTopLevel(sessionID string, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exp, ok := s.confirmed[sessionID]
+	if !ok {
+		return false
+	}
+	if now.Before(exp) {
+		return true
+	}
+	delete(s.confirmed, sessionID)
+	return false
+}
+
+func (s *SubagentParentSyncer) recordTopLevel(sessionID string, now time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.confirmed[sessionID] = now.Add(s.negativeTTL)
+	if len(s.confirmed) > 256 {
+		for k, exp := range s.confirmed {
+			if !now.Before(exp) {
+				delete(s.confirmed, k)
+			}
+		}
+	}
+}
+
+func (s *SubagentParentSyncer) clearTopLevel(sessionID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.confirmed, sessionID)
+	s.mu.Unlock()
+}
+
+// SyncSubagentParents queries Antigravity LS GetConversation only for active non-done sessions
+// whose ParentConversationID is empty (up to maxSessions, bounded concurrency, 1.5s timeout),
+// caches rootConversationId (falling back to parentConversationId) via st.SetSessionParent,
+// and marks non-running subagents done. Transient LS errors are silently ignored.
+func SyncSubagentParents(ctx context.Context, st *store.Store, lsAddr, csrfToken string, maxSessions int) (updated int) {
+	return syncSubagentParents(ctx, st, lsAddr, csrfToken, maxSessions, nil)
+}
+
+func syncSubagentParents(ctx context.Context, st *store.Store, lsAddr, csrfToken string, maxSessions int, cache *SubagentParentSyncer) (updated int) {
+	if st == nil {
+		return 0
+	}
+	baseURL := normalizeLSBaseURL(lsAddr)
+	token := strings.TrimSpace(csrfToken)
+	if baseURL == "" || token == "" {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxSessions <= 0 {
+		maxSessions = defaultSyncSubagentMaxSessions
+	}
+
+	active, err := st.ListActiveSessions("", false)
+	if err != nil || len(active) == 0 {
+		return 0
+	}
+
+	now := time.Now().UTC()
+	if cache != nil && cache.now != nil {
+		now = cache.now().UTC()
+	}
+
+	candidates := make([]model.SessionRecord, 0, min(len(active), maxSessions))
+	for _, sess := range active {
+		if strings.TrimSpace(sess.ParentConversationID) != "" {
+			continue
+		}
+		if cache != nil && cache.isConfirmedTopLevel(sess.SessionID, now) {
+			continue
+		}
+		candidates = append(candidates, sess)
+		if len(candidates) >= maxSessions {
+			break
+		}
+	}
+	if len(candidates) == 0 {
+		return 0
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, agTotalTimeout)
+	defer cancel()
+
+	client := &http.Client{Timeout: agCallTimeout}
+	results := make([]agFetchResult, len(candidates))
+
+	workers := agFetchConcurrency
+	if len(candidates) < workers {
+		workers = len(candidates)
+	}
+	jobs := make(chan int, len(candidates))
+	for i := range candidates {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if rctx.Err() != nil {
+					return
+				}
+				conv, notFound, fetchErr := fetchConversation(rctx, client, baseURL, token, candidates[idx].SessionID)
+				results[idx] = agFetchResult{conv: conv, notFound: notFound, err: fetchErr}
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i, sess := range candidates {
+		res := results[i]
+		if res.err != nil || res.notFound || res.conv == nil {
+			continue
+		}
+		parentID := resolveParentOrRootID(sess.SessionID, res.conv.Metadata)
+		if parentID == "" {
+			if cache != nil {
+				cache.recordTopLevel(sess.SessionID, now)
+			}
+			continue
+		}
+		if cache != nil {
+			cache.clearTopLevel(sess.SessionID)
+		}
+		if err := st.SetSessionParent(sess.SessionID, parentID); err == nil {
+			updated++
+		}
+		if res.conv.State.RunState != "RUN_STATE_RUNNING" {
+			_, _ = st.MarkSessionDone(sess.SessionID)
+		}
+	}
+	return updated
+}
+
 // ReconcileAntigravitySessions syncs active broker sessions with Antigravity's ConversationService:
 // it marks finished child subagents, archived/deleted conversations, and stale idle sessions as done,
 // and enriches active sessions with their real conversation titles.
@@ -149,15 +359,10 @@ func ReconcileAntigravitySessions(ctx context.Context, st *store.Store, lsAddr, 
 	if st == nil {
 		return 0, 0
 	}
-	addr := strings.TrimSpace(lsAddr)
+	baseURL := normalizeLSBaseURL(lsAddr)
 	token := strings.TrimSpace(csrfToken)
 
-	if addr != "" && token != "" {
-		baseURL := addr
-		if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
-			baseURL = "http://" + baseURL
-		}
-		baseURL = strings.TrimRight(baseURL, "/")
+	if baseURL != "" && token != "" {
 
 		rctx, cancel := context.WithTimeout(ctx, agTotalTimeout)
 		defer cancel()
@@ -236,9 +441,13 @@ func ReconcileAntigravitySessions(ctx context.Context, st *store.Store, lsAddr, 
 				_ = st.ClearNotFoundStrike(sess.SessionID)
 				conv := res.conv
 
-				parentID := strings.TrimSpace(conv.Metadata.ParentConversationID)
+				parentID := resolveParentOrRootID(sess.SessionID, conv.Metadata)
 				if parentID != "" && parentID != sess.ParentConversationID {
 					_ = st.SetSessionParent(sess.SessionID, parentID)
+				}
+				effectiveParent := firstNonEmpty(parentID, sess.ParentConversationID)
+				if effectiveParent == sess.SessionID {
+					effectiveParent = ""
 				}
 
 				if conv.Annotations.Archived {
@@ -247,7 +456,7 @@ func ReconcileAntigravitySessions(ctx context.Context, st *store.Store, lsAddr, 
 					}
 					continue
 				}
-				if parentID != "" && conv.State.RunState != "RUN_STATE_RUNNING" {
+				if effectiveParent != "" && conv.State.RunState != "RUN_STATE_RUNNING" {
 					if _, doneErr := st.MarkSessionDone(sess.SessionID); doneErr == nil {
 						pruned++
 					}

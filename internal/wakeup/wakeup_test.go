@@ -998,3 +998,354 @@ func TestDrainSkipsDoneAndUnknownLSRecipients(t *testing.T) {
 		t.Fatalf("conv-ok state = %+v, want Known=true NotFound=false RUN_STATE_IDLE", stOK)
 	}
 }
+
+func TestInspectRecipientParsesParentAndRootConversationID(t *testing.T) {
+	lsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ConversationID string `json:"conversationId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.ConversationID {
+		case "sub-2hop":
+			_, _ = w.Write([]byte(`{"metadata":{"parentConversationId":"sub-1hop","rootConversationId":"root-main"},"state":{"runState":"RUN_STATE_RUNNING"}}`))
+		case "sub-1hop":
+			_, _ = w.Write([]byte(`{"metadata":{"parentConversationId":"root-main"},"state":{"runState":"RUN_STATE_IDLE"}}`))
+		case "root-main":
+			// Root conversation echoing its own ID as rootConversationId MUST NOT be treated as a subagent.
+			_, _ = w.Write([]byte(`{"metadata":{"rootConversationId":"root-main"},"state":{"runState":"RUN_STATE_IDLE"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer lsSrv.Close()
+
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", lsSrv.URL)
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-test-token")
+	apiRunner := NewAgentAPIRunner("agentapi")
+	ctx := context.Background()
+
+	s2 := apiRunner.InspectRecipient(ctx, "sub-2hop")
+	if !s2.Known || !s2.IsSubagent || s2.ParentConversationID != "sub-1hop" || s2.RootConversationID != "root-main" || s2.RunState != "RUN_STATE_RUNNING" {
+		t.Fatalf("sub-2hop state = %+v, want IsSubagent=true parent=sub-1hop root=root-main RUNNING", s2)
+	}
+	s1 := apiRunner.InspectRecipient(ctx, "sub-1hop")
+	if !s1.Known || !s1.IsSubagent || s1.ParentConversationID != "root-main" || s1.RootConversationID != "" {
+		t.Fatalf("sub-1hop state = %+v, want IsSubagent=true parent=root-main root=''", s1)
+	}
+	sr := apiRunner.InspectRecipient(ctx, "root-main")
+	if !sr.Known || sr.IsSubagent || sr.ParentConversationID != "" || sr.RootConversationID != "" {
+		t.Fatalf("root-main state = %+v, want IsSubagent=false with empty parent/root", sr)
+	}
+}
+
+func TestSubagentWakeupReroutingAndSelfSubagentSkip(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	cfg := Config{
+		RecipientCooldown: 60 * time.Second,
+		PairCooldown:      45 * time.Second,
+		MaxPerThread:      3,
+		MaxPerHour:        12,
+		GlobalCap15m:      20,
+		Now:               func() time.Time { return now },
+	}
+
+	// Register sessions in broker.db so we can verify SetSessionParent caching.
+	for _, id := range []string{
+		"sess-sender", "root-idle", "root-running", "root-opted-out", "root-done",
+		"sub-2hop-idle-root", "sub-1hop-running-root", "sub-own", "sub-chain-2", "sub-chain-1",
+		"sub-of-muted-root", "sub-of-done-root", "sub-sibling-2",
+	} {
+		status := model.StatusImplementing
+		if id == "root-done" {
+			status = model.StatusDone
+		}
+		if _, err := st.UpsertSession(model.SessionRecord{SessionID: id, RepoRoot: "/repo", Status: status}); err != nil {
+			t.Fatalf("upsert %s: %v", id, err)
+		}
+	}
+	if _, err := SetOptOut(ctx, st, "root-opted-out", false, "muted root"); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeRunner{
+		states: map[string]RecipientState{
+			"sub-2hop-idle-root": {
+				Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE",
+				ParentConversationID: "sub-mid-ignored", RootConversationID: "root-idle",
+			},
+			"root-idle": {Known: true, RunState: "RUN_STATE_IDLE"},
+
+			"sub-1hop-running-root": {
+				Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE",
+				ParentConversationID: "root-running",
+			},
+			"root-running": {Known: true, RunState: "RUN_STATE_RUNNING"},
+
+			"sub-own": {
+				Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE",
+				ParentConversationID: "sub-own-mid", RootConversationID: "sess-sender",
+			},
+
+			// Legacy 2-hop chain where LS only returns parentConversationId (no rootConversationId).
+			"sub-chain-2": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", ParentConversationID: "sub-chain-1"},
+			"sub-chain-1": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", ParentConversationID: "root-running"},
+
+			"sub-of-muted-root": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "root-opted-out"},
+			"root-opted-out":    {Known: true, RunState: "RUN_STATE_IDLE"},
+
+			"sub-of-done-root": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "root-done"},
+			"root-done":        {Known: true, RunState: "RUN_STATE_IDLE"},
+
+			"sub-sibling-2": {Known: true, IsSubagent: true, RunState: "RUN_STATE_IDLE", RootConversationID: "root-idle"},
+		},
+	}
+
+	// 1. 2-hop subagent with IDLE root -> caches root-idle in DB and sends message to root-idle with reroute prefix.
+	evIdle, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-reroute-idle", Round: 1, RepoRoot: "/repo",
+		SenderSession: "sess-sender", RecipientSession: "sub-2hop-idle-root",
+		Intent: "commit_conflict", ThreadStatus: model.ThreadOpen,
+	})
+	if err != nil || evIdle.Status != StatusPending {
+		t.Fatalf("enqueue idle reroute = (%+v, %v)", evIdle, err)
+	}
+	dr1, err := DrainPending(ctx, st, cfg, runner)
+	if err != nil || dr1.Sent != 1 || runner.count() != 1 {
+		t.Fatalf("drain idle reroute = (%+v, %v, sent=%d), want 1 sent", dr1, err, runner.count())
+	}
+	if runner.sent[0].Recipient != "root-idle" {
+		t.Fatalf("rerouted recipient = %q, want root-idle", runner.sent[0].Recipient)
+	}
+	if !strings.Contains(runner.sent[0].Message, shortID("sub-2hop-idle-root")) || !strings.Contains(runner.sent[0].Message, "rerouted from subagent") {
+		t.Fatalf("rerouted message missing subagent notice: %q", runner.sent[0].Message)
+	}
+	subIdleSess, _ := st.GetSession("sub-2hop-idle-root")
+	if subIdleSess.ParentConversationID != "root-idle" {
+		t.Fatalf("sub-2hop-idle-root cached parent = %q, want root-idle", subIdleSess.ParentConversationID)
+	}
+
+	// 1b. Cooldown protection: waking another subagent of root-idle (or root-idle directly) within 60s MUST hit recipient_cooldown!
+	now = now.Add(10 * time.Second)
+	evSiblingCD, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-reroute-cd", Round: 1, RepoRoot: "/repo",
+		SenderSession: "sess-other", RecipientSession: "sub-sibling-2",
+		Intent: "commit_conflict", ThreadStatus: model.ThreadOpen,
+	})
+	if err != nil || evSiblingCD.Status != StatusPending {
+		t.Fatalf("enqueue sibling cd = (%+v, %v)", evSiblingCD, err)
+	}
+	drCD, err := DrainPending(ctx, st, cfg, runner)
+	if err != nil || drCD.Sent != 0 || drCD.Skipped != 1 {
+		t.Fatalf("sibling cooldown drain = (%+v, %v), want 0 sent / 1 skipped", drCD, err)
+	}
+	gotCD, _ := GetEvent(ctx, st, evSiblingCD.EventID)
+	if gotCD.SkipReason != "recipient_cooldown" {
+		t.Fatalf("sibling cooldown skip_reason = %q, want recipient_cooldown", gotCD.SkipReason)
+	}
+
+	// 2. Subagent with RUNNING root -> caches root-running and enqueues urgent injection to root-running (no SendMessage).
+	evRun, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-reroute-run", Round: 1, RepoRoot: "/repo",
+		SenderSession: "sess-sender", RecipientSession: "sub-1hop-running-root",
+		Intent: "commit_conflict", ThreadStatus: model.ThreadOpen,
+	})
+	if err != nil || evRun.Status != StatusPending {
+		t.Fatalf("enqueue run reroute = (%+v, %v)", evRun, err)
+	}
+	dr2, err := DrainPending(ctx, st, cfg, runner)
+	if err != nil || dr2.Sent != 0 || dr2.Skipped != 1 || runner.count() != 1 {
+		t.Fatalf("drain run reroute = (%+v, %v, sent=%d), want 0 sent / 1 skipped", dr2, err, runner.count())
+	}
+	gotRunEv, _ := GetEvent(ctx, st, evRun.EventID)
+	if gotRunEv.SkipReason != "recipient_already_running" {
+		t.Fatalf("running root reroute skip_reason = %q, want recipient_already_running", gotRunEv.SkipReason)
+	}
+	subRunSess, _ := st.GetSession("sub-1hop-running-root")
+	if subRunSess.ParentConversationID != "root-running" {
+		t.Fatalf("sub-1hop-running-root cached parent = %q, want root-running", subRunSess.ParentConversationID)
+	}
+	injs, err := daemon.PopPendingInjections(ctx, st, "root-running", true)
+	if err != nil || len(injs) != 1 || injs[0].Priority != "urgent" || !strings.Contains(injs[0].Body, shortID("sub-1hop-running-root")) {
+		t.Fatalf("expected urgent rerouted injection on root-running, got %+v err=%v", injs, err)
+	}
+
+	// 3. Multi-hop walk (sub-chain-2 -> sub-chain-1 -> root-running) caches root-running on both hops & injects to root-running.
+	evChain, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-reroute-chain", Round: 1, RepoRoot: "/repo",
+		SenderSession: "sess-sender", RecipientSession: "sub-chain-2",
+		Intent: "chain", ThreadStatus: model.ThreadOpen,
+	})
+	if err != nil || evChain.Status != StatusPending {
+		t.Fatalf("enqueue chain = (%+v, %v)", evChain, err)
+	}
+	drChain, err := DrainPending(ctx, st, cfg, runner)
+	if err != nil || drChain.Skipped != 1 {
+		t.Fatalf("drain chain = (%+v, %v)", drChain, err)
+	}
+	c2, _ := st.GetSession("sub-chain-2")
+	c1, _ := st.GetSession("sub-chain-1")
+	if c2.ParentConversationID != "root-running" || c1.ParentConversationID != "root-running" {
+		t.Fatalf("multi-hop chain parent cache: c2=%q c1=%q, want both root-running", c2.ParentConversationID, c1.ParentConversationID)
+	}
+	injsChain, _ := daemon.PopPendingInjections(ctx, st, "root-running", true)
+	if len(injsChain) != 1 || !strings.Contains(injsChain[0].Body, shortID("sub-chain-2")) {
+		t.Fatalf("expected urgent rerouted injection from sub-chain-2, got %+v", injsChain)
+	}
+
+	// 4. Self-subagent (rootID == SenderSession) -> caches parent in DB and skips with recipient_is_own_subagent.
+	evOwn, err := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-own-sub", Round: 1, RepoRoot: "/repo",
+		SenderSession: "sess-sender", RecipientSession: "sub-own",
+		Intent: "self_conflict", ThreadStatus: model.ThreadOpen,
+	})
+	if err != nil || evOwn.Status != StatusPending {
+		t.Fatalf("enqueue own sub = (%+v, %v)", evOwn, err)
+	}
+	drOwn, err := DrainPending(ctx, st, cfg, runner)
+	if err != nil || drOwn.Sent != 0 || drOwn.Skipped != 1 || runner.count() != 1 {
+		t.Fatalf("drain own sub = (%+v, %v, sent=%d), want 0 sent / 1 skipped", drOwn, err, runner.count())
+	}
+	gotOwn, _ := GetEvent(ctx, st, evOwn.EventID)
+	if gotOwn.Status != StatusSkipped || gotOwn.SkipReason != "recipient_is_own_subagent" {
+		t.Fatalf("own sub event = %+v, want skipped/recipient_is_own_subagent", gotOwn)
+	}
+	ownSess, _ := st.GetSession("sub-own")
+	if ownSess.ParentConversationID != "sess-sender" {
+		t.Fatalf("sub-own cached parent = %q, want sess-sender", ownSess.ParentConversationID)
+	}
+
+	// 5. Reroute MUST respect opt-out and done status on root parent.
+	evMuted, _ := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-root-muted", Round: 1, RepoRoot: "/repo",
+		SenderSession: "sess-sender", RecipientSession: "sub-of-muted-root",
+		Intent: "muted", ThreadStatus: model.ThreadOpen,
+	})
+	evDoneRoot, _ := EnqueueForCoordResult(ctx, st, cfg, EnqueueRequest{
+		ThreadID: "thr-root-done", Round: 1, RepoRoot: "/repo",
+		SenderSession: "sess-sender", RecipientSession: "sub-of-done-root",
+		Intent: "done", ThreadStatus: model.ThreadOpen,
+	})
+	drGuards, err := DrainPending(ctx, st, cfg, runner)
+	if err != nil || drGuards.Sent != 0 || drGuards.Skipped != 2 || runner.count() != 1 {
+		t.Fatalf("guard drain = (%+v, %v, sent=%d), want 0 sent / 2 skipped", drGuards, err, runner.count())
+	}
+	gotMuted, _ := GetEvent(ctx, st, evMuted.EventID)
+	if gotMuted.SkipReason != "recipient_opted_out" {
+		t.Fatalf("muted root skip_reason = %q, want recipient_opted_out", gotMuted.SkipReason)
+	}
+	gotDoneRoot, _ := GetEvent(ctx, st, evDoneRoot.EventID)
+	if gotDoneRoot.SkipReason != "recipient_done" {
+		t.Fatalf("done root skip_reason = %q, want recipient_done", gotDoneRoot.SkipReason)
+	}
+}
+
+func TestRunWorkerPeriodicSubagentSyncAndNegativeCacheEfficiency(t *testing.T) {
+	st := openTestStore(t)
+
+	// Seed one confirmed top-level root session before RunWorker starts.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "worker-root-1",
+		RepoRoot:  "/repo",
+		Status:    model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu      sync.Mutex
+		lsCalls = map[string]int{}
+	)
+	lsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ConversationID string `json:"conversationId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		lsCalls[req.ConversationID]++
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch req.ConversationID {
+		case "worker-root-1":
+			_, _ = w.Write([]byte(`{"id":"worker-root-1","metadata":{"rootConversationId":"worker-root-1"},"state":{"runState":"RUN_STATE_RUNNING"}}`))
+		case "worker-new-sub":
+			_, _ = w.Write([]byte(`{"id":"worker-new-sub","metadata":{"parentConversationId":"worker-mid","rootConversationId":"worker-root-1"},"state":{"runState":"RUN_STATE_RUNNING"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer lsSrv.Close()
+
+	t.Setenv("ANTIGRAVITY_LS_ADDRESS", lsSrv.URL)
+	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", "csrf-worker-test")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		ParentSyncInterval:     25 * time.Millisecond,
+		ParentNegativeCacheTTL: 60 * time.Second,
+		ParentSyncMaxSessions:  16,
+	}
+	runner := &fakeRunner{}
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- RunWorker(ctx, st, cfg, runner, 25*time.Millisecond)
+	}()
+
+	// Wait for initial sweep to confirm worker-root-1.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := lsCalls["worker-root-1"]
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Now spawn a new subagent mid-run and wait for periodic sweep to cache its rootConversationId.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID: "worker-new-sub",
+		RepoRoot:  "/repo",
+		Status:    model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cached := false
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sess, err := st.GetSession("worker-new-sub"); err == nil && sess.ParentConversationID == "worker-root-1" {
+			cached = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !cached {
+		t.Fatalf("RunWorker periodic sweep failed to cache worker-new-sub parent_conversation_id")
+	}
+
+	// Let several more sync ticks elapse to verify negative cache prevents hammering LS for worker-root-1.
+	time.Sleep(120 * time.Millisecond)
+	cancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("RunWorker returned error: %v", err)
+	}
+
+	mu.Lock()
+	rootCalls := lsCalls["worker-root-1"]
+	subCalls := lsCalls["worker-new-sub"]
+	mu.Unlock()
+	if rootCalls != 1 {
+		t.Fatalf("negative cache violated in RunWorker: worker-root-1 queried %d times within 60s TTL, want 1", rootCalls)
+	}
+	if subCalls != 1 {
+		t.Fatalf("worker-new-sub should only be queried once (cached in DB thereafter), got %d", subCalls)
+	}
+}
