@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,10 +58,10 @@ var (
 	gitDashCRe    = regexp.MustCompile(`-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))`)
 	cdCmdRe       = regexp.MustCompile(`^cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))$`)
 	gitAddRe      = regexp.MustCompile(`\bgit\b((?:\s+-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|\s+-[^\s]+)*)\s+(?:add|stage)\b(.*)$`)
-	gitCommitRe    = regexp.MustCompile(`\bgit\b((?:\s+-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|\s+-[^\s]+)*)\s+commit\b(.*)$`)
-	gitPushRe      = regexp.MustCompile(`\bgit\b((?:\s+-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|\s+-[^\s]+)*)\s+push\b`)
-	mrCreateRe     = regexp.MustCompile(`\b(?:glab\s+mr\s+create|gh\s+pr\s+create)\b`)
-	commitAllFlag  = regexp.MustCompile(`(?:^|\s)(?:--all|-[a-zA-Z]*a[a-zA-Z]*)(?:\s|$)`)
+	gitCommitRe   = regexp.MustCompile(`\bgit\b((?:\s+-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|\s+-[^\s]+)*)\s+commit\b(.*)$`)
+	gitPushRe     = regexp.MustCompile(`\bgit\b((?:\s+-[cC]\s+(?:"[^"]+"|'[^']+'|\S+)|\s+-[^\s]+)*)\s+push\b`)
+	mrCreateRe    = regexp.MustCompile(`\b(?:glab\s+mr\s+create|gh\s+pr\s+create)\b`)
+	commitAllFlag = regexp.MustCompile(`(?:^|\s)(?:--all|-[a-zA-Z]*a[a-zA-Z]*)(?:\s|$)`)
 
 	tier0ExactPaths = []string{
 		"AGENTS.md",
@@ -1102,12 +1103,32 @@ func walkStmtForGate(stmt *syntax.Stmt, st *shellEvalState, callerSessionID, roo
 			}
 		} else if isSQLiteCLI(base) {
 			envDB := resolveBrokerDBEnv(st)
-			rawArgs := make([]string, 0, len(call.Args))
+			rawAll := make([]string, 0, len(call.Args))
 			for _, w := range call.Args {
-				rawArgs = append(rawArgs, evalShellWordLiteral(w))
+				rawAll = append(rawAll, evalShellWordLiteral(w))
 			}
+			rawArgs := rawAll[len(rawAll)-len(wrap.args):]
 			argsTargetingDB := sqliteArgsTargetBrokerDB(wrap.args, rawArgs, st, envDB)
 			for _, redir := range stmt.Redirs {
+				if redir == nil {
+					continue
+				}
+				if redir.Op == syntax.RdrIn || redir.Op == syntax.RdrInOut {
+					if argsTargetingDB {
+						inTarget := ""
+						inUnres := true
+						if redir.Word != nil {
+							inTarget, inUnres = evalWordWithVars(redir.Word, st)
+						}
+						if inUnres || strings.TrimSpace(inTarget) != "/dev/null" {
+							found.IsOperatorOnlyCLI = true
+							found.Action = base + " stdin redirect write coord-broker database"
+							found.TargetDir = wrap.cwd
+							return
+						}
+					}
+					continue
+				}
 				var body string
 				switch redir.Op {
 				case syntax.Hdoc, syntax.DashHdoc:
@@ -1463,7 +1484,7 @@ func walkCallForGate(node *syntax.CallExpr, st *shellEvalState, callerSessionID,
 	}
 
 	// Block direct writes/mutations to broker.db or COORD_BROKER_DB via sqlite3 or file tools.
-	if dbAction, blocked := checkBrokerDBWriteCommand(base, exeArgs, rawArgs, st); blocked {
+	if dbAction, blocked := checkBrokerDBWriteCommand(base, exeArgs, rawArgs, exeArgsUnres, st); blocked {
 		found.IsOperatorOnlyCLI = true
 		found.Action = dbAction
 		found.TargetDir = wrap.cwd
@@ -1565,12 +1586,15 @@ func isBrokerDBPathString(s, envDB string) bool {
 	if trimmed == "" {
 		return false
 	}
-	// Strip SQLite URI prefix and query string if present.
+	// Strip SQLite URI prefix, query string, and fragment if present.
 	cleaned := trimmed
 	if strings.HasPrefix(strings.ToLower(cleaned), "file:") {
 		cleaned = cleaned[5:]
 		if q := strings.IndexByte(cleaned, '?'); q >= 0 {
 			cleaned = cleaned[:q]
+		}
+		if f := strings.IndexByte(cleaned, '#'); f >= 0 {
+			cleaned = cleaned[:f]
 		}
 	}
 	lower := strings.ToLower(filepath.ToSlash(cleaned))
@@ -1642,6 +1666,7 @@ func textReferencesBrokerDB(s, envDB string) bool {
 var (
 	sqliteDangerousSQLRe          = regexp.MustCompile(`(?i)\b(attach|detach|analyze|insert|update|delete|drop|alter|replace|create|vacuum|reindex|pragma|load_extension)\b`)
 	sqliteDangerousSQLNonPragmaRe = regexp.MustCompile(`(?i)\b(attach|detach|analyze|insert|update|delete|drop|alter|replace|create|vacuum|reindex|load_extension)\b`)
+	sqliteDangerousFuncRe         = regexp.MustCompile(`(?is)\b(?:writefile|edit)(?:\s|/\*.*?\*/)*\(`)
 	sqliteSafeReadOnlyPragmaRe    = regexp.MustCompile(
 		`(?is)^(?:\s*(?:--[^\n]*\n|/\*.*?\*/))*\s*pragma\s+(?:main\s*\.\s*)?` +
 			`(?:(?:table_info|table_xinfo|index_list|index_info|foreign_key_list)\s*\(\s*(?:'[a-zA-Z_][a-zA-Z0-9_]*'|"[a-zA-Z_][a-zA-Z0-9_]*"|` + "`" + `[a-zA-Z_][a-zA-Z0-9_]*` + "`" + `|\[[a-zA-Z_][a-zA-Z0-9_]*\]|[a-zA-Z_][a-zA-Z0-9_]*)\s*\)|database_list(?:\s*\(\s*\))?|user_version)\s*;?\s*$`,
@@ -1671,17 +1696,28 @@ var (
 		".explain":    true,
 	}
 
+	// Single-value sqlite3 CLI flags (normalized to single leading '-').
 	sqliteFlagsWithValue = map[string]bool{
-		"-mode":      true,
-		"--mode":     true,
-		"-separator": true,
-		"-newline":   true,
-		"-nullvalue": true,
-		"-vfs":       true,
-		"-nonce":     true,
+		"-separator":   true,
+		"-newline":     true,
+		"-nullvalue":   true,
+		"-vfs":         true,
+		"-nonce":       true,
+		"-escape":      true,
+		"-screenwidth": true,
+		"-alg":         true,
+		"-key":         true,
+		"-hexkey":      true,
+		"-textkey":     true,
+		"-maxdepth":    true,
+		"-maxrows":     true,
+		"-maxsize":     true,
+	}
+
+	// Two-value sqlite3 CLI flags (e.g., `-lookaside SIZE N`, `-pagecache SIZE N`).
+	sqliteFlagsWithTwoValues = map[string]bool{
 		"-lookaside": true,
-		"-maxsize":   true,
-		"-pagesize":  true,
+		"-pagecache": true,
 	}
 )
 
@@ -1699,7 +1735,7 @@ func sqliteHasDangerousSQLOrDotCmd(s string) bool {
 	if t == "" {
 		return false
 	}
-	if sqliteHasUnsafeDotCmd(t) {
+	if sqliteHasUnsafeDotCmd(t) || sqliteDangerousFuncRe.MatchString(t) {
 		return true
 	}
 	return sqliteDangerousSQLRe.MatchString(t)
@@ -1710,10 +1746,47 @@ func sqliteHasDangerousSQLOrDotCmdNonPragma(s string) bool {
 	if t == "" {
 		return false
 	}
-	if sqliteHasUnsafeDotCmd(t) {
+	if sqliteHasUnsafeDotCmd(t) || sqliteDangerousFuncRe.MatchString(t) {
 		return true
 	}
 	return sqliteDangerousSQLNonPragmaRe.MatchString(t)
+}
+
+// isStrictReadOnlySQLiteURI parses a SQLite `file:` URI using net/url and verifies that:
+// 1. It is a valid `file:` URI with a parseable query string,
+// 2. At least one `mode` query parameter is present and the LAST `mode` value equals `ro`,
+// 3. No `mode=rw` or `mode=rwc` (or any non-`ro` mode) appears anywhere in the query string.
+func isStrictReadOnlySQLiteURI(rawURI string) bool {
+	trimmed := strings.TrimSpace(rawURI)
+	if len(trimmed) < 5 || !strings.EqualFold(trimmed[:5], "file:") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "file") || u.RawQuery == "" {
+		return false
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return false
+	}
+	var modeVals []string
+	for k, vals := range q {
+		if strings.EqualFold(k, "mode") {
+			if k != "mode" {
+				return false
+			}
+			modeVals = vals
+		}
+	}
+	if len(modeVals) == 0 {
+		return false
+	}
+	for _, v := range modeVals {
+		if strings.EqualFold(v, "rw") || strings.EqualFold(v, "rwc") || v != "ro" {
+			return false
+		}
+	}
+	return modeVals[len(modeVals)-1] == "ro"
 }
 
 // isSafeReadOnlySQLitePragma returns true ONLY for strictly read-only metadata PRAGMA queries
@@ -1755,7 +1828,7 @@ func sqliteArgsTargetBrokerDB(args, rawArgs []string, st *shellEvalState, envDB 
 	return false
 }
 
-func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEvalState) (string, bool) {
+func checkBrokerDBWriteCommand(base string, args, rawArgs []string, argsUnres []bool, st *shellEvalState) (string, bool) {
 	if len(args) == 0 {
 		return "", false
 	}
@@ -1765,13 +1838,20 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 		}
 		return args[i]
 	}
+	unresAt := func(i int) bool {
+		if i >= 0 && i < len(argsUnres) {
+			return argsUnres[i]
+		}
+		return false
+	}
 
 	switch base {
 	case "sqlite3", "sqlite", "sqlcipher":
 		envDB := resolveBrokerDBEnv(st)
 		type sqliteQueryArg struct {
-			val string
-			raw string
+			val   string
+			raw   string
+			unres bool
 		}
 		targetsDB := false
 		readOnlyFlag := false
@@ -1786,19 +1866,24 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 		for i := 0; i < len(args); i++ {
 			a := args[i]
 			raw := rawAt(i)
+			unres := unresAt(i)
 			al := strings.ToLower(strings.TrimSpace(a))
 			if !afterDD && a == "--" {
 				afterDD = true
 				continue
 			}
 			if !afterDD && strings.HasPrefix(a, "-") {
-				if al == "-readonly" || al == "--readonly" {
+				normFlag := al
+				if strings.HasPrefix(normFlag, "--") {
+					normFlag = normFlag[1:]
+				}
+				if normFlag == "-readonly" {
 					if !seenDBArg {
 						readOnlyFlag = true
 					}
 					continue
 				}
-				if al == "-init" || al == "--init" || al == "-cmd" || al == "--cmd" || al == "-output" || al == "--output" {
+				if normFlag == "-init" || normFlag == "-cmd" || normFlag == "-output" {
 					hasUnsafeFlag = true
 					if i+1 < len(args) {
 						nextRaw := rawAt(i + 1)
@@ -1812,17 +1897,22 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 					}
 					continue
 				}
-				if strings.HasPrefix(al, "-init=") || strings.HasPrefix(al, "--init=") ||
-					strings.HasPrefix(al, "-cmd=") || strings.HasPrefix(al, "--cmd=") ||
-					strings.HasPrefix(al, "-output=") || strings.HasPrefix(al, "--output=") ||
-					al == "-a" || al == "-append" || al == "--append" || al == "-deserialize" {
+				if strings.HasPrefix(normFlag, "-init=") ||
+					strings.HasPrefix(normFlag, "-cmd=") ||
+					strings.HasPrefix(normFlag, "-output=") ||
+					normFlag == "-a" || normFlag == "-append" || normFlag == "-deserialize" ||
+					normFlag == "-interactive" || normFlag == "-unsafe-testing" || normFlag == "-zip" {
 					hasUnsafeFlag = true
 					if textReferencesBrokerDB(raw, envDB) || textReferencesBrokerDB(a, envDB) {
 						targetsDB = true
 					}
 					continue
 				}
-				if sqliteFlagsWithValue[al] && i+1 < len(args) {
+				if sqliteFlagsWithTwoValues[normFlag] {
+					i += 2
+					continue
+				}
+				if sqliteFlagsWithValue[normFlag] && i+1 < len(args) {
 					i++
 					continue
 				}
@@ -1833,7 +1923,7 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 			refDB := textReferencesBrokerDB(raw, envDB) || textReferencesBrokerDB(a, envDB)
 			if directDB || refDB {
 				targetsDB = true
-				if !directDB || !strings.Contains(al, "mode=ro") {
+				if !directDB || unres || !isStrictReadOnlySQLiteURI(a) {
 					allDBURIsReadOnly = false
 				}
 			}
@@ -1844,11 +1934,15 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 				}
 				continue
 			}
-			queryArgs = append(queryArgs, sqliteQueryArg{val: a, raw: raw})
+			queryArgs = append(queryArgs, sqliteQueryArg{val: a, raw: raw, unres: unres})
 		}
 		if targetsDB {
 			readOnlyMode := readOnlyFlag || allDBURIsReadOnly
 			for _, qa := range queryArgs {
+				if qa.unres {
+					allQueryArgsReadOnly = false
+					continue
+				}
 				if readOnlyMode && !hasUnsafeFlag && isSafeReadOnlySQLitePragma(qa.val) && !sqliteHasDangerousSQLOrDotCmdNonPragma(qa.raw) {
 					hasExplicitReadOnlyQuery = true
 					continue
@@ -1862,13 +1956,11 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 					allQueryArgsReadOnly = false
 				}
 			}
-			if hasUnsafeFlag || hasDangerousArg {
+			// Always require explicit safe read-only query args even when -readonly or mode=ro is set,
+			// blocking bare interactive/stdin invocations (`cat evil.sql | sqlite3 -readonly broker.db`,
+			// `sqlite3 -readonly broker.db < evil.sql`, or unresolved `$(...)` query args).
+			if hasUnsafeFlag || hasDangerousArg || !hasExplicitReadOnlyQuery || !allQueryArgsReadOnly {
 				return base + " write coord-broker database", true
-			}
-			if !readOnlyMode {
-				if !hasExplicitReadOnlyQuery || !allQueryArgsReadOnly {
-					return base + " write coord-broker database", true
-				}
 			}
 		}
 		return "", false
@@ -2619,9 +2711,9 @@ func extractGateShellScript(args []string) (string, bool) {
 }
 
 type gitDirSpec struct {
-	dir    string
-	unres  bool
-	isSet  bool
+	dir   string
+	unres bool
+	isSet bool
 }
 
 type parsedGitCommand struct {
@@ -2884,6 +2976,10 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 	if !ok {
 		return EditGuardResult{Allowed: true, Note: "target outside git worktree"}, nil
 	}
+	return checkEditGuardResolved(ctx, st, repoRoot, wtPath, relPath, explicitSessionID)
+}
+
+func checkEditGuardResolved(ctx context.Context, st *store.Store, repoRoot, wtPath, relPath, explicitSessionID string) (EditGuardResult, error) {
 
 	if policyBlocked := checkPolicyPathsForRepo(repoRoot, []string{relPath}); len(policyBlocked) > 0 {
 		return EditGuardResult{

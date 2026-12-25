@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Jin-Doh/coord-broker/internal/model"
+	"github.com/Jin-Doh/coord-broker/internal/traceknot"
 )
 
 func writeStopTranscript(t *testing.T, content string) string {
@@ -182,6 +183,48 @@ func TestStopGuardGenuineFalseWaitsAndSecurityInvariantsStillBlocked(t *testing.
 			name: "V8 invariant: trailing question mark alone with active wait must NOT bypass",
 			text: "파이프라인 완료될 때까지 기다리겠습니다. 다른 작업이 있나요?",
 		},
+		// Rel P1-2: numbered/arrow lines WITH future-tense agent wait commitment MUST NOT be skipped
+		{
+			name: "Rel P1-2: numbered CI line with 완료 후 머지하겠습니다 must NOT skip",
+			text: "1. **CI**: 파이프라인 완료 후 머지하겠습니다.",
+		},
+		{
+			name: "Rel P1-2: numbered Deploy line with will check in 5 minutes must NOT skip",
+			text: "1. **Deploy**: I will check the CI pipeline again in 5 minutes.",
+		},
+		{
+			name: "Rel P1-2: arrow line with 완료 후 확인할 예정입니다 must NOT skip",
+			text: "CI 실행 중 → 완료 후 확인할 예정입니다.",
+		},
+		{
+			name: "Rel P1-2: numbered deploy line with 완료되면 바로 진행합니다 must NOT skip",
+			text: "1. **배포**: 배포 완료되면 바로 진행합니다.",
+		},
+		{
+			name: "Rel P1-2: ascii arrow line with will resume after pipeline must NOT skip",
+			text: "build -> will resume after pipeline finishes.",
+		},
+		// Rel P1-2: expanded activeSystemWaitSubjectRe subjects + polite closings MUST NOT bypass
+		{
+			name: "Rel P1-2: 형제 세션 wait + 말씀해 주세요 must NOT bypass",
+			text: "형제 세션 완료될 때까지 기다리겠습니다. 필요하시면 말씀해 주세요.",
+		},
+		{
+			name: "Rel P1-2: 테스트 wait + 필요하시면 알려 주세요 must NOT bypass",
+			text: "테스트 실행 중입니다. 완료되면 확인하겠습니다. 필요하시면 알려 주세요.",
+		},
+		{
+			name: "Rel P1-2: 워커 wait + 피드백 주세요 must NOT bypass",
+			text: "워커 작업이 진행 중입니다. 완료 후 재개하겠습니다. 피드백 주세요.",
+		},
+		{
+			name: "Rel P1-2: MR 잡 wait + feel free to must NOT bypass",
+			text: "MR 잡 완료될 때까지 대기합니다. Feel free to let me know if you need anything else.",
+		},
+		{
+			name: "Rel P1-2: 타이머 알림 wait + 말씀해 주세요 must NOT bypass",
+			text: "타이머 알림을 기다리고 있습니다. 궁금한 점이 있으면 말씀해 주세요.",
+		},
 	}
 
 	for _, tc := range blockCases {
@@ -201,6 +244,101 @@ func TestStopGuardGenuineFalseWaitsAndSecurityInvariantsStillBlocked(t *testing.
 				t.Fatalf("expected continue block for %q, got %s (err=%v)", tc.text, string(out), err)
 			}
 		})
+	}
+}
+
+func TestGoalStopGateRejectsSoftPoliteClosingsRelP11(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repoDir, repoRoot, wtPath := initFrictionTestRepo(t, map[string]string{
+		"main.go": "package main\nfunc main() {}\n",
+	})
+
+	sessID := "sess-goal-polite-p11"
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    sessID,
+		RepoRoot:     repoRoot,
+		WorktreePath: wtPath,
+		Branch:       "main",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := traceknot.LockGoal(ctx, st, traceknot.GoalContract{
+		GoalID:       "goal-p11-1",
+		SessionID:    sessID,
+		RepoRoot:     repoRoot,
+		WorktreePath: wtPath,
+		Branch:       "main",
+		Summary:      "Verify main.go tests",
+		Assurance:    traceknot.AssuranceLocal,
+		Basis: []traceknot.BasisItem{
+			{ID: "B-1", Kind: "requirement", Origin: "explicit", Text: "verify passes"},
+		},
+		Obligations: []traceknot.Obligation{
+			{
+				ID:              "OBL-1",
+				BasisIDs:        []string{"B-1"},
+				Summary:         "run check",
+				ExpectedResult:  "ok",
+				RiskLevel:       traceknot.RiskR1,
+				Mandatory:       true,
+				ExecKind:        traceknot.ExecKindCommand,
+				MinIndependence: traceknot.IndSelfCheck,
+				Executable:      "grep",
+				Argv:            []string{"-q", "package main", "main.go"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("LockGoal: %v", err)
+	}
+
+	// Soft polite closings MUST NOT bypass an unmet locked Traceknot Goal Contract.
+	mustBlock := []string{
+		"초안 정리했습니다. 필요하시면 말씀해 주세요.",
+		"초안 정리했습니다. Feel free to reach out if you want changes.",
+		"변경 내용을 요약했습니다. Let me know if you'd like any adjustments.",
+		"현재 상태를 공유드립니다. 피드백 주세요.",
+	}
+	for _, msg := range mustBlock {
+		tr := writeStopTranscript(t, msg)
+		out, err := HandleStop(st, HookInput{
+			ConversationID:    sessID,
+			Cwd:               repoDir,
+			TranscriptPath:    tr,
+			TerminationReason: "NO_TOOL_CALL",
+			FullyIdle:         true,
+		})
+		if err != nil {
+			t.Fatalf("HandleStop(%q): %v", msg, err)
+		}
+		var dec decisionOutput
+		if err := json.Unmarshal(out, &dec); err != nil || dec.Decision != "continue" {
+			t.Fatalf("expected unmet locked goal to block soft polite closing %q, got %s", msg, string(out))
+		}
+	}
+
+	// Explicit human decision / genuine question without completion claim remains allowed.
+	mustAllow := []string{
+		"어느 브랜치를 기준으로 진행할까요?",
+		"진행하기 전에 승인 부탁드립니다.",
+		"Please confirm which target environment should be used.",
+	}
+	for _, msg := range mustAllow {
+		tr := writeStopTranscript(t, msg)
+		out, err := HandleStop(st, HookInput{
+			ConversationID:    sessID,
+			Cwd:               repoDir,
+			TranscriptPath:    tr,
+			TerminationReason: "NO_TOOL_CALL",
+			FullyIdle:         true,
+		})
+		if err != nil {
+			t.Fatalf("HandleStop(%q): %v", msg, err)
+		}
+		if string(out) != "{}" {
+			t.Fatalf("expected explicit human question %q allowed, got %s", msg, string(out))
+		}
 	}
 }
 

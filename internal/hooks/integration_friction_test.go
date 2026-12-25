@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Jin-Doh/coord-broker/internal/daemon"
+	"github.com/Jin-Doh/coord-broker/internal/invariant"
 	"github.com/Jin-Doh/coord-broker/internal/model"
 	"github.com/Jin-Doh/coord-broker/internal/policy"
 	"github.com/Jin-Doh/coord-broker/internal/traceknot"
@@ -725,6 +726,176 @@ func TestIntegrationHookDenialsRecordedAndRedactedAcrossRules(t *testing.T) {
 	for _, rec := range sum.Recent {
 		if strings.Contains(rec.Reason, secretTok) || strings.Contains(rec.Target, secretTok) {
 			t.Fatalf("hook_denials leaked secret token: %+v", rec)
+		}
+	}
+}
+
+func TestIntegrationEditFileMultiEditsArraySecP02(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	repoDir, repoRoot, wtPath := initFrictionTestRepo(t, map[string]string{
+		"internal/app/config.go": "package app\n\nconst ok = 1\n",
+	})
+	sessID := "sess-multiedit-p02"
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    sessID,
+		RepoRoot:     repoRoot,
+		WorktreePath: wtPath,
+		Branch:       "main",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	targetFile := filepath.Join(repoDir, "internal/app/config.go")
+	ghp := "ghp_" + strings.Repeat("a1B2", 9)
+
+	// 1. Secret hidden inside `Edits` array MUST be blocked by CheckFileWriteSecretsDetailed.
+	for _, key := range []string{"Edits", "edits"} {
+		argsJSON, _ := json.Marshal(map[string]any{
+			"Path": targetFile,
+			key: []map[string]any{
+				{"Target": "const ok = 1", "Replacement": "const ok = 2"},
+				{"Target": "package app", "Replacement": "package app\nconst tok = \"" + ghp + "\""},
+			},
+		})
+		raw, err := HandlePreToolUseWithStore(ctx, st, HookInput{
+			ConversationID: sessID,
+			Cwd:            repoDir,
+			ToolCall:       ToolCallInput{Name: "edit_file", Args: argsJSON},
+		})
+		if err != nil {
+			t.Fatalf("HandlePreToolUseWithStore(%s): %v", key, err)
+		}
+		dec := decodeDecisionOut(t, raw)
+		if dec.Decision != "deny" || !strings.Contains(dec.Reason, "ZERO_SECRET_EXFIL") || strings.Contains(dec.Reason, ghp) {
+			t.Fatalf("expected multi-edit %s secret denied without echo, got %+v", key, dec)
+		}
+	}
+
+	// 2. Stage 1 T0 invariant violation hidden inside `Edits` array MUST also be blocked.
+	ledger, err := invariant.NewLedger(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specJSON, _ := json.Marshal(invariant.PatternGuardSpec{
+		Pattern: `FORBIDDEN_BYPASS_CALL`,
+		Mode:    "forbid",
+		Message: "FORBIDDEN_BYPASS_CALL is disallowed",
+	})
+	witnessJSON, _ := json.Marshal(invariant.WitnessSpec{
+		MustFail: "var x = FORBIDDEN_BYPASS_CALL()",
+		MustPass: "var x = safeCall()",
+	})
+	if _, err := ledger.Register(ctx, model.InvariantRecord{
+		ID:             "inv-no-forbid-p02",
+		RepoRoot:       repoRoot,
+		OwnerSession:   sessID,
+		AuthorityClass: model.AuthorityProdImmunity,
+		State:          invariant.StateActive,
+		Tier:           invariant.TierT0,
+		Severity:       invariant.SeverityBlock,
+		Kind:           invariant.KindPatternGuard,
+		TargetGlobs:    []string{"internal/app/*.go"},
+		Spec:           specJSON,
+		Witness:        witnessJSON,
+	}); err != nil {
+		t.Fatalf("register invariant: %v", err)
+	}
+
+	invArgs, _ := json.Marshal(map[string]any{
+		"Path": targetFile,
+		"Edits": []map[string]any{
+			{"Target": "const ok = 1", "Replacement": "const ok = 2"},
+			{"Target": "package app", "Replacement": "package app\nvar x = FORBIDDEN_BYPASS_CALL()"},
+		},
+	})
+	rawInv, err := HandlePreToolUseWithStore(ctx, st, HookInput{
+		ConversationID: sessID,
+		Cwd:            repoDir,
+		ToolCall:       ToolCallInput{Name: "edit_file", Args: invArgs},
+	})
+	if err != nil {
+		t.Fatalf("HandlePreToolUseWithStore(invariant): %v", err)
+	}
+	decInv := decodeDecisionOut(t, rawInv)
+	if decInv.Decision != "deny" || !strings.Contains(decInv.Reason, "invariant firewall") {
+		t.Fatalf("expected Stage 1 T0 invariant to block multi-edit Edits array, got %+v", decInv)
+	}
+}
+
+func TestIntegrationHypervisorL3RedactsBeforeTruncatingSecP12(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	repoDir, repoRoot, wtPath := initFrictionTestRepo(t, map[string]string{
+		"main.go": "package main\nfunc main() {}\n",
+	})
+	sessID := "sess-hyp-redact-p12"
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    sessID,
+		RepoRoot:     repoRoot,
+		WorktreePath: wtPath,
+		Branch:       "main",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("COORD_HYPERVISOR_ENFORCE", "1")
+
+	// Craft a Tier 3 command (non-network so CheckCommandSecrets doesn't short-circuit it)
+	// whose secret token straddles both byte 96 (title) and byte 120 (hypTarget) truncation boundaries,
+	// AND whose ExtractCommandPattern returns empty (leading subshell/env with >120 chars).
+	ghp := "ghp_" + strings.Repeat("a1B2", 9)
+	ghpPrefix := ghp[:10] // partial prefix that would leak if truncated before redaction!
+	padding := strings.Repeat("x", 92)
+	// `rm -rf /tmp/...` is Tier 3 irreversible; wrap in bash subshell or use long args so secret straddles 96/120.
+	cmdLine := "kubectl delete deployment " + padding + " --token=" + ghp + " --namespace=prod"
+	// Ensure `ExtractCommandPattern` fallback path is also tested via subshell command.
+	subshellCmd := "(kubectl delete deployment " + padding + " --token=" + ghp + " --namespace=prod)"
+
+	for _, cmd := range []string{cmdLine, subshellCmd} {
+		argsJSON, _ := json.Marshal(map[string]any{"CommandLine": cmd})
+		raw, err := HandlePreToolUseWithStore(ctx, st, HookInput{
+			ConversationID: sessID,
+			Cwd:            repoDir,
+			ToolCall:       ToolCallInput{Name: "run_command", Args: argsJSON},
+		})
+		if err != nil {
+			t.Fatalf("HandlePreToolUseWithStore: %v", err)
+		}
+		dec := decodeDecisionOut(t, raw)
+		if dec.Decision != "deny" || !strings.Contains(dec.Reason, "AST Hypervisor") {
+			t.Fatalf("expected AST Hypervisor L3 deny for %q, got %+v", cmd, dec)
+		}
+	}
+
+	sum, err := st.SummarizeHookFriction(ctx, repoRoot, time.Now().UTC().Add(-time.Hour), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Total == 0 {
+		t.Fatalf("expected hypervisor_l3 denials recorded")
+	}
+	for _, rec := range sum.Recent {
+		if strings.Contains(rec.Target, ghpPrefix) || strings.Contains(rec.Reason, ghpPrefix) {
+			t.Fatalf("Sec P1-2 VIOLATION: partial secret prefix leaked in hook_denials: %+v", rec)
+		}
+	}
+
+	pol, err := policy.New(st, policy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := pol.ListPending(ctx, repoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, card := range pending {
+		if strings.Contains(card.Title, ghpPrefix) || strings.Contains(string(card.Evidence), ghpPrefix) {
+			t.Fatalf("Sec P1-2 VIOLATION: partial secret prefix leaked in L3 decision card: title=%q ev=%s", card.Title, string(card.Evidence))
 		}
 	}
 }

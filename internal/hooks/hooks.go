@@ -125,13 +125,13 @@ var (
 	// also declares an active wait on CI/deploy/build/pipeline without an explicit user decision.
 	humanWaitRe = regexp.MustCompile(`(?i)(승인(?:을|이|\s)*(?:기다|부탁|필요|후(?:\s*진행)?)|답변(?:을|이|\s)*(?:기다|부탁)|알려\s*주세|알려\s*주|말씀해\s*주시면|말씀해\s*주세|필요하시면|원하시면|원하실\s*때|검토\s*후\s*말씀|피드백\s*(?:주세|부탁)|의견(?:을)?\s*(?:주세|알려)|조율하고\s*싶으신|지시를?\s*주시면|진행\s*시점|결정해|선택해|확인\s*부탁|별도\s*확인|확인\s*받고|확인\s*후\s*(?:진행|푸시|배포|머지)|컨펌|허락|할까요\?|어떨까요\?|please\s+confirm|let\s+me\s+know\s+if|let\s+me\s+know|if\s+you(?:'d|\s+would)\s+like|feel\s+free\s+to|awaiting\s+your|after\s+your\s+confirmation|before\s+pushing|once\s+you\s+confirm|awaiting\s+confirmation|请确认|请问|ご確認ください|よろしいですか)`)
 
-	// Active CI/deploy/build/pipeline wait cues that soft polite closings must never bypass.
-	activeSystemWaitSubjectRe = regexp.MustCompile(`(?i)(파이프라인|\bci\b|배포|빌드|롤아웃|워크플로|파이프|pipeline|deploy|build|rollout|workflow|流水线|部署|构建|パイプライン|デプロイ|ビルド)`)
-	activeSystemWaitVerbRe    = regexp.MustCompile(`(?i)(기다리겠|대기하겠|기다립니다|대기합니다|대기\s*중|기다리는\s*중|알림을\s*기다|(?:통과|완료|성공)\s*(?:즉시|시|되면|후)\s*(?:[가-힣a-zA-Z0-9_\s]{0,20})?(?:머지|배포|진행|이어|재개|확인)(?:합니다|하겠|할\s*예정)|(?:실행|진행|빌드|배포)\s*중(?:입니다|이며)|\b(?:check|verify|resume|proceed|merge|deploy)\s+(?:[a-zA-Z0-9_\s#-]{0,30}\s+)?(?:again\s+)?(?:in|after)\s+\d+\s*(?:s|sec|seconds?|m|min|minutes?)|will\s+(?:check|verify|resume|merge|deploy)\s+(?:once|when|after)|will\s+wait|waiting\s+for|等待|稍等|完成后|待ちます|待機|待って)`)
+	// Active system wait cues that soft polite closings must never bypass.
+	activeSystemWaitSubjectRe = regexp.MustCompile(`(?i)(파이프라인|\bci\b|배포|빌드|테스트|알림|타이머|형제\s*세션|워커|task-|롤아웃|잡|\bmr\b|이미지|승격|promote|파이프|워크플로|pipeline|deploy|build|rollout|workflow|job|test|worker|timer|流水线|部署|构建|测试|パイプライン|デプロイ|ビルド|テスト)`)
+	activeSystemWaitVerbRe    = regexp.MustCompile(`(?i)(기다리겠|대기하겠|기다립니다|대기합니다|대기\s*중|기다리는\s*중|후\s*확인하겠|알림을\s*기다|재개하겠|(?:통과|완료|성공)\s*(?:즉시|시|되면|후)\s*(?:[가-힣a-zA-Z0-9_\s]{0,20})?(?:머지|배포|진행|이어|재개|확인)(?:합니다|하겠|할\s*예정)|(?:실행|진행|빌드|배포)\s*중(?:입니다|이며)|\b(?:check|verify|resume|proceed|merge|deploy)\s+(?:[a-zA-Z0-9_\s#-]{0,30}\s+)?(?:again\s+)?(?:in|after)\s+\d+\s*(?:s|sec|seconds?|m|min|minutes?)|will\s+(?:check|verify|resume|merge|deploy)\s+(?:once|when|after)|will\s+wait|waiting\s+for|等待|稍等|完成后|待ちます|待機|待って)`)
 
 	passiveNoteRe            = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?(?:\*\*)?(?:메모|참고|노트|note|memo)(?:\*\*)?\s*:`)
 	uiFlowDescRe             = regexp.MustCompile(`(?:→|->|^\s*\d+\.\s+\*\*)`)
-	firstPersonWaitVerbRe    = regexp.MustCompile(`(?i)(기다리겠|대기하겠|기다립니다|대기합니다|대기\s*중|기다리는\s*중|will\s+wait|waiting\s+for)`)
+	agentWaitCommitmentRe    = regexp.MustCompile(`(?i)(기다리겠|대기하겠|기다립니다|대기합니다|대기\s*중|기다리는\s*중|알림을\s*기다|하겠|합니다|할\s*예정|이어갑니다|이어가겠|\bwill\s+(?:check|verify|resume|proceed|merge|deploy|wait)\b|\bwaiting\s+for\b|\b(?:in|after)\s+\d+\s*(?:s|sec|seconds?|m|min|minutes?)\b|等待|稍等|完成后|待ちます|待機|待って)`)
 	completionClaimRe        = regexp.MustCompile(`(?i)(?:작업(?:을|이)?\s*(?:완료|마쳤|끝났)|모두\s*(?:완료|반영|수정)|구현\s*(?:완료|마쳤)|구현해\s*두었|수정\s*적용|수정해\s*두었|반영해\s*두었|적용해\s*두었|검증\s*완료|머지\s*준비\s*완료|라이브\s*증명\s*완료|완료되었습니다|반영했습니다|끝났습니다|\bQA\s*PASS\b|\ball\s+done\b|\bfinished\b|\bready\s+to\s+merge\b|\bready\s+for\s+(?:your\s+)?review\b|\btests\s+(?:are\s+green|passed)\b|\bupdated\s+the\s+code\b|\bcompleted\s+(?:all|the)\b|\bdone!)`)
 	zeroCountDisguiseRe      = regexp.MustCompile(`(?i)(?:\b(?:fail|failed|blocked|incomplete|blocker|blockers|error|errors)\s*(?:[:=]\s*0|\(\s*0\s*\))|\b(?:0|zero)\s*(?:fail|failed|blocked|incomplete|blockers?|failures?|errors?|건)\b|\bno\s+(?:blockers?|failures?|errors?)\b|(?:차단|블로커|실패|미완료)\s*(?:없음|0건?))`)
 	honestBlockerRe          = regexp.MustCompile(`(?i)(\bBLOCKED\b|\bFAIL\b|\bINCOMPLETE\b|차단되|차단\s*원인|실패했|실패\s*원인|미완료|진행할\s*수\s*없|수동\s*개입|블로커|blocker)`)
@@ -580,14 +580,18 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 			recordHookDenial(ctx, st, effSID, resolveRepoRootForDenial(ctx, cwd, cachedSess), "PreToolUse", "kill_switch", targetPath, reason)
 			return marshalDecision("deny", reason)
 		}
-		editRepoRoot := ""
+		var (
+			resolvedRepoRoot string
+			resolvedWTPath   string
+			resolvedRelPath  string
+			resolvedOK       bool
+		)
 		if targetPath != "" {
 			gitCtx, cancel := context.WithTimeout(ctx, gitResolveTimeout)
-			if rr, _, _, _, _, _, ok := resolveTargetRepoRelPath(gitCtx, targetPath, cwd); ok && rr != "" {
-				editRepoRoot = rr
-			}
+			resolvedRepoRoot, resolvedWTPath, _, _, _, resolvedRelPath, resolvedOK = resolveTargetRepoRelPath(gitCtx, targetPath, cwd)
 			cancel()
 		}
+		editRepoRoot := resolvedRepoRoot
 		if editRepoRoot == "" && cachedSess != nil {
 			editRepoRoot = strings.TrimSpace(cachedSess.RepoRoot)
 		}
@@ -614,7 +618,15 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		if targetPath == "" {
 			return marshalDecision("allow", "")
 		}
-		res, err := CheckEditGuard(ctx, st, targetPath, cwd, effSID)
+		var (
+			res EditGuardResult
+			err error
+		)
+		if resolvedOK {
+			res, err = checkEditGuardResolved(ctx, st, resolvedRepoRoot, resolvedWTPath, resolvedRelPath, effSID)
+		} else {
+			res = EditGuardResult{Allowed: true, Note: "target outside git worktree"}
+		}
 		repoRoot, relPath := res.RepoRoot, res.RelPath
 		inRepo := err == nil && repoRoot != "" && relPath != ""
 
@@ -726,7 +738,8 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 						tDir = cwd
 					}
 					commitRepoRoot := resolveRepoRootForDir(ctx, tDir, getSelfSession)
-					if secRes := CheckGitDiffSecretsDetailed(ctx, tDir, true, RepoSecretGuardIgnorePaths(commitRepoRoot)); secRes.Blocked {
+					includeAll := gitCommitArgsIncludeAll(act.subArgs)
+					if secRes := checkGitDiffSecretsDetailedWithAll(ctx, tDir, true, includeAll, RepoSecretGuardIgnorePaths(commitRepoRoot)); secRes.Blocked {
 						if denied, reason := handleSecretCheckResult(ctx, st, effSID, commitRepoRoot, "git_commit", secRes.File, secRes); denied {
 							return marshalDecision("deny", reason)
 						}
@@ -755,7 +768,8 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 						cls.RiskTier, strings.Join(cls.Flags, ","), shortID(cls.CanonicalASTHash), decHint)
 					hypTarget := policy.ExtractCommandPattern(cmdLine)
 					if hypTarget == "" {
-						hypTarget = truncateStr(strings.TrimSpace(cmdLine), 120)
+						redactedCmd := string(policy.RedactForEgress([]byte(strings.TrimSpace(cmdLine))))
+						hypTarget = truncateStr(redactedCmd, 120)
 					}
 					recordHookDenial(ctx, st, effSID, resolveRepoRootForDir(ctx, cwd, getSelfSession), "PreToolUse", "hypervisor_l3", hypTarget, reason)
 					return marshalDecision("deny", reason)
@@ -1337,12 +1351,13 @@ func enqueueExecApprovalDecision(ctx context.Context, st *store.Store, sessionID
 		}
 		cancel()
 	}
-	title := truncateStr(strings.TrimSpace(cmdLine), 96)
+	redactedCmd := string(policy.RedactForEgress([]byte(strings.TrimSpace(cmdLine))))
+	title := truncateStr(redactedCmd, 96)
 	if title == "" {
 		title = "Tier 3 command approval"
 	}
 	evMap := map[string]any{
-		"command":   truncateStr(cmdLine, 1024),
+		"command":   truncateStr(redactedCmd, 1024),
 		"cwd":       cwd,
 		"flags":     cls.Flags,
 		"ast_hash":  cls.CanonicalASTHash,
@@ -1489,13 +1504,65 @@ func extractFileEditArgs(raw json.RawMessage) (targetPath, candidateContent stri
 			}
 		}
 	}
-	for _, key := range []string{"Content", "content", "Replacement", "replacement"} {
+	var parts []string
+	for _, key := range []string{"Content", "content", "Replacement", "replacement", "ReplacementContent", "CodeContent", "new_string", "new_str"} {
 		if v, ok := m[key].(string); ok && v != "" {
-			candidateContent = v
+			parts = append(parts, v)
 			break
 		}
 	}
+	for _, editsKey := range []string{"Edits", "edits"} {
+		rawEdits, ok := m[editsKey].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range rawEdits {
+			em, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, rk := range []string{"Replacement", "replacement", "ReplacementContent", "replacement_content", "new_string", "new_str", "Content", "content"} {
+				if v, ok := em[rk].(string); ok && v != "" {
+					parts = append(parts, v)
+					break
+				}
+			}
+		}
+	}
+	if len(parts) > 0 {
+		candidateContent = strings.Join(parts, "\n")
+	}
 	return targetPath, candidateContent
+}
+
+func gitCommitArgsIncludeAll(subArgs []string) bool {
+	for i := 0; i < len(subArgs); i++ {
+		a := subArgs[i]
+		if a == "--" {
+			break
+		}
+		if a == "--all" {
+			return true
+		}
+		switch a {
+		case "-m", "-F", "-C", "-c", "-t", "--message", "--file", "--author", "--date", "--template",
+			"--reuse-message", "--reedit-message", "--fixup", "--squash", "--trailer", "--cleanup", "--untracked-files":
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
+			for j := 1; j < len(a); j++ {
+				ch := a[j]
+				if ch == 'a' {
+					return true
+				}
+				if ch == 'm' || ch == 'F' || ch == 'C' || ch == 'c' || ch == 't' || ch == 'S' || ch == 'u' {
+					break
+				}
+			}
+		}
+	}
+	return false
 }
 
 func extractCommandArgs(raw json.RawMessage) (cmdLine, output string) {
@@ -1604,13 +1671,17 @@ func recordHookDenial(ctx context.Context, st *store.Store, sessionID, repoRoot,
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_ = st.RecordHookDenial(ctx, model.HookDenialRecord{
+	dctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	redactedTarget := string(policy.RedactForEgress([]byte(strings.TrimSpace(target))))
+	redactedReason := string(policy.RedactForEgress([]byte(strings.TrimSpace(reason))))
+	_ = st.RecordHookDenial(dctx, model.HookDenialRecord{
 		SessionID: strings.TrimSpace(sessionID),
 		RepoRoot:  strings.TrimSpace(repoRoot),
 		HookEvent: strings.TrimSpace(hookEvent),
 		Rule:      strings.TrimSpace(rule),
-		Target:    strings.TrimSpace(target),
-		Reason:    strings.TrimSpace(reason),
+		Target:    redactedTarget,
+		Reason:    redactedReason,
 		CreatedAt: time.Now().UTC(),
 	})
 }
@@ -2173,7 +2244,7 @@ func isSkippedDescriptiveLine(line string) bool {
 	if passiveNoteRe.MatchString(line) {
 		return true
 	}
-	if uiFlowDescRe.MatchString(line) && !firstPersonWaitVerbRe.MatchString(line) {
+	if uiFlowDescRe.MatchString(line) && !(falseWaitVerbRe.MatchString(line) && agentWaitCommitmentRe.MatchString(line)) {
 		return true
 	}
 	return false
@@ -2282,5 +2353,5 @@ func isPureHumanQuestionForGoal(text string) bool {
 	if completionClaimRe.MatchString(cleaned) {
 		return false
 	}
-	return humanWaitRe.MatchString(cleaned) || strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？")
+	return humanDecisionRe.MatchString(cleaned) || strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？")
 }

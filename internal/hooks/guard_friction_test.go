@@ -378,17 +378,21 @@ func TestSQLiteReadOnlyModeAndSafePragmaGuard(t *testing.T) {
 	cwd := t.TempDir()
 
 	allowed := []string{
-		`sqlite3 -readonly -mode line broker.db "PRAGMA table_info(sessions)"`,
-		`sqlite3 -readonly -mode column broker.db "PRAGMA table_xinfo('sessions')"`,
-		`sqlite3 -readonly -mode=line broker.db "PRAGMA index_list(sessions)"`,
-		`sqlite3 -readonly --mode json broker.db "PRAGMA index_info(idx_sessions_repo)"`,
+		`sqlite3 -readonly -line broker.db "PRAGMA table_info(sessions)"`,
+		`sqlite3 -readonly -column broker.db "PRAGMA table_xinfo('sessions')"`,
+		`sqlite3 -readonly -json broker.db "PRAGMA index_list(sessions)"`,
+		`sqlite3 -readonly -header -table broker.db "PRAGMA index_info(idx_sessions_repo)"`,
 		`sqlite3 -readonly broker.db "PRAGMA foreign_key_list(session_goals)"`,
 		`sqlite3 -readonly broker.db "PRAGMA database_list"`,
 		`sqlite3 -readonly broker.db "PRAGMA user_version;"`,
-		`sqlite3 -mode line -readonly broker.db "PRAGMA main.table_info(sessions)"`,
-		`sqlite3 "file:/tmp/broker.db?mode=ro" -mode line "PRAGMA table_info(sessions)"`,
-		`sqlite3 -readonly -mode line broker.db "SELECT COUNT(*) FROM sessions"`,
-		`sqlite3 -mode line broker.db "SELECT COUNT(*) FROM sessions"`,
+		`sqlite3 -line -readonly broker.db "PRAGMA main.table_info(sessions)"`,
+		`sqlite3 "file:/tmp/broker.db?mode=ro" -line "PRAGMA table_info(sessions)"`,
+		`sqlite3 "file:/tmp/broker.db?mode=ro&immutable=1" "PRAGMA table_info(sessions)"`,
+		`sqlite3 -readonly -line broker.db "SELECT COUNT(*) FROM sessions"`,
+		`sqlite3 -line broker.db "SELECT COUNT(*) FROM sessions"`,
+		`sqlite3 -readonly -separator '|' -nullvalue NULL broker.db "SELECT edited_at FROM sessions"`,
+		`sqlite3 -readonly -lookaside 100 10 broker.db "PRAGMA table_info(sessions)"`,
+		`sqlite3 -readonly -pagecache 1024 10 broker.db "SELECT 1"`,
 	}
 	for _, cmd := range allowed {
 		m := InspectCommandGate(cmd, cwd)
@@ -400,7 +404,7 @@ func TestSQLiteReadOnlyModeAndSafePragmaGuard(t *testing.T) {
 	blocked := []string{
 		// Missing -readonly / mode=ro for PRAGMA
 		`sqlite3 broker.db "PRAGMA table_info(sessions)"`,
-		`sqlite3 -mode line broker.db "PRAGMA table_info(sessions)"`,
+		`sqlite3 -line broker.db "PRAGMA table_info(sessions)"`,
 		`sqlite3 broker.db "PRAGMA table_info(sessions)" -readonly`,
 		// Mutating PRAGMAs even with -readonly
 		`sqlite3 -readonly broker.db "PRAGMA journal_mode=DELETE"`,
@@ -416,9 +420,34 @@ func TestSQLiteReadOnlyModeAndSafePragmaGuard(t *testing.T) {
 		// Unsafe flags / dot commands / ATTACH
 		`sqlite3 -readonly -cmd ".open /tmp/broker.db" broker.db "PRAGMA table_info(sessions)"`,
 		`sqlite3 -readonly -output /tmp/dump.txt broker.db "SELECT 1"`,
+		`sqlite3 -readonly -interactive broker.db "SELECT 1"`,
 		`sqlite3 -readonly broker.db ".open /tmp/broker.db" "PRAGMA table_info(sessions)"`,
 		`sqlite3 -readonly :memory: "ATTACH DATABASE '/tmp/broker.db' AS b; PRAGMA table_info(sessions)"`,
 		`sqlite3 -readonly broker.db "VACUUM"`,
+		// Sec P0-3: bare -readonly / mode=ro without explicit safe query, stdin redirect, non-literal pipe, unresolved query
+		`sqlite3 -readonly broker.db`,
+		`sqlite3 "file:/tmp/broker.db?mode=ro"`,
+		`sqlite3 -readonly broker.db < /tmp/evil.sql`,
+		`sqlite3 -readonly broker.db "SELECT 1" < /tmp/evil.sql`,
+		`cat /tmp/evil.sql | sqlite3 -readonly broker.db`,
+		`sqlite3 -readonly broker.db "$(cat /tmp/evil.sql)"`,
+		`sqlite3 -readonly broker.db "SELECT $(cat /tmp/evil.sql)"`,
+		`sqlite3 -readonly broker.db "$UNSET_SQL"`,
+		// Sec P0-3: SQLite CLI file-writing / shell functions inside SELECT
+		`sqlite3 -readonly broker.db "SELECT writefile('/tmp/pwn', 'x')"`,
+		`sqlite3 -readonly broker.db "SELECT writefile ('/tmp/pwn', 'x')"`,
+		`sqlite3 -readonly broker.db "SELECT writefile/*c*/('/tmp/pwn', 'x')"`,
+		`sqlite3 -readonly broker.db "SELECT edit('x', 'sh -c id')"`,
+		`sqlite3 -readonly broker.db "SELECT edit ('x', 'sh')"`,
+		// Sec P0-3: mode=ro URI bypasses
+		`sqlite3 "file:/tmp/broker.db?mode=ro&mode=rw" "PRAGMA table_info(sessions)"`,
+		`sqlite3 "file:/tmp/broker.db?mode=ro&mode=rwc" "PRAGMA table_info(sessions)"`,
+		`sqlite3 "file:/tmp/broker.db?mode=rw&mode=ro" "PRAGMA table_info(sessions)"`,
+		`sqlite3 "file:/tmp/broker.db?x=mode=ro" "PRAGMA table_info(sessions)"`,
+		`sqlite3 "/tmp/mode=ro/broker.db" "PRAGMA table_info(sessions)"`,
+		// Sec P2-2: non-existent -mode / -pagesize flags MUST NOT consume broker.db arg
+		`sqlite3 -mode broker.db "DELETE FROM sessions"`,
+		`sqlite3 -pagesize broker.db "DELETE FROM sessions"`,
 	}
 	for _, cmd := range blocked {
 		m := InspectCommandGate(cmd, cwd)
