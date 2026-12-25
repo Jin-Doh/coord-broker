@@ -36,6 +36,7 @@ type GuardPreCommitResult struct {
 	WorktreePath string          `json:"worktree_path,omitempty"`
 	StagedFiles  []string        `json:"staged_files,omitempty"`
 	Blocked      []GuardConflict `json:"blocked,omitempty"`
+	Advisory     []GuardConflict `json:"advisory,omitempty"`
 	Note         string          `json:"note,omitempty"`
 }
 
@@ -47,6 +48,7 @@ type EditGuardResult struct {
 	WorktreePath string          `json:"worktree_path,omitempty"`
 	RelPath      string          `json:"rel_path,omitempty"`
 	Blocked      []GuardConflict `json:"blocked,omitempty"`
+	Advisory     []GuardConflict `json:"advisory,omitempty"`
 	Note         string          `json:"note,omitempty"`
 }
 
@@ -83,6 +85,50 @@ type RepoPolicyConfig struct {
 	Tier0DirPrefixes         []string `json:"tier0_dir_prefixes,omitempty"`
 	SerialMergeTrainPrefixes []string `json:"serial_merge_train_prefixes,omitempty"`
 	ProtectedPaths           []string `json:"protected_paths,omitempty"`
+	AdvisoryOnlyPaths        []string `json:"advisory_only_paths,omitempty"`
+	SecretGuardIgnorePaths   []string `json:"secret_guard_ignore_paths,omitempty"`
+}
+
+var (
+	defaultAdvisoryExactBasenames = map[string]bool{
+		"openapi.json": true,
+		"swagger.json": true,
+		"schema.d.ts":  true,
+		"openapi.yaml": true,
+		"openapi.yml":  true,
+	}
+	defaultAdvisorySuffixes = []string{
+		".pb.go",
+		".gen.go",
+		".generated.ts",
+		".generated.tsx",
+	}
+)
+
+func normalizePolicyPattern(raw string) string {
+	p := strings.TrimSpace(filepath.ToSlash(raw))
+	p = strings.TrimPrefix(p, "./")
+	p = strings.Trim(p, "/")
+	return p
+}
+
+func mergeNormalizedPatterns(base []string, extra []string) []string {
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, raw := range list {
+			norm := normalizePolicyPattern(raw)
+			if norm == "" {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	return out
 }
 
 func mergeNormalizedPaths(base []string, extra []string) []string {
@@ -104,7 +150,9 @@ func mergeNormalizedPaths(base []string, extra []string) []string {
 	return out
 }
 
-func loadRepoPolicyConfig(repoRoot string) RepoPolicyConfig {
+// LoadRepoPolicyConfig loads optional per-repository policy overrides from <repoRoot>/.coord-policy.json
+// merged with OSS defaults.
+func LoadRepoPolicyConfig(repoRoot string) RepoPolicyConfig {
 	cfg := RepoPolicyConfig{
 		Tier0ExactPaths:          append([]string(nil), tier0ExactPaths...),
 		Tier0DirPrefixes:         append([]string(nil), tier0DirPrefixes...),
@@ -126,7 +174,89 @@ func loadRepoPolicyConfig(repoRoot string) RepoPolicyConfig {
 	cfg.Tier0DirPrefixes = mergeNormalizedPaths(cfg.Tier0DirPrefixes, custom.Tier0DirPrefixes)
 	cfg.SerialMergeTrainPrefixes = mergeNormalizedPaths(cfg.SerialMergeTrainPrefixes, custom.SerialMergeTrainPrefixes)
 	cfg.ProtectedPaths = mergeNormalizedPaths(nil, custom.ProtectedPaths)
+	cfg.AdvisoryOnlyPaths = mergeNormalizedPatterns(nil, custom.AdvisoryOnlyPaths)
+	cfg.SecretGuardIgnorePaths = mergeNormalizedPatterns(nil, custom.SecretGuardIgnorePaths)
 	return cfg
+}
+
+func loadRepoPolicyConfig(repoRoot string) RepoPolicyConfig {
+	return LoadRepoPolicyConfig(repoRoot)
+}
+
+// RepoSecretGuardIgnorePaths returns any repo-configured secret_guard_ignore_paths from .coord-policy.json.
+func RepoSecretGuardIgnorePaths(repoRoot string) []string {
+	return LoadRepoPolicyConfig(repoRoot).SecretGuardIgnorePaths
+}
+
+func matchesAdvisoryOnlyPattern(normPath string, customPatterns []string) bool {
+	if normPath == "" {
+		return false
+	}
+	base := filepath.Base(normPath)
+	lowerBase := strings.ToLower(base)
+	if defaultAdvisoryExactBasenames[lowerBase] {
+		return true
+	}
+	for _, suf := range defaultAdvisorySuffixes {
+		if len(lowerBase) > len(suf) && strings.HasSuffix(lowerBase, suf) {
+			return true
+		}
+	}
+	for _, rawPat := range customPatterns {
+		pat := normalizePolicyPattern(rawPat)
+		if pat == "" {
+			continue
+		}
+		if normPath == pat {
+			return true
+		}
+		prefix := strings.TrimSuffix(strings.TrimSuffix(pat, "/**"), "/*")
+		if prefix != "" && !strings.ContainsAny(prefix, "*?[") && isPathOrUnder(normPath, prefix) {
+			return true
+		}
+		if matched, err := filepath.Match(pat, normPath); err == nil && matched {
+			return true
+		}
+		if !strings.Contains(pat, "/") {
+			if matched, err := filepath.Match(pat, base); err == nil && matched {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isPathAdvisoryEligible(relPath string, cfg RepoPolicyConfig) bool {
+	norm := normalizeClaimPath(relPath)
+	if norm == "" {
+		return false
+	}
+	// Never downgrade Tier-0, protected, or serial merge train paths to advisory-only.
+	if isTier0PathWithConfig(norm, cfg) {
+		return false
+	}
+	for _, rule := range mergeNormalizedPaths(configuredProtectedPaths(), cfg.ProtectedPaths) {
+		if isPathOrUnder(norm, rule) {
+			return false
+		}
+	}
+	for _, prefix := range cfg.SerialMergeTrainPrefixes {
+		if isPathOrUnder(norm, prefix) {
+			return false
+		}
+	}
+	return matchesAdvisoryOnlyPattern(norm, cfg.AdvisoryOnlyPaths)
+}
+
+func partitionAdvisoryOverlaps(ov []string, cfg RepoPolicyConfig) (hard []string, advisory []string) {
+	for _, p := range ov {
+		if isPathAdvisoryEligible(p, cfg) {
+			advisory = append(advisory, p)
+		} else {
+			hard = append(hard, p)
+		}
+	}
+	return hard, advisory
 }
 
 func isSwarmBotEnv() bool {
@@ -475,6 +605,11 @@ func shouldSkipSibling(st *store.Store, sib model.SessionRecord, selfID, canonRo
 		return true
 	}
 	if selfID != "" && sib.SessionID == selfID {
+		return true
+	}
+	if parentID := strings.TrimSpace(sib.ParentConversationID); parentID != "" {
+		// Confirmed subagent: its parent session owns the conflict boundary, and subagents
+		// cannot be woken independently via coord_coordinate_session.
 		return true
 	}
 	if rootID := strings.TrimSpace(os.Getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID")); rootID != "" && sib.SessionID == rootID {
@@ -1505,7 +1640,12 @@ func textReferencesBrokerDB(s, envDB string) bool {
 }
 
 var (
-	sqliteDangerousSQLRe     = regexp.MustCompile(`(?i)\b(attach|detach|analyze|insert|update|delete|drop|alter|replace|create|vacuum|reindex|pragma|load_extension)\b`)
+	sqliteDangerousSQLRe          = regexp.MustCompile(`(?i)\b(attach|detach|analyze|insert|update|delete|drop|alter|replace|create|vacuum|reindex|pragma|load_extension)\b`)
+	sqliteDangerousSQLNonPragmaRe = regexp.MustCompile(`(?i)\b(attach|detach|analyze|insert|update|delete|drop|alter|replace|create|vacuum|reindex|load_extension)\b`)
+	sqliteSafeReadOnlyPragmaRe    = regexp.MustCompile(
+		`(?is)^(?:\s*(?:--[^\n]*\n|/\*.*?\*/))*\s*pragma\s+(?:main\s*\.\s*)?` +
+			`(?:(?:table_info|table_xinfo|index_list|index_info|foreign_key_list)\s*\(\s*(?:'[a-zA-Z_][a-zA-Z0-9_]*'|"[a-zA-Z_][a-zA-Z0-9_]*"|` + "`" + `[a-zA-Z_][a-zA-Z0-9_]*` + "`" + `|\[[a-zA-Z_][a-zA-Z0-9_]*\]|[a-zA-Z_][a-zA-Z0-9_]*)\s*\)|database_list(?:\s*\(\s*\))?|user_version)\s*;?\s*$`,
+	)
 	sqliteDotCmdRe           = regexp.MustCompile(`(?im)(?:^|[;\n\r])\s*(\.[a-z]+)`)
 	sqliteReadOnlySQLStartRe = regexp.MustCompile(`(?is)^(?:\s*(?:--[^\n]*\n|/\*.*?\*/))*\s*(?:select|explain|with|values)\b`)
 
@@ -1532,6 +1672,8 @@ var (
 	}
 
 	sqliteFlagsWithValue = map[string]bool{
+		"-mode":      true,
+		"--mode":     true,
 		"-separator": true,
 		"-newline":   true,
 		"-nullvalue": true,
@@ -1543,17 +1685,46 @@ var (
 	}
 )
 
-func sqliteHasDangerousSQLOrDotCmd(s string) bool {
-	t := strings.TrimSpace(s)
-	if t == "" {
-		return false
-	}
+func sqliteHasUnsafeDotCmd(t string) bool {
 	for _, m := range sqliteDotCmdRe.FindAllStringSubmatch(t, -1) {
 		if len(m) >= 2 && !safeSQLiteReadOnlyDotCmds[strings.ToLower(m[1])] {
 			return true
 		}
 	}
+	return false
+}
+
+func sqliteHasDangerousSQLOrDotCmd(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if sqliteHasUnsafeDotCmd(t) {
+		return true
+	}
 	return sqliteDangerousSQLRe.MatchString(t)
+}
+
+func sqliteHasDangerousSQLOrDotCmdNonPragma(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if sqliteHasUnsafeDotCmd(t) {
+		return true
+	}
+	return sqliteDangerousSQLNonPragmaRe.MatchString(t)
+}
+
+// isSafeReadOnlySQLitePragma returns true ONLY for strictly read-only metadata PRAGMA queries
+// without assignment (`=`) and without chained statements. Callers must additionally require
+// explicit read-only DB mode (-readonly or mode=ro URI) and no unsafe flags/dot commands.
+func isSafeReadOnlySQLitePragma(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" || strings.Contains(t, "=") || sqliteHasUnsafeDotCmd(t) {
+		return false
+	}
+	return sqliteSafeReadOnlyPragmaRe.MatchString(t)
 }
 
 func isSafeReadOnlySQLiteQueryArg(s string) bool {
@@ -1598,6 +1769,10 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 	switch base {
 	case "sqlite3", "sqlite", "sqlcipher":
 		envDB := resolveBrokerDBEnv(st)
+		type sqliteQueryArg struct {
+			val string
+			raw string
+		}
 		targetsDB := false
 		readOnlyFlag := false
 		allDBURIsReadOnly := true
@@ -1607,6 +1782,7 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 		seenDBArg := false
 		hasExplicitReadOnlyQuery := false
 		allQueryArgsReadOnly := true
+		var queryArgs []sqliteQueryArg
 		for i := 0; i < len(args); i++ {
 			a := args[i]
 			raw := rawAt(i)
@@ -1617,10 +1793,12 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 			}
 			if !afterDD && strings.HasPrefix(a, "-") {
 				if al == "-readonly" || al == "--readonly" {
-					readOnlyFlag = true
+					if !seenDBArg {
+						readOnlyFlag = true
+					}
 					continue
 				}
-				if al == "-init" || al == "--init" || al == "-cmd" || al == "--cmd" {
+				if al == "-init" || al == "--init" || al == "-cmd" || al == "--cmd" || al == "-output" || al == "--output" {
 					hasUnsafeFlag = true
 					if i+1 < len(args) {
 						nextRaw := rawAt(i + 1)
@@ -1636,6 +1814,7 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 				}
 				if strings.HasPrefix(al, "-init=") || strings.HasPrefix(al, "--init=") ||
 					strings.HasPrefix(al, "-cmd=") || strings.HasPrefix(al, "--cmd=") ||
+					strings.HasPrefix(al, "-output=") || strings.HasPrefix(al, "--output=") ||
 					al == "-a" || al == "-append" || al == "--append" || al == "-deserialize" {
 					hasUnsafeFlag = true
 					if textReferencesBrokerDB(raw, envDB) || textReferencesBrokerDB(a, envDB) {
@@ -1665,20 +1844,28 @@ func checkBrokerDBWriteCommand(base string, args, rawArgs []string, st *shellEva
 				}
 				continue
 			}
-			if !directDB && (sqliteHasDangerousSQLOrDotCmd(a) || sqliteHasDangerousSQLOrDotCmd(raw)) {
-				hasDangerousArg = true
-			}
-			if isSafeReadOnlySQLiteQueryArg(a) && !sqliteHasDangerousSQLOrDotCmd(raw) {
-				hasExplicitReadOnlyQuery = true
-			} else {
-				allQueryArgsReadOnly = false
-			}
+			queryArgs = append(queryArgs, sqliteQueryArg{val: a, raw: raw})
 		}
 		if targetsDB {
+			readOnlyMode := readOnlyFlag || allDBURIsReadOnly
+			for _, qa := range queryArgs {
+				if readOnlyMode && !hasUnsafeFlag && isSafeReadOnlySQLitePragma(qa.val) && !sqliteHasDangerousSQLOrDotCmdNonPragma(qa.raw) {
+					hasExplicitReadOnlyQuery = true
+					continue
+				}
+				if sqliteHasDangerousSQLOrDotCmd(qa.val) || sqliteHasDangerousSQLOrDotCmd(qa.raw) {
+					hasDangerousArg = true
+				}
+				if isSafeReadOnlySQLiteQueryArg(qa.val) && !sqliteHasDangerousSQLOrDotCmd(qa.raw) {
+					hasExplicitReadOnlyQuery = true
+				} else {
+					allQueryArgsReadOnly = false
+				}
+			}
 			if hasUnsafeFlag || hasDangerousArg {
 				return base + " write coord-broker database", true
 			}
-			if !readOnlyFlag && !allDBURIsReadOnly {
+			if !readOnlyMode {
 				if !hasExplicitReadOnlyQuery || !allQueryArgsReadOnly {
 					return base + " write coord-broker database", true
 				}
@@ -2722,10 +2909,13 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 	selfID := resolveSelfSessionID(active, explicitSessionID, canonRoot, canonWT)
 	now := time.Now().UTC()
 	stalledAfter := reconcile.StalledThreshold()
+	policyCfg := LoadRepoPolicyConfig(repoRoot)
+	relAdvisoryEligible := isPathAdvisoryEligible(relPath, policyCfg)
 	myTrain := matchingSerialTrainPrefixesForRepo(repoRoot, []string{relPath})
 	cachedChanged := make(map[string][]string)
 
 	var blocked []GuardConflict
+	var advisory []GuardConflict
 	for _, sib := range active {
 		if selfID == "" && canonicalWT(sib.WorktreePath) == canonWT {
 			continue
@@ -2741,23 +2931,39 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 				continue
 			}
 		}
-		if ov := findNonBroadClaimOverlaps([]string{relPath}, sib.ClaimedPaths); len(ov) > 0 {
+		diffWorktree := strings.TrimSpace(sib.WorktreePath) != "" && canonicalWT(sib.WorktreePath) != canonWT
+		advisoryOnly := diffWorktree && relAdvisoryEligible && len(myTrain) == 0
+
+		var sibAdv *GuardConflict
+		recordOverlap := func(ov []string, src string) bool {
+			if len(ov) == 0 {
+				return false
+			}
+			if advisoryOnly {
+				if sibAdv == nil {
+					sibAdv = &GuardConflict{
+						OtherSessionID: sib.SessionID,
+						Branch:         sib.Branch,
+						OverlapPaths:   ov,
+						Source:         src,
+					}
+				}
+				return false
+			}
 			blocked = append(blocked, GuardConflict{
 				OtherSessionID: sib.SessionID,
 				Branch:         sib.Branch,
 				OverlapPaths:   ov,
-				Source:         "claimed",
+				Source:         src,
 			})
+			return true
+		}
+
+		if recordOverlap(findNonBroadClaimOverlaps([]string{relPath}, sib.ClaimedPaths), "claimed") {
 			continue
 		}
 		activeTouched := liveTouchedPaths(ctx, sib, canonWT, cachedChanged)
-		if ov := findPathOverlaps([]string{relPath}, activeTouched); len(ov) > 0 {
-			blocked = append(blocked, GuardConflict{
-				OtherSessionID: sib.SessionID,
-				Branch:         sib.Branch,
-				OverlapPaths:   ov,
-				Source:         "touched",
-			})
+		if recordOverlap(findPathOverlaps([]string{relPath}, activeTouched), "touched") {
 			continue
 		}
 		if len(myTrain) > 0 {
@@ -2771,15 +2977,11 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 				continue
 			}
 		}
-		if sib.WorktreePath != "" && canonicalWT(sib.WorktreePath) != canonWT {
+		if diffWorktree {
 			if reconcile.CheckWorktreePathModified(ctx, sib.WorktreePath, relPath) {
-				blocked = append(blocked, GuardConflict{
-					OtherSessionID: sib.SessionID,
-					Branch:         sib.Branch,
-					OverlapPaths:   []string{relPath},
-					Source:         "worktree",
-				})
-				continue
+				if recordOverlap([]string{relPath}, "worktree") {
+					continue
+				}
 			}
 			if len(myTrain) > 0 {
 				key := canonicalWT(sib.WorktreePath)
@@ -2795,8 +2997,12 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 						OverlapPaths:   ov,
 						Source:         "serial_merge_train",
 					})
+					continue
 				}
 			}
+		}
+		if sibAdv != nil {
+			advisory = append(advisory, *sibAdv)
 		}
 	}
 
@@ -2807,6 +3013,7 @@ func CheckEditGuard(ctx context.Context, st *store.Store, targetPath, cwd, expli
 		WorktreePath: wtPath,
 		RelPath:      relPath,
 		Blocked:      blocked,
+		Advisory:     advisory,
 	}, nil
 }
 
@@ -2852,10 +3059,12 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 	selfID := resolveSelfSessionID(active, explicitSessionID, canonRoot, canonWT)
 	now := time.Now().UTC()
 	stalledAfter := reconcile.StalledThreshold()
+	policyCfg := LoadRepoPolicyConfig(repoRoot)
 	myTrain := matchingSerialTrainPrefixesForRepo(repoRoot, files)
 	cachedChanged := make(map[string][]string)
 
 	var blocked []GuardConflict
+	var advisory []GuardConflict
 	for _, sib := range active {
 		if selfID == "" && canonicalWT(sib.WorktreePath) == canonWT {
 			continue
@@ -2886,24 +3095,56 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 			}
 		}
 
+		diffWorktree := strings.TrimSpace(sib.WorktreePath) != "" && canonicalWT(sib.WorktreePath) != canonWT
+		sibAdvSeen := make(map[string]struct{})
+		var sibAdvPaths []string
+		sibAdvSource := ""
+		addAdvisoryPaths := func(paths []string, src string) {
+			if sibAdvSource == "" {
+				sibAdvSource = src
+			}
+			for _, p := range paths {
+				if _, dup := sibAdvSeen[p]; !dup {
+					sibAdvSeen[p] = struct{}{}
+					sibAdvPaths = append(sibAdvPaths, p)
+				}
+			}
+		}
+
+		// handleOverlap returns true if a hard block was recorded for this sibling.
+		handleOverlap := func(ov []string, src string) bool {
+			if len(ov) == 0 {
+				return false
+			}
+			if !diffWorktree {
+				blocked = append(blocked, GuardConflict{
+					OtherSessionID: sib.SessionID,
+					Branch:         sib.Branch,
+					OverlapPaths:   ov,
+					Source:         src,
+				})
+				return true
+			}
+			hard, adv := partitionAdvisoryOverlaps(ov, policyCfg)
+			if len(hard) > 0 {
+				blocked = append(blocked, GuardConflict{
+					OtherSessionID: sib.SessionID,
+					Branch:         sib.Branch,
+					OverlapPaths:   hard,
+					Source:         src,
+				})
+				return true
+			}
+			addAdvisoryPaths(adv, src)
+			return false
+		}
+
 		// Check non-broad exact claims, live touched, Serial Merge Train prefixes, and live sibling worktree changes.
-		if ov := findNonBroadClaimOverlaps(checkFiles, sib.ClaimedPaths); len(ov) > 0 {
-			blocked = append(blocked, GuardConflict{
-				OtherSessionID: sib.SessionID,
-				Branch:         sib.Branch,
-				OverlapPaths:   ov,
-				Source:         "claimed",
-			})
+		if handleOverlap(findNonBroadClaimOverlaps(checkFiles, sib.ClaimedPaths), "claimed") {
 			continue
 		}
 		activeTouched := liveTouchedPaths(ctx, sib, canonWT, cachedChanged)
-		if ov := findPathOverlaps(checkFiles, activeTouched); len(ov) > 0 {
-			blocked = append(blocked, GuardConflict{
-				OtherSessionID: sib.SessionID,
-				Branch:         sib.Branch,
-				OverlapPaths:   ov,
-				Source:         "touched",
-			})
+		if handleOverlap(findPathOverlaps(checkFiles, activeTouched), "touched") {
 			continue
 		}
 		if len(sibTrain) > 0 {
@@ -2917,20 +3158,14 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 				continue
 			}
 		}
-		if sib.WorktreePath != "" && canonicalWT(sib.WorktreePath) != canonWT {
+		if diffWorktree {
 			key := canonicalWT(sib.WorktreePath)
 			sibChanged, ok := cachedChanged[key]
 			if !ok {
 				sibChanged = reconcile.ListWorktreeChangedFiles(ctx, sib.WorktreePath)
 				cachedChanged[key] = sibChanged
 			}
-			if ov := findPathOverlaps(checkFiles, sibChanged); len(ov) > 0 {
-				blocked = append(blocked, GuardConflict{
-					OtherSessionID: sib.SessionID,
-					Branch:         sib.Branch,
-					OverlapPaths:   ov,
-					Source:         "worktree",
-				})
+			if handleOverlap(findPathOverlaps(checkFiles, sibChanged), "worktree") {
 				continue
 			}
 			if len(sibTrain) > 0 {
@@ -2941,8 +3176,18 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 						OverlapPaths:   ov,
 						Source:         "serial_merge_train",
 					})
+					continue
 				}
 			}
+		}
+		if len(sibAdvPaths) > 0 {
+			sort.Strings(sibAdvPaths)
+			advisory = append(advisory, GuardConflict{
+				OtherSessionID: sib.SessionID,
+				Branch:         sib.Branch,
+				OverlapPaths:   sibAdvPaths,
+				Source:         sibAdvSource,
+			})
 		}
 	}
 
@@ -2954,6 +3199,7 @@ func checkFilesAgainstSiblings(ctx context.Context, st *store.Store, repoRoot, w
 		WorktreePath: wtPath,
 		StagedFiles:  files,
 		Blocked:      blocked,
+		Advisory:     advisory,
 	}, nil
 }
 

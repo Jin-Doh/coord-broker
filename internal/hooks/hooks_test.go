@@ -1333,18 +1333,21 @@ func TestSerialMergeTrainGuard(t *testing.T) {
 	for _, f := range []string{
 		"db/migrations/00017_b.sql",
 		"deploy/k8s/app.yaml",
-		"contracts/openapi.json",
 	} {
 		res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, f), repo, "self-train")
 		if err != nil || res.Allowed || len(res.Blocked) == 0 {
 			t.Fatalf("expected Serial Merge Train block for %s, got %+v err=%v", f, res, err)
 		}
-		if f != "contracts/openapi.json" && res.Blocked[0].Source != "serial_merge_train" {
+		if res.Blocked[0].Source != "serial_merge_train" {
 			t.Fatalf("expected source=serial_merge_train for %s, got %+v", f, res.Blocked[0])
 		}
 	}
+	// Cross-worktree openapi.json defaults to advisory-only until added to serial_merge_train_prefixes.
+	if res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "contracts/openapi.json"), repo, "self-train"); err != nil || !res.Allowed || len(res.Advisory) == 0 {
+		t.Fatalf("expected cross-worktree contracts/openapi.json advisory-allowed before .coord-policy.json, got %+v err=%v", res, err)
+	}
 
-	// Repo-specific serial merge train prefix via .coord-policy.json (e.g. core/db/migrations).
+	// Repo-specific serial merge train prefix via .coord-policy.json (e.g. core/db/migrations, contracts/openapi.json).
 	if res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "core/db/migrations/00017_b.sql"), repo, "self-train"); err != nil || !res.Allowed {
 		t.Fatalf("expected core/db/migrations/00017_b.sql allowed before .coord-policy.json, got %+v err=%v", res, err)
 	}
@@ -1353,6 +1356,9 @@ func TestSerialMergeTrainGuard(t *testing.T) {
 	}
 	if res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "core/db/migrations/00017_b.sql"), repo, "self-train"); err != nil || res.Allowed || len(res.Blocked) == 0 || res.Blocked[0].Source != "serial_merge_train" {
 		t.Fatalf("expected .coord-policy.json serial_merge_train block for core/db/migrations/00017_b.sql, got %+v err=%v", res, err)
+	}
+	if res, err := CheckEditGuard(context.Background(), st, filepath.Join(repo, "contracts/openapi.json"), repo, "self-train"); err != nil || res.Allowed || len(res.Blocked) == 0 || len(res.Advisory) != 0 {
+		t.Fatalf("expected .coord-policy.json serial_merge_train hard block for contracts/openapi.json, got %+v err=%v", res, err)
 	}
 
 	// Unrelated file remains allowed.

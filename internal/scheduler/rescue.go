@@ -97,7 +97,12 @@ var (
 	reMRTxt           = regexp.MustCompile(`(?i)\b(?:mr|merge[ _]request)[\s!#:=]+(\d+)\b`)
 	reMRBang          = regexp.MustCompile(`(?:^|\s)!(\d+)\b`)
 	reGitLabMutateCmd = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:glab\s+(?:mr\s+(?:create|merge|approve|reopen|update)|ci\s+(?:run|retry|trigger)|pipeline\s+(?:run|retry|trigger)))\b`)
-	reDeployCmd       = regexp.MustCompile(`(?i)\b(kubectl\s+rollout|helm\s+upgrade|terraform\s+apply|podman\s+(?:pull|auto-update)|systemctl\s+(?:--user\s+)?restart)\b|(?:^|[;&|]\s*)(?:\./|scripts/|deploy/)deploy[-_a-z0-9./]*\b`)
+	reDeployCmd             = regexp.MustCompile(`(?i)\b(kubectl\s+rollout|helm\s+upgrade|terraform\s+apply|podman\s+(?:pull|auto-update)|systemctl\s+(?:--user\s+)?restart)\b|(?:^|[;&|]\s*)(?:nohup\s+)?(?:\./|scripts/|deploy/)deploy[-_a-z0-9./]*\b`)
+	reKubectlRolloutStatus  = regexp.MustCompile(`(?i)\bkubectl\s+rollout\s+status\b`)
+	reDeployCompletedOutput = regexp.MustCompile(`(?i)(?:\bsuccessfully\s+rolled\s+out\b|\bapply\s+complete\b|\bhas\s+been\s+upgraded\b|\bstatus:\s*(?:deployed|succeeded|completed|active)\b|\bactive\s*\(running\))`)
+	reDeployLastLineDone    = regexp.MustCompile(`(?i)^\s*(?:active|completed|done|finished|succeeded|restarted)\b[.\s!]*$`)
+	reDeployAsyncOutput     = regexp.MustCompile(`(?i)(?:\bwaiting(?:\s+for|\.{2,})|\brollout\b[^\n]*\bwaiting\b|\bin\s+progress\b|\bqueued\b|\bpending\b|\bbackground(?:ed)?\b|\bjob\s+started\b|\bdeployment\b[^\n]*\bcreated\b|\bstatus:\s*running\b|\bupdated\s+replicas\s+are\s+available\b)`)
+	reDeployNohupCmd        = regexp.MustCompile(`(?i)(?:^|[;&|\n]\s*)nohup\b`)
 	reReadOnlyCmd     = regexp.MustCompile(`(?i)^\s*(?:git\s+(?:-C\s+\S+\s+)?(?:status|grep|log|diff|show|branch|rev-parse|fetch|ls-files)|ls|ll|cat|head|tail|wc|grep|egrep|fgrep|rg|fd|jq|awk|sed|sort|uniq|cut|tr|diff|find|echo|printf|pwd|stat|file|which)\b`)
 	reCoordReadOnly   = regexp.MustCompile(`(?i)^\s*(?:\S*/)?coord-broker\s+(?:status|goal\s+status|train\s+status|invariant\s+list|snapshot\s+list|mesh\s+status)\b`)
 	rePythonFilterCmd = regexp.MustCompile(`(?i)^\s*(?:\S*/)?python3?(?:\.\d+)?\s+(?:-c\b|-m\s+json\.tool\b)`)
@@ -343,8 +348,77 @@ func ExtractInferredPendingExternal(cmdLine string, exitCode int, output string,
 		}
 	}
 
-	if reDeployCmd.MatchString(cmdLine) {
-		return &model.PendingExternal{Kind: "deploy", Ref: strings.TrimSpace(cmdLine), Note: "inferred deploy operation", StartedAt: now}
+	if shouldInferPendingDeploy(cmdLine, output) {
+		return &model.PendingExternal{Kind: "deploy", Ref: sanitizePendingRef(cmdLine), Note: "inferred deploy operation", StartedAt: now}
 	}
 	return nil
+}
+
+const maxPendingRefRunes = 80
+
+// sanitizePendingRef collapses whitespace/newlines to single spaces and caps the result at 80 runes
+// so multiline shell scripts never pollute pending_external.ref or Stop Guard banners.
+func sanitizePendingRef(raw string) string {
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	runes := []rune(collapsed)
+	if len(runes) > maxPendingRefRunes {
+		return string(runes[:maxPendingRefRunes])
+	}
+	return collapsed
+}
+
+func isDeployOutputCompleted(output string) bool {
+	trimmed := strings.TrimSpace(output)
+	if trimmed == "" {
+		return false
+	}
+	if reDeployCompletedOutput.MatchString(trimmed) {
+		return true
+	}
+	lines := strings.Split(trimmed, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		return reDeployLastLineDone.MatchString(line)
+	}
+	return false
+}
+
+func isBackgroundedDeployCmd(cmdLine string) bool {
+	unquoted := stripQuotedBodies(cmdLine)
+	if reDeployNohupCmd.MatchString(unquoted) {
+		return true
+	}
+	trimmed := strings.TrimRight(unquoted, " \t\r\n")
+	if !strings.HasSuffix(trimmed, "&") {
+		return false
+	}
+	if len(trimmed) >= 2 {
+		prev := trimmed[len(trimmed)-2]
+		if prev == '&' || prev == '>' || prev == '<' {
+			return false
+		}
+	}
+	return true
+}
+
+func shouldInferPendingDeploy(cmdLine, output string) bool {
+	if !reDeployCmd.MatchString(cmdLine) {
+		return false
+	}
+	if isDeployOutputCompleted(output) {
+		return false
+	}
+	if isBackgroundedDeployCmd(cmdLine) {
+		return true
+	}
+	if reDeployAsyncOutput.MatchString(output) {
+		return true
+	}
+	if reKubectlRolloutStatus.MatchString(cmdLine) && strings.TrimSpace(output) != "" {
+		return true
+	}
+	return false
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -299,6 +300,144 @@ func TestModeBRescueAllFiveGatesAndExtractor(t *testing.T) {
 	}
 	if pe := ExtractInferredPendingExternal("kubectl rollout status deploy/app-server", 0, "Waiting...", now); pe == nil || pe.Kind != "deploy" {
 		t.Fatalf("expected deploy inference for kubectl rollout, got %+v", pe)
+	}
+}
+
+func TestExtractInferredPendingExternalDeployFrictionAndRefSanitization(t *testing.T) {
+	now := time.Now().UTC()
+
+	// Synchronous completed deploys MUST NOT register pending_external(kind="deploy").
+	syncCases := []struct {
+		name   string
+		cmd    string
+		output string
+	}{
+		{
+			name:   "ssh_systemctl_restart_empty_output",
+			cmd:    `ssh prod-host 'sudo systemctl restart coord-broker'`,
+			output: "",
+		},
+		{
+			name:   "ssh_systemctl_restart_multiline_active_running",
+			cmd:    "ssh prod-host '\n  systemctl restart app-server &&\n  systemctl status app-server --no-pager\n'",
+			output: "● app-server.service - App Server\n   Active: active (running) since Fri 2026-12-25 12:00:00 UTC; 1s ago\n",
+		},
+		{
+			name:   "ssh_systemctl_restart_done",
+			cmd:    `ssh prod-host 'systemctl restart app-server && echo done'`,
+			output: "done\n",
+		},
+		{
+			name:   "ssh_systemctl_is_active",
+			cmd:    `ssh prod-host 'systemctl restart app-server && systemctl is-active app-server'`,
+			output: "active\n",
+		},
+		{
+			name:   "ssh_quoted_ampersand_not_background",
+			cmd:    `ssh prod-host 'echo "a & b" && systemctl restart app-server'`,
+			output: "a & b\n",
+		},
+		{
+			name:   "helm_upgrade_sync_completed",
+			cmd:    `helm upgrade --install app ./charts/app`,
+			output: "Release \"app\" has been upgraded. Happy Helming!\nSTATUS: deployed\n",
+		},
+		{
+			name:   "helm_upgrade_empty_output",
+			cmd:    `helm upgrade --install app ./charts/app`,
+			output: "",
+		},
+		{
+			name:   "terraform_apply_complete",
+			cmd:    `terraform apply -auto-approve`,
+			output: "Apply complete! Resources: 1 added, 0 changed, 0 destroyed.\n",
+		},
+		{
+			name:   "kubectl_rollout_finished_after_waiting",
+			cmd:    `kubectl rollout status deploy/app-server`,
+			output: "Waiting for deployment \"app-server\" rollout to finish: 0 of 1 updated replicas are available...\ndeployment \"app-server\" successfully rolled out\n",
+		},
+		{
+			name:   "deploy_script_completed",
+			cmd:    `./deploy/rollout.sh --env staging`,
+			output: "Starting rollout...\ncompleted\n",
+		},
+	}
+	for _, tc := range syncCases {
+		if pe := ExtractInferredPendingExternal(tc.cmd, 0, tc.output, now); pe != nil {
+			t.Fatalf("case %s: expected nil for sync deploy, got %+v", tc.name, pe)
+		}
+	}
+
+	// Genuine async / backgrounded / waiting deploys MUST register pending_external(kind="deploy").
+	asyncCases := []struct {
+		name   string
+		cmd    string
+		output string
+	}{
+		{
+			name:   "kubectl_rollout_waiting_ellipsis",
+			cmd:    `kubectl rollout status deploy/app-server`,
+			output: "Waiting...",
+		},
+		{
+			name:   "kubectl_rollout_waiting_for",
+			cmd:    `kubectl rollout status deploy/app-server`,
+			output: `Waiting for deployment "app-server" rollout to finish: 0 of 1 updated replicas are available...`,
+		},
+		{
+			name:   "deploy_script_in_progress",
+			cmd:    `./deploy/release.sh --env prod`,
+			output: "Deployment release-42 created\nstatus: running\n",
+		},
+		{
+			name:   "deploy_script_queued",
+			cmd:    `deploy/deploy-canary.sh`,
+			output: "Release queued for canary cluster",
+		},
+		{
+			name:   "deploy_script_job_started_background",
+			cmd:    `scripts/deploy-worker.sh`,
+			output: "Job started in background",
+		},
+		{
+			name:   "nohup_deploy",
+			cmd:    `nohup ./deploy/rollout.sh >/tmp/deploy.log 2>&1 &`,
+			output: "",
+		},
+		{
+			name:   "trailing_ampersand_deploy",
+			cmd:    `./deploy/rollout.sh --env staging &`,
+			output: "",
+		},
+	}
+	for _, tc := range asyncCases {
+		pe := ExtractInferredPendingExternal(tc.cmd, 0, tc.output, now)
+		if pe == nil || pe.Kind != "deploy" {
+			t.Fatalf("case %s: expected pending deploy, got %+v", tc.name, pe)
+		}
+	}
+
+	// Multiline bash deploy command ref MUST collapse whitespace/newlines and cap at 80 runes.
+	multilineCmd := "nohup ./deploy/rollout.sh \\\n\t--env   production \\\n\t--service   very-long-service-name-for-testing-truncation \\\n\t--region ap-northeast-2 &\n"
+	pe := ExtractInferredPendingExternal(multilineCmd, 0, "", now)
+	if pe == nil || pe.Kind != "deploy" {
+		t.Fatalf("expected pending deploy for multiline backgrounded command, got %+v", pe)
+	}
+	if len([]rune(pe.Ref)) > 80 {
+		t.Fatalf("expected Ref capped at 80 runes, got %d (%q)", len([]rune(pe.Ref)), pe.Ref)
+	}
+	for _, bad := range []string{"\n", "\r", "\t", "  "} {
+		if strings.Contains(pe.Ref, bad) {
+			t.Fatalf("expected sanitized Ref without %q, got %q", bad, pe.Ref)
+		}
+	}
+
+	// Direct multibyte UTF-8 rune cap check on sanitizePendingRef.
+	korean := "배포   스크립트\n\t" + "가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차카타파하가나다라마바사아자차카타파하"
+	sanitized := sanitizePendingRef(korean)
+	if len([]rune(sanitized)) != 80 {
+		t.Fatalf("expected 80 runes for long UTF-8 input, got %d (%q)", len([]rune(sanitized)), sanitized)
 	}
 }
 
