@@ -45,31 +45,31 @@ type PendingExternal struct {
 
 // SessionRecord is the shared registry entry for an active Antigravity/CLI session.
 type SessionRecord struct {
-	SessionID         string           `json:"session_id"`
-	RepoRoot          string           `json:"repo_root"`
-	WorktreePath      string           `json:"worktree_path"`
-	Branch            string           `json:"branch"`
-	Title             string           `json:"title,omitempty"`
-	BaseCommitSHA     string           `json:"base_commit_sha,omitempty"`
-	BehindMain        int              `json:"behind_main"`
-	Status            string           `json:"status"`
-	Summary           string           `json:"summary"`
-	ClaimedPaths      []string         `json:"claimed_paths"`
-	TouchedPaths      []string         `json:"touched_paths,omitempty"`
-	ClaimedResources  []string         `json:"claimed_resources"`
-	DelegatedIssues   []DelegatedIssue `json:"delegated_issues"`
-	PendingExternal   *PendingExternal `json:"pending_external,omitempty"`
+	SessionID            string           `json:"session_id"`
+	RepoRoot             string           `json:"repo_root"`
+	WorktreePath         string           `json:"worktree_path"`
+	Branch               string           `json:"branch"`
+	Title                string           `json:"title,omitempty"`
+	BaseCommitSHA        string           `json:"base_commit_sha,omitempty"`
+	BehindMain           int              `json:"behind_main"`
+	Status               string           `json:"status"`
+	Summary              string           `json:"summary"`
+	ClaimedPaths         []string         `json:"claimed_paths"`
+	TouchedPaths         []string         `json:"touched_paths,omitempty"`
+	ClaimedResources     []string         `json:"claimed_resources"`
+	DelegatedIssues      []DelegatedIssue `json:"delegated_issues"`
+	PendingExternal      *PendingExternal `json:"pending_external,omitempty"`
 	RunState             string           `json:"run_state,omitempty"`
 	LastActiveAt         *time.Time       `json:"last_active_at,omitempty"`
 	ParentConversationID string           `json:"parent_conversation_id,omitempty"`
 	HostID               string           `json:"host_id,omitempty"`
-	ProjectID         string           `json:"project_id,omitempty"`
-	EnvironmentID     string           `json:"environment_id,omitempty"`
-	LineageID         string           `json:"lineage_id,omitempty"`
-	Generation        int              `json:"generation,omitempty"`
-	T0DirtyUnverified bool             `json:"t0_dirty_unverified,omitempty"`
-	UpdatedAt         time.Time        `json:"updated_at"`
-	HeartbeatAt       time.Time        `json:"heartbeat_at"`
+	ProjectID            string           `json:"project_id,omitempty"`
+	EnvironmentID        string           `json:"environment_id,omitempty"`
+	LineageID            string           `json:"lineage_id,omitempty"`
+	Generation           int              `json:"generation,omitempty"`
+	T0DirtyUnverified    bool             `json:"t0_dirty_unverified,omitempty"`
+	UpdatedAt            time.Time        `json:"updated_at"`
+	HeartbeatAt          time.Time        `json:"heartbeat_at"`
 }
 
 // ResourceLock represents an exclusive non-file shared resource lease.
@@ -260,9 +260,9 @@ type InvariantRecord struct {
 	OwnerSession    string          `json:"owner_session"`
 	OriginNodeID    string          `json:"origin_node_id,omitempty"`
 	AuthorityClass  string          `json:"authority_class"`
-	Source          string          `json:"source"` // session_declared | qa_failure | prod_incident | repo_contract
-	State           string          `json:"state"`  // shadow | active | quarantined | graduated | expired
-	Tier            string          `json:"tier"`   // T0 | T1 | T2
+	Source          string          `json:"source"`   // session_declared | qa_failure | prod_incident | repo_contract
+	State           string          `json:"state"`    // shadow | active | quarantined | graduated | expired
+	Tier            string          `json:"tier"`     // T0 | T1 | T2
 	Severity        string          `json:"severity"` // advisory | warn | block
 	Kind            string          `json:"kind"`     // ast_call_contract | sql_rls_contract | route_acl_contract | pattern_guard | exec_probe
 	TargetGlobs     []string        `json:"target_globs"`
@@ -404,16 +404,16 @@ type DecisionCard struct {
 
 // AutonomyBudget tracks atomic per-repo/global autonomy consumption.
 type AutonomyBudget struct {
-	Scope             string    `json:"scope"`
-	AutoPRsHour       int       `json:"auto_prs_hour"`
-	MaxAutoPRsHour    int       `json:"max_auto_prs_hour"`
-	AutoDeploysL1Day  int       `json:"auto_deploys_l1_day"`
-	AutoDeploysL2Day  int       `json:"auto_deploys_l2_day"`
-	TokensUsedDay     int64     `json:"tokens_used_day"`
-	MaxTokensDay      int64     `json:"max_tokens_day"`
-	ActiveHealers     int       `json:"active_healers"`
-	MaxActiveHealers  int       `json:"max_active_healers"`
-	WindowResetAt     time.Time `json:"window_reset_at"`
+	Scope            string    `json:"scope"`
+	AutoPRsHour      int       `json:"auto_prs_hour"`
+	MaxAutoPRsHour   int       `json:"max_auto_prs_hour"`
+	AutoDeploysL1Day int       `json:"auto_deploys_l1_day"`
+	AutoDeploysL2Day int       `json:"auto_deploys_l2_day"`
+	TokensUsedDay    int64     `json:"tokens_used_day"`
+	MaxTokensDay     int64     `json:"max_tokens_day"`
+	ActiveHealers    int       `json:"active_healers"`
+	MaxActiveHealers int       `json:"max_active_healers"`
+	WindowResetAt    time.Time `json:"window_reset_at"`
 }
 
 // SleepTicket tracks a zero-token reactive wakeup or rescue respawn ticket (Axis 2).
@@ -421,7 +421,7 @@ type SleepTicket struct {
 	TicketID           string          `json:"ticket_id"`
 	SessionID          string          `json:"session_id"`
 	RepoRoot           string          `json:"repo_root"`
-	State              string          `json:"state"` // ARMED | TRIGGERED | DISPATCHING | WOKEN | RESPAWNED | CANCELED | EXPIRED | DEAD_LETTER
+	State              string          `json:"state"`          // ARMED | TRIGGERED | DISPATCHING | WOKEN | RESPAWNED | CANCELED | EXPIRED | DEAD_LETTER
 	PredicateMode      string          `json:"predicate_mode"` // ANY | ALL
 	Predicate          json.RawMessage `json:"predicate"`
 	ResumePrompt       string          `json:"resume_prompt,omitempty"`
@@ -477,7 +477,7 @@ type SessionInjection struct {
 type DoomLoopSignal struct {
 	EventID         string `json:"event_id"`
 	SessionID       string `json:"session_id"`
-	Severity        string `json:"severity"` // warn | hard_loop | migrate_required
+	Severity        string `json:"severity"`  // warn | hard_loop | migrate_required
 	LoopKind        string `json:"loop_kind"` // error_repeat | edit_oscillation | entropy_thrash | context_rot
 	SignatureHash   string `json:"signature_hash"`
 	RecommendAction string `json:"recommend_action"` // nudge | deny_sig | rewind_last_green | checkpoint_and_migrate
@@ -648,15 +648,15 @@ type ShadowTreeSnapshot struct {
 
 // ASTMergeInput carries 3-blob state into On-Demand ResolveASTMerge (Axis 1 <-> Axis 3).
 type ASTMergeInput struct {
-	RelPath     string   `json:"rel_path"`
-	Language    string   `json:"language"` // go | ts
-	BaseOID     string   `json:"base_oid"`
-	OursOID     string   `json:"ours_oid"`
-	TheirsOID   string   `json:"theirs_oid"`
-	BaseContent []byte   `json:"-"`
-	OursContent []byte   `json:"-"`
-	TheirsContent []byte `json:"-"`
-	HubFuncs    []string `json:"hub_funcs,omitempty"`
+	RelPath       string   `json:"rel_path"`
+	Language      string   `json:"language"` // go | ts
+	BaseOID       string   `json:"base_oid"`
+	OursOID       string   `json:"ours_oid"`
+	TheirsOID     string   `json:"theirs_oid"`
+	BaseContent   []byte   `json:"-"`
+	OursContent   []byte   `json:"-"`
+	TheirsContent []byte   `json:"-"`
+	HubFuncs      []string `json:"hub_funcs,omitempty"`
 }
 
 // ASTMergeResult returns a verified deterministic AST merge or a semantic conflict error code.
@@ -670,24 +670,24 @@ type ASTMergeResult struct {
 
 // HealingJob tracks a closed-loop autonomous self-healing lifecycle (Axis 6).
 type HealingJob struct {
-	JobID            string          `json:"job_id"`
-	IncidentID       string          `json:"incident_id"`
-	Fingerprint      string          `json:"fingerprint"`
-	RepoUID          string          `json:"repo_uid"`
-	Service          string          `json:"service"`
-	Tier             string          `json:"tier"` // L0 | L1 | L2 | L3
-	State            string          `json:"state"`
-	OwnerNode        string          `json:"owner_node,omitempty"`
-	FenceToken       int64           `json:"fence_token"`
-	WorkerSessionID  string          `json:"worker_session_id,omitempty"`
-	QASessionID      string          `json:"qa_session_id,omitempty"`
-	HeadSHA          string          `json:"head_sha,omitempty"`
-	DiffTreeHash     string          `json:"diff_tree_hash,omitempty"`
-	QAVerdict        json.RawMessage `json:"qa_verdict,omitempty"`
-	RetryCount       int             `json:"retry_count"`
-	SpawnDepth       int             `json:"spawn_depth"`
-	CreatedAt        time.Time       `json:"created_at"`
-	UpdatedAt        time.Time       `json:"updated_at"`
+	JobID           string          `json:"job_id"`
+	IncidentID      string          `json:"incident_id"`
+	Fingerprint     string          `json:"fingerprint"`
+	RepoUID         string          `json:"repo_uid"`
+	Service         string          `json:"service"`
+	Tier            string          `json:"tier"` // L0 | L1 | L2 | L3
+	State           string          `json:"state"`
+	OwnerNode       string          `json:"owner_node,omitempty"`
+	FenceToken      int64           `json:"fence_token"`
+	WorkerSessionID string          `json:"worker_session_id,omitempty"`
+	QASessionID     string          `json:"qa_session_id,omitempty"`
+	HeadSHA         string          `json:"head_sha,omitempty"`
+	DiffTreeHash    string          `json:"diff_tree_hash,omitempty"`
+	QAVerdict       json.RawMessage `json:"qa_verdict,omitempty"`
+	RetryCount      int             `json:"retry_count"`
+	SpawnDepth      int             `json:"spawn_depth"`
+	CreatedAt       time.Time       `json:"created_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
 }
 
 // RemoteIncidentSignal conveys a redacted production/staging failure to Axis 4 & Axis 6.
@@ -726,4 +726,32 @@ type SyncEvent struct {
 	Op         string          `json:"op"` // upsert | delete
 	Payload    json.RawMessage `json:"payload"`
 	Sig        string          `json:"sig,omitempty"`
+}
+
+// HookDenialRecord records a single redacted hook denial event for friction telemetry.
+type HookDenialRecord struct {
+	ID        int64     `json:"id,omitempty"`
+	SessionID string    `json:"session_id"`
+	RepoRoot  string    `json:"repo_root,omitempty"`
+	HookEvent string    `json:"hook_event"`
+	Rule      string    `json:"rule"`
+	Target    string    `json:"target,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// FrictionRuleStat aggregates hook denial counts for a single (hook_event, rule) pair.
+type FrictionRuleStat struct {
+	HookEvent string `json:"hook_event"`
+	Rule      string `json:"rule"`
+	Count     int    `json:"count"`
+}
+
+// FrictionSummary aggregates hook denial telemetry over a lookback window.
+type FrictionSummary struct {
+	Since    time.Time          `json:"since"`
+	RepoRoot string             `json:"repo_root,omitempty"`
+	Total    int                `json:"total"`
+	ByRule   []FrictionRuleStat `json:"by_rule"`
+	Recent   []HookDenialRecord `json:"recent"`
 }

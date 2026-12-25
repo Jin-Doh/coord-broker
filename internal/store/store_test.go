@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -1374,16 +1375,16 @@ func TestMarkSessionDoneAtomicCleanupAndNonResurrection(t *testing.T) {
 		t.Fatalf("expected CONSTITUTION_AMENDMENT untouched, got %q err=%v", constStatus, err)
 	}
 
-	// RecordTouchedPath MUST NOT resurrect a done session.
-	if err := st.RecordTouchedPath("sess-a", "/repo/a", "/repo/a/wt-a", "feat/a", "sha2", 0, "core/zombie.go"); err != nil {
+	// RecordTouchedPath on a previously done session reopens it to implementing with fresh touched_paths.
+	if err := st.RecordTouchedPath("sess-a", "/repo/a", "/repo/a/wt-a", "feat/a", "sha2", 0, "core/resumed.go"); err != nil {
 		t.Fatalf("RecordTouchedPath(done): %v", err)
 	}
-	stillDone, err := st.GetSession("sess-a")
+	reopened, err := st.GetSession("sess-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stillDone.Status != model.StatusDone || len(stillDone.TouchedPaths) != 0 {
-		t.Fatalf("RecordTouchedPath resurrected done session: %+v", stillDone)
+	if reopened.Status != model.StatusImplementing || len(reopened.TouchedPaths) != 1 || reopened.TouchedPaths[0] != "core/resumed.go" {
+		t.Fatalf("RecordTouchedPath did not reopen done session cleanly: %+v", reopened)
 	}
 
 	// Explicit UpsertSession re-registers normally.
@@ -1742,8 +1743,8 @@ func TestSchemaMigrationV7DecisionQueue(t *testing.T) {
 	defer func() { _ = stMigrated.Close() }()
 
 	var ver int
-	if err := stMigrated.DB().QueryRow(`PRAGMA user_version;`).Scan(&ver); err != nil || ver != 7 {
-		t.Fatalf("expected user_version=7 after migration, got %d err=%v", ver, err)
+	if err := stMigrated.DB().QueryRow(`PRAGMA user_version;`).Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("expected user_version=%d after migration, got %d err=%v", schemaVersion, ver, err)
 	}
 	var (
 		title     string
@@ -1783,5 +1784,276 @@ func TestSchemaMigrationV7DecisionQueue(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Fatalf("DecisionCard JSON missing %s: %s", want, s)
 		}
+	}
+}
+
+func TestSchemaMigrationV7ToV8HookDenialsAndIndex(t *testing.T) {
+	ctx := context.Background()
+	legacyPath := filepath.Join(t.TempDir(), "legacy-v7.db")
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatalf("sql.Open(v7): %v", err)
+	}
+	v7DDL := []string{
+		`CREATE TABLE session_goals (
+			goal_id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			repo_root TEXT NOT NULL DEFAULT '',
+			worktree_path TEXT NOT NULL DEFAULT '',
+			branch TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL DEFAULT '',
+			assurance TEXT NOT NULL DEFAULT 'local',
+			state TEXT NOT NULL DEFAULT 'locked',
+			contract_hash TEXT NOT NULL,
+			basis_json TEXT NOT NULL DEFAULT '[]',
+			obligations_json TEXT NOT NULL DEFAULT '[]',
+			last_verdict TEXT NOT NULL DEFAULT 'INCOMPLETE',
+			last_snapshot_id TEXT NOT NULL DEFAULT '',
+			last_head_sha TEXT NOT NULL DEFAULT '',
+			last_run_id TEXT NOT NULL DEFAULT '',
+			last_verified_at TEXT NOT NULL DEFAULT '',
+			unlocked_by TEXT NOT NULL DEFAULT '',
+			unlock_reason TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);`,
+		`PRAGMA user_version = 7;`,
+	}
+	for _, stmt := range v7DDL {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("v7 DDL %q: %v", stmt, err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw v7 DB: %v", err)
+	}
+
+	// Verify OpenReadOnly + SummarizeHookFriction on pre-v8 DB (no hook_denials table) fails gracefully.
+	roPre, err := OpenReadOnly(legacyPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly(pre-v8): %v", err)
+	}
+	preSum, err := roPre.SummarizeHookFriction(ctx, "", time.Time{}, 10)
+	_ = roPre.Close()
+	if err != nil || preSum.Total != 0 {
+		t.Fatalf("expected graceful empty summary on pre-v8 read-only DB, got total=%d err=%v", preSum.Total, err)
+	}
+
+	// Open normally -> must migrate v7 -> v8 with hook_denials table + indexes + session_goals index.
+	st, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("Open(v7->v8): %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	var ver int
+	if err := st.DB().QueryRow(`PRAGMA user_version;`).Scan(&ver); err != nil || ver != 8 {
+		t.Fatalf("expected user_version=8 after migration, got %d err=%v", ver, err)
+	}
+	for _, idx := range []string{
+		"idx_hook_denials_created_rule",
+		"idx_hook_denials_repo_created",
+		"idx_session_goals_repo_branch_state",
+	} {
+		var cnt int
+		if err := st.DB().QueryRow(
+			`SELECT COUNT(1) FROM sqlite_master WHERE type='index' AND name = ?`, idx,
+		).Scan(&cnt); err != nil || cnt != 1 {
+			t.Fatalf("expected index %s after v8 migration, count=%d err=%v", idx, cnt, err)
+		}
+	}
+}
+
+func TestRecordHookDenialRedactionTruncationRetentionAndReadOnlySummary(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "friction.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	repoA := filepath.Join(t.TempDir(), "repo-a")
+	repoB := filepath.Join(t.TempDir(), "repo-b")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	fakeGH := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+	fakeBearer := "Authorization: Bearer " + "eyJhbGciOiJIUzI1NiJ9.syntheticpayload123456"
+	fakePass := "password=" + "SyntheticPass987654"
+
+	// Overlong multibyte target (>120 runes) & reason (>240 runes) containing synthetic secrets.
+	longTarget := strings.Repeat("한글경로/", 35) + fakeGH
+	longReason := "blocked " + fakeBearer + " and " + fakePass + " " + strings.Repeat("상세설명", 80)
+
+	if err := st.RecordHookDenial(ctx, model.HookDenialRecord{
+		SessionID: "sess-1",
+		RepoRoot:  repoA,
+		HookEvent: "PreToolUse",
+		Rule:      "secret_guard",
+		Target:    longTarget,
+		Reason:    longReason,
+		CreatedAt: now.Add(-10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("RecordHookDenial(1): %v", err)
+	}
+	if err := st.RecordHookDenial(ctx, model.HookDenialRecord{
+		SessionID: "sess-1",
+		RepoRoot:  repoA,
+		HookEvent: "PreToolUse",
+		Rule:      "secret_guard",
+		Target:    "git push origin main",
+		Reason:    "unverified goal",
+		CreatedAt: now.Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("RecordHookDenial(2): %v", err)
+	}
+	if err := st.RecordHookDenial(ctx, model.HookDenialRecord{
+		SessionID: "sess-2",
+		RepoRoot:  repoA,
+		HookEvent: "Stop",
+		Rule:      "stop_guard",
+		Target:    "response",
+		Reason:    "false wait detected",
+		CreatedAt: now.Add(-2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("RecordHookDenial(3): %v", err)
+	}
+	if err := st.RecordHookDenial(ctx, model.HookDenialRecord{
+		SessionID: "sess-3",
+		RepoRoot:  repoB,
+		HookEvent: "PreToolUse",
+		Rule:      "delivery_gate",
+		Target:    "mr_create",
+		Reason:    "goal incomplete",
+		CreatedAt: now.Add(-1 * time.Minute),
+	}); err != nil {
+		t.Fatalf("RecordHookDenial(4): %v", err)
+	}
+
+	// Verify redaction and rune truncation directly in DB.
+	var storedTarget, storedReason string
+	if err := st.DB().QueryRow(`SELECT target, reason FROM hook_denials ORDER BY id ASC LIMIT 1`).Scan(&storedTarget, &storedReason); err != nil {
+		t.Fatalf("query stored denial: %v", err)
+	}
+	for _, secret := range []string{fakeGH, "eyJhbGciOiJIUzI1NiJ9", "SyntheticPass987654"} {
+		if strings.Contains(storedTarget, secret) || strings.Contains(storedReason, secret) {
+			t.Fatalf("secret leaked into hook_denials: target=%q reason=%q", storedTarget, storedReason)
+		}
+	}
+	if !strings.Contains(storedReason, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] marker in stored reason, got %q", storedReason)
+	}
+	if len([]rune(storedTarget)) > maxHookDenialTargetRunes {
+		t.Fatalf("expected target <= %d runes, got %d", maxHookDenialTargetRunes, len([]rune(storedTarget)))
+	}
+	if len([]rune(storedReason)) > maxHookDenialReasonRunes {
+		t.Fatalf("expected reason <= %d runes, got %d", maxHookDenialReasonRunes, len([]rune(storedReason)))
+	}
+
+	// Verify SummarizeHookFriction works cleanly on a read-only connection.
+	ro, err := OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	sumA, err := ro.SummarizeHookFriction(ctx, repoA, now.Add(-30*time.Minute), 2)
+	if err != nil {
+		t.Fatalf("SummarizeHookFriction(repoA): %v", err)
+	}
+	if sumA.Total != 3 {
+		t.Fatalf("expected repoA total=3, got %d", sumA.Total)
+	}
+	if len(sumA.ByRule) != 2 || sumA.ByRule[0].Rule != "secret_guard" || sumA.ByRule[0].Count != 2 || sumA.ByRule[1].Rule != "stop_guard" || sumA.ByRule[1].Count != 1 {
+		t.Fatalf("unexpected repoA ByRule: %+v", sumA.ByRule)
+	}
+	if len(sumA.Recent) != 2 || sumA.Recent[0].Rule != "stop_guard" || sumA.Recent[1].Rule != "secret_guard" {
+		t.Fatalf("unexpected repoA Recent: %+v", sumA.Recent)
+	}
+
+	sumWindow, err := ro.SummarizeHookFriction(ctx, "", now.Add(-3*time.Minute), 10)
+	if err != nil {
+		t.Fatalf("SummarizeHookFriction(window): %v", err)
+	}
+	if sumWindow.Total != 2 {
+		t.Fatalf("expected 3m window total=2, got %d", sumWindow.Total)
+	}
+
+	// Verify opportunistic retention pruning at id % 100 == 0 drops rows older than 14 days.
+	oldStr := formatTime(now.Add(-20 * 24 * time.Hour))
+	if _, err := st.DB().Exec(`INSERT INTO hook_denials (id, session_id, repo_root, hook_event, rule, target, reason, created_at) VALUES (99, 'old-s', ?, 'PreToolUse', 'old_rule', 't', 'r', ?)`, canonicalPath(repoA), oldStr); err != nil {
+		t.Fatalf("insert old denial row: %v", err)
+	}
+	if err := st.RecordHookDenial(ctx, model.HookDenialRecord{
+		SessionID: "sess-trigger",
+		RepoRoot:  repoA,
+		HookEvent: "PreToolUse",
+		Rule:      "trigger_prune",
+		Target:    "t",
+		Reason:    "r",
+		CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("RecordHookDenial(id=100): %v", err)
+	}
+	var oldCnt int
+	if err := st.DB().QueryRow(`SELECT COUNT(1) FROM hook_denials WHERE rule = 'old_rule'`).Scan(&oldCnt); err != nil {
+		t.Fatalf("query old_rule count: %v", err)
+	}
+	if oldCnt != 0 {
+		t.Fatalf("expected 20-day-old hook_denial pruned on id%%100==0, got count=%d", oldCnt)
+	}
+}
+
+func TestReopenSessionIfDoneAndRecordTouchedPathReopen(t *testing.T) {
+	st := openTestStore(t)
+
+	if reopened, err := st.ReopenSessionIfDone("missing-session"); err != nil || reopened {
+		t.Fatalf("expected (false, nil) for missing session, got (%t, %v)", reopened, err)
+	}
+
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sess-reopen",
+		RepoRoot:     "/repo/r",
+		WorktreePath: "/repo/r/wt",
+		Branch:       "feat/reopen",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	// Already implementing -> ReopenSessionIfDone is a no-op returning false.
+	if reopened, err := st.ReopenSessionIfDone("sess-reopen"); err != nil || reopened {
+		t.Fatalf("expected (false, nil) for implementing session, got (%t, %v)", reopened, err)
+	}
+
+	// Mark done, then reopen via ReopenSessionIfDone.
+	doneRec, err := st.MarkSessionDone("sess-reopen")
+	if err != nil || doneRec.Status != model.StatusDone {
+		t.Fatalf("MarkSessionDone: rec=%+v err=%v", doneRec, err)
+	}
+	if reopened, err := st.ReopenSessionIfDone("sess-reopen"); err != nil || !reopened {
+		t.Fatalf("expected (true, nil) reopening done session, got (%t, %v)", reopened, err)
+	}
+	cur, err := st.GetSession("sess-reopen")
+	if err != nil || cur.Status != model.StatusImplementing {
+		t.Fatalf("expected status=implementing after ReopenSessionIfDone, got %+v err=%v", cur, err)
+	}
+
+	// Mark done again, then verify RecordTouchedPath reopens it cleanly.
+	if _, err := st.MarkSessionDone("sess-reopen"); err != nil {
+		t.Fatalf("MarkSessionDone(2): %v", err)
+	}
+	if err := st.RecordTouchedPath("sess-reopen", "/repo/r", "/repo/r/wt", "feat/reopen", "sha-new", 0, "internal/api.go"); err != nil {
+		t.Fatalf("RecordTouchedPath: %v", err)
+	}
+	cur2, err := st.GetSession("sess-reopen")
+	if err != nil || cur2.Status != model.StatusImplementing || len(cur2.TouchedPaths) != 1 || cur2.TouchedPaths[0] != "internal/api.go" {
+		t.Fatalf("expected reopened implementing session with [internal/api.go], got %+v err=%v", cur2, err)
 	}
 }

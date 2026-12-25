@@ -83,14 +83,14 @@ const (
 
 // Canonical rejection reasons matching evidence-evaluation/v1.
 const (
-	RejectSnapshotMismatch           = "SNAPSHOT_MISMATCH"
-	RejectStaleEvidence              = "STALE_EVIDENCE"
-	RejectMissingArtifact            = "MISSING_ARTIFACT"
-	RejectInsufficientScope          = "INSUFFICIENT_SCOPE"
-	RejectUntrustedProducer          = "UNTRUSTED_PRODUCER"
-	RejectIndependenceNotMet         = "INDEPENDENCE_NOT_MET"
-	RejectExpectedResultNotDemonstr  = "EXPECTED_RESULT_NOT_DEMONSTRATED"
-	RejectIntegrityFailure           = "INTEGRITY_FAILURE"
+	RejectSnapshotMismatch          = "SNAPSHOT_MISMATCH"
+	RejectStaleEvidence             = "STALE_EVIDENCE"
+	RejectMissingArtifact           = "MISSING_ARTIFACT"
+	RejectInsufficientScope         = "INSUFFICIENT_SCOPE"
+	RejectUntrustedProducer         = "UNTRUSTED_PRODUCER"
+	RejectIndependenceNotMet        = "INDEPENDENCE_NOT_MET"
+	RejectExpectedResultNotDemonstr = "EXPECTED_RESULT_NOT_DEMONSTRATED"
+	RejectIntegrityFailure          = "INTEGRITY_FAILURE"
 )
 
 // Defect statuses matching defect/v1.
@@ -348,16 +348,18 @@ type GoalDetail struct {
 
 // DeliveryGateResult is returned by EvaluateDeliveryGate for PreToolUse / Stop / Control Room enforcement.
 type DeliveryGateResult struct {
-	HasLockedGoal   bool                `json:"has_locked_goal"`
-	Allowed         bool                `json:"allowed"`
-	GoalID          string              `json:"goal_id,omitempty"`
-	Assurance       string              `json:"assurance,omitempty"`
-	QAVerdict       string              `json:"qa_verdict,omitempty"`
-	SnapshotMatched bool                `json:"snapshot_matched"`
-	ContractMatched bool                `json:"contract_matched"`
-	WorktreeClean   bool                `json:"worktree_clean"`
-	CurrentHeadSHA  string              `json:"current_head_sha,omitempty"`
-	VerifiedHeadSHA string              `json:"verified_head_sha,omitempty"`
+	HasLockedGoal       bool                `json:"has_locked_goal"`
+	Allowed             bool                `json:"allowed"`
+	AlreadyVerified     bool                `json:"already_verified,omitempty"`
+	VerifiedGoalID      string              `json:"verified_goal_id,omitempty"`
+	GoalID              string              `json:"goal_id,omitempty"`
+	Assurance           string              `json:"assurance,omitempty"`
+	QAVerdict           string              `json:"qa_verdict,omitempty"`
+	SnapshotMatched     bool                `json:"snapshot_matched"`
+	ContractMatched     bool                `json:"contract_matched"`
+	WorktreeClean       bool                `json:"worktree_clean"`
+	CurrentHeadSHA      string              `json:"current_head_sha,omitempty"`
+	VerifiedHeadSHA     string              `json:"verified_head_sha,omitempty"`
 	UnmetIDs            []string            `json:"unmet_ids,omitempty"`
 	OpenDefectIDs       []string            `json:"open_defect_ids,omitempty"`
 	AwaitingApproval    bool                `json:"awaiting_approval,omitempty"`
@@ -365,34 +367,34 @@ type DeliveryGateResult struct {
 	PassedCount         int                 `json:"passed_count,omitempty"`
 	MandatoryCount      int                 `json:"mandatory_count,omitempty"`
 	Reason              string              `json:"reason,omitempty"`
-	Goal            *GoalContract       `json:"goal,omitempty"`
-	LatestRun       *VerificationRun    `json:"latest_run,omitempty"`
-	UnmetOutcomes   []ObligationOutcome `json:"unmet_outcomes,omitempty"`
+	Goal                *GoalContract       `json:"goal,omitempty"`
+	LatestRun           *VerificationRun    `json:"latest_run,omitempty"`
+	UnmetOutcomes       []ObligationOutcome `json:"unmet_outcomes,omitempty"`
 }
 
 // GoalBoardSummary is a compact view exposed to the Control Room UI snapshot.
 type GoalBoardSummary struct {
-	GoalID          string              `json:"goal_id"`
-	SessionID       string              `json:"session_id"`
-	RepoRoot        string              `json:"repo_root"`
-	WorktreePath    string              `json:"worktree_path,omitempty"`
-	Branch          string              `json:"branch"`
-	Summary         string              `json:"summary"`
-	Assurance       string              `json:"assurance"`
-	State           string              `json:"state"`
-	ContractHash    string              `json:"contract_hash"`
-	LastVerdict     string              `json:"last_verdict"`
-	LastSnapshotID  string              `json:"last_snapshot_id,omitempty"`
-	LastHeadSHA     string              `json:"last_head_sha,omitempty"`
-	LastVerifiedAt  *time.Time          `json:"last_verified_at,omitempty"`
-	UnlockedBy      string              `json:"unlocked_by,omitempty"`
-	UnlockReason    string              `json:"unlock_reason,omitempty"`
-	MandatoryCount  int                 `json:"mandatory_count"`
-	PassedCount     int                 `json:"passed_count"`
+	GoalID              string              `json:"goal_id"`
+	SessionID           string              `json:"session_id"`
+	RepoRoot            string              `json:"repo_root"`
+	WorktreePath        string              `json:"worktree_path,omitempty"`
+	Branch              string              `json:"branch"`
+	Summary             string              `json:"summary"`
+	Assurance           string              `json:"assurance"`
+	State               string              `json:"state"`
+	ContractHash        string              `json:"contract_hash"`
+	LastVerdict         string              `json:"last_verdict"`
+	LastSnapshotID      string              `json:"last_snapshot_id,omitempty"`
+	LastHeadSHA         string              `json:"last_head_sha,omitempty"`
+	LastVerifiedAt      *time.Time          `json:"last_verified_at,omitempty"`
+	UnlockedBy          string              `json:"unlocked_by,omitempty"`
+	UnlockReason        string              `json:"unlock_reason,omitempty"`
+	MandatoryCount      int                 `json:"mandatory_count"`
+	PassedCount         int                 `json:"passed_count"`
 	UnmetIDs            []string            `json:"unmet_ids,omitempty"`
 	OpenDefectCount     int                 `json:"open_defect_count"`
 	AwaitingApproval    bool                `json:"awaiting_approval,omitempty"`
 	AwaitingApprovalIDs []string            `json:"awaiting_approval_ids,omitempty"`
 	Obligations         []ObligationOutcome `json:"obligations,omitempty"`
-	UpdatedAt       time.Time           `json:"updated_at"`
+	UpdatedAt           time.Time           `json:"updated_at"`
 }

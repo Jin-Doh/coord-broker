@@ -58,6 +58,11 @@ func EnsureAutoGoal(ctx context.Context, st *store.Store, req AutoGoalRequest) (
 		return GoalContract{}, false, errors.New("session_id is required")
 	}
 
+	// Confirmed subagents must never auto-lock phantom goals that could interfere with their parent session.
+	if sess, sErr := st.GetSession(req.SessionID); sErr == nil && strings.TrimSpace(sess.ParentConversationID) != "" {
+		return GoalContract{}, false, nil
+	}
+
 	existing, err := GetActiveGoalForSession(ctx, st, req.SessionID)
 	if err == nil && existing != nil {
 		return *existing, false, nil

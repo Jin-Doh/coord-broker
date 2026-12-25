@@ -1958,7 +1958,10 @@ func TestDoneSessionPassedGoalSupersededAndUnmetStillBlocks(t *testing.T) {
 	}
 
 	// Simulate legacy DB row where Session A was already marked done directly without superseding goal.
-	if _, err := st.DB().ExecContext(ctx, `UPDATE sessions SET status = 'done' WHERE session_id = 'sess-passed-a'`); err != nil {
+	if _, err := st.DB().ExecContext(ctx,
+		`UPDATE sessions SET status = 'done', updated_at = ? WHERE session_id = 'sess-passed-a'`,
+		fmtTS(time.Now().UTC()),
+	); err != nil {
 		t.Fatalf("raw update done: %v", err)
 	}
 	gateLegacy, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
@@ -2234,5 +2237,381 @@ func TestAutoPromoteVerifiableIndependentEvidenceAndOperatorCarryForward(t *test
 	}
 	if !foundCarried {
 		t.Fatalf("expected operator-approved OBL-APPROVAL-ONLY to carry forward across follow-up hotfix, outcomes=%+v", run2.Outcomes)
+	}
+}
+
+func TestDoneSessionResumeAutoGoalNoSupersedeLoop(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempGitRepo(t)
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "app.txt"), []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".coord-goal.json"), []byte(`{
+		"summary": "Fast repo check",
+		"assurance": "local",
+		"obligations": [{
+			"id": "OBL-FAST-GREP",
+			"basis_ids": ["B-AUTO-SESSION"],
+			"summary": "grep hello in app.txt",
+			"expected_result": "grep exits 0",
+			"risk_level": "R1",
+			"mandatory": true,
+			"exec_kind": "command",
+			"min_independence": "separate-verification-context",
+			"executable": "grep",
+			"argv": ["-q", "hello", "app.txt"]
+		}]
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", ".")
+	gitRun("commit", "-m", "add app and fast coord goal")
+
+	// Reproduce production session a5052430: session was previously marked done.
+	sid := "a5052430-resume-loop"
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    sid,
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       "main",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	doneRec, err := st.MarkSessionDone(sid)
+	if err != nil || doneRec.Status != model.StatusDone {
+		t.Fatalf("MarkSessionDone: %+v err=%v", doneRec, err)
+	}
+	doneUpdatedAt := doneRec.UpdatedAt
+
+	// Session resumes on a new turn -> PreToolUse calls EnsureAutoGoal.
+	g1, created, err := EnsureAutoGoal(ctx, st, AutoGoalRequest{
+		SessionID:         sid,
+		RepoRoot:          repo,
+		WorktreePath:      repo,
+		Branch:            "main",
+		TouchedFiles:      []string{"app.txt"},
+		UserPromptSummary: "Create MR for app.txt",
+	})
+	if err != nil || !created {
+		t.Fatalf("EnsureAutoGoal on resumed done session: created=%t err=%v", created, err)
+	}
+	// LockGoal must have automatically reopened the done session to implementing.
+	sessAfterLock, err := st.GetSession(sid)
+	if err != nil || sessAfterLock.Status != model.StatusImplementing {
+		t.Fatalf("expected session reopened to implementing after LockGoal, got %+v err=%v", sessAfterLock, err)
+	}
+
+	// Agent runs coord_goal_verify (PASS) -> then PruneStaleSessions runs seconds later.
+	run1, err := RunVerification(ctx, st, g1.GoalID, repo, EvaluateRunOptions{})
+	if err != nil || run1.QAVerdict != VerdictPass {
+		t.Fatalf("RunVerification: verdict=%s rationale=%s err=%v", run1.QAVerdict, run1.Rationale, err)
+	}
+	if _, err := st.PruneStaleSessions(20 * time.Minute); err != nil {
+		t.Fatalf("PruneStaleSessions(1): %v", err)
+	}
+
+	// Goal MUST remain locked (NOT prematurely superseded), and MR retry gate MUST allow with zero new auto-goal!
+	reloaded1, err := GetGoalByID(ctx, st, g1.GoalID)
+	if err != nil || reloaded1.State != GoalStateLocked {
+		t.Fatalf("expected goal %s to remain locked after prune, got state=%v err=%v", g1.GoalID, reloaded1, err)
+	}
+	gate, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         sid,
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil || !gate.HasLockedGoal || !gate.Allowed || gate.GoalID != g1.GoalID {
+		t.Fatalf("expected delivery gate Allowed with locked goal %s, got %+v err=%v", g1.GoalID, gate, err)
+	}
+
+	// Defense-in-depth: even if sessions.status were manually stuck at 'done' with an older updated_at
+	// from before the goal was created, PruneStaleSessions MUST NOT supersede g1.
+	if _, err := st.DB().ExecContext(ctx,
+		`UPDATE sessions SET status = 'done', updated_at = ? WHERE session_id = ?`,
+		fmtTS(doneUpdatedAt), sid,
+	); err != nil {
+		t.Fatalf("force stale done status: %v", err)
+	}
+	if _, err := st.PruneStaleSessions(20 * time.Minute); err != nil {
+		t.Fatalf("PruneStaleSessions(2): %v", err)
+	}
+	reloaded2, err := GetGoalByID(ctx, st, g1.GoalID)
+	if err != nil || reloaded2.State != GoalStateLocked {
+		t.Fatalf("defense-in-depth failed: goal created after session done_at was superseded: %+v err=%v", reloaded2, err)
+	}
+}
+
+func TestAlreadyVerifiedSupersededGoalFailsClosedOn1ByteChange(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempGitRepo(t)
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	appPath := filepath.Join(repo, "app.txt")
+	origContent := []byte("hello world\n")
+	if err := os.WriteFile(appPath, origContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "app.txt")
+	gitRun("commit", "-m", "add app")
+
+	sid := "sess-already-verified"
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    sid,
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       "main",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	goal, err := LockGoal(ctx, st, GoalContract{
+		GoalID:       "goal-av-1",
+		SessionID:    sid,
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       "main",
+		Summary:      "Verify app.txt",
+		Assurance:    AssuranceLocal,
+		Basis:        []BasisItem{{ID: "B1", Text: "app exists"}},
+		Obligations: []Obligation{{
+			ID:         "OBL-1",
+			BasisIDs:   []string{"B1"},
+			Summary:    "grep hello",
+			RiskLevel:  RiskR1,
+			Mandatory:  true,
+			ExecKind:   ExecKindCommand,
+			Executable: "grep",
+			Argv:       []string{"-q", "hello", "app.txt"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("LockGoal: %v", err)
+	}
+	run, err := RunVerification(ctx, st, goal.GoalID, repo, EvaluateRunOptions{})
+	if err != nil || run.QAVerdict != VerdictPass {
+		t.Fatalf("RunVerification: verdict=%s err=%v", run.QAVerdict, err)
+	}
+	// MarkSessionDone supersedes the verified PASS goal.
+	if _, err := st.MarkSessionDone(sid); err != nil {
+		t.Fatalf("MarkSessionDone: %v", err)
+	}
+	reloaded, err := GetGoalByID(ctx, st, goal.GoalID)
+	if err != nil || reloaded.State != GoalStateSuperseded {
+		t.Fatalf("expected superseded goal, got %+v err=%v", reloaded, err)
+	}
+
+	// 1. Exact same snapshot within 30 minutes -> AlreadyVerified=true!
+	gateSame, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         sid,
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil || gateSame.HasLockedGoal || !gateSame.Allowed || !gateSame.AlreadyVerified || gateSame.VerifiedGoalID != goal.GoalID {
+		t.Fatalf("expected AlreadyVerified=true for exact snapshot, got %+v err=%v", gateSame, err)
+	}
+
+	// 2. Different session on same snapshot MUST NOT inherit AlreadyVerified.
+	gateOther, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         "sess-other",
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil || gateOther.AlreadyVerified {
+		t.Fatalf("expected AlreadyVerified=false for different session, got %+v err=%v", gateOther, err)
+	}
+
+	// 3. 1-byte dirty worktree change -> AlreadyVerified MUST fail closed (false)!
+	if err := os.WriteFile(appPath, append(append([]byte(nil), origContent...), ' '), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gateDirty, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         sid,
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil || gateDirty.AlreadyVerified {
+		t.Fatalf("security invariant violated: 1-byte worktree edit must set AlreadyVerified=false, got %+v err=%v", gateDirty, err)
+	}
+
+	// Revert 1-byte edit -> back to exact verified snapshot -> AlreadyVerified=true.
+	if err := os.WriteFile(appPath, origContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snapOrig, err := ComputeSnapshot(ctx, repo)
+	if err != nil {
+		t.Fatalf("ComputeSnapshot: %v", err)
+	}
+	if vid, ok := HasVerifiedSupersededGoalForSnapshot(ctx, st, sid, snapOrig.RepoRoot, snapOrig.Branch, snapOrig.HeadSHA, snapOrig.SnapshotID); !ok || vid != goal.GoalID {
+		t.Fatalf("expected HasVerifiedSupersededGoalForSnapshot true after revert, got (%q, %t)", vid, ok)
+	}
+
+	// 4. 1-byte new commit (HEAD change) -> AlreadyVerified MUST fail closed (false)!
+	if err := os.WriteFile(appPath, []byte("hello world!\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "app.txt")
+	gitRun("commit", "-m", "1-byte head change")
+	gateNewHead, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         sid,
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil || gateNewHead.AlreadyVerified {
+		t.Fatalf("security invariant violated: HEAD change must set AlreadyVerified=false, got %+v err=%v", gateNewHead, err)
+	}
+
+	// 5. Verification older than 30 minutes -> HasVerifiedSupersededGoalForSnapshot MUST return false!
+	oldTS := fmtTS(time.Now().UTC().Add(-31 * time.Minute))
+	if _, err := st.DB().ExecContext(ctx, `UPDATE goal_verifications SET created_at = ? WHERE run_id = ?`, oldTS, run.RunID); err != nil {
+		t.Fatalf("backdate verification run: %v", err)
+	}
+	if vid, ok := HasVerifiedSupersededGoalForSnapshot(ctx, st, sid, snapOrig.RepoRoot, snapOrig.Branch, snapOrig.HeadSHA, snapOrig.SnapshotID); ok {
+		t.Fatalf("expected expired (>30m) superseded verification to return false, got (%q, %t)", vid, ok)
+	}
+}
+
+func TestSubagentPhantomGoalExcludedFromParentDeliveryAndAutoGoal(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := initTempGitRepo(t)
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "app.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "app.txt")
+	gitRun("commit", "-m", "add app")
+
+	parentID := "7951381a-parent"
+	subagentID := "2c762e19-subagent"
+	siblingID := "sibling-peer-1"
+
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    parentID,
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       "main",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatalf("UpsertSession(parent): %v", err)
+	}
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:            subagentID,
+		RepoRoot:             repo,
+		WorktreePath:         repo,
+		Branch:               "main",
+		Status:               model.StatusImplementing,
+		ParentConversationID: parentID,
+	}); err != nil {
+		t.Fatalf("UpsertSession(subagent): %v", err)
+	}
+
+	// 1. EnsureAutoGoal MUST skip auto-locking for confirmed subagents.
+	subGoal, created, err := EnsureAutoGoal(ctx, st, AutoGoalRequest{
+		SessionID:         subagentID,
+		RepoRoot:          repo,
+		WorktreePath:      repo,
+		Branch:            "main",
+		TouchedFiles:      []string{"app.txt"},
+		UserPromptSummary: "Subagent read/helper work",
+	})
+	if err != nil || created || subGoal.GoalID != "" {
+		t.Fatalf("expected EnsureAutoGoal to skip confirmed subagent, got goal=%+v created=%t err=%v", subGoal, created, err)
+	}
+
+	// 2. Even if a subagent previously locked a phantom goal (e.g. before parent_conversation_id
+	// was cached), it MUST NOT block its parent's cross-session delivery gate.
+	if _, err := LockGoal(ctx, st, GoalContract{
+		GoalID:       "goal-subagent-phantom",
+		SessionID:    subagentID,
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       "main",
+		Summary:      "Phantom subagent goal",
+		Assurance:    AssuranceLocal,
+		Basis:        []BasisItem{{ID: "B1", Text: "phantom"}},
+		Obligations: []Obligation{{
+			ID:         "OBL-PHANTOM",
+			BasisIDs:   []string{"B1"},
+			Summary:    "unmet check",
+			RiskLevel:  RiskR2,
+			Mandatory:  true,
+			ExecKind:   ExecKindCommand,
+			Executable: "grep",
+			Argv:       []string{"-q", "missing", "app.txt"},
+		}},
+	}); err != nil {
+		t.Fatalf("LockGoal(subagent phantom): %v", err)
+	}
+
+	gateParent, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         parentID,
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil || !gateParent.Allowed {
+		t.Fatalf("confirmed subagent phantom goal must not block parent delivery, got %+v err=%v", gateParent, err)
+	}
+
+	// 3. Control check: an independent non-subagent sibling's unmet locked goal MUST STILL block parent!
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    siblingID,
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       "main",
+		Status:       model.StatusImplementing,
+	}); err != nil {
+		t.Fatalf("UpsertSession(sibling): %v", err)
+	}
+	if _, err := LockGoal(ctx, st, GoalContract{
+		GoalID:       "goal-sibling-real",
+		SessionID:    siblingID,
+		RepoRoot:     repo,
+		WorktreePath: repo,
+		Branch:       "main",
+		Summary:      "Real sibling goal",
+		Assurance:    AssuranceLocal,
+		Basis:        []BasisItem{{ID: "B1", Text: "real"}},
+		Obligations: []Obligation{{
+			ID:         "OBL-REAL",
+			BasisIDs:   []string{"B1"},
+			Summary:    "unmet check",
+			RiskLevel:  RiskR2,
+			Mandatory:  true,
+			ExecKind:   ExecKindCommand,
+			Executable: "grep",
+			Argv:       []string{"-q", "missing", "app.txt"},
+		}},
+	}); err != nil {
+		t.Fatalf("LockGoal(sibling): %v", err)
+	}
+
+	gateParentBlocked, err := EvaluateDeliveryGateWithOptions(ctx, st, DeliveryGateOptions{
+		SessionID:         parentID,
+		WorktreePath:      repo,
+		AllowCrossSession: true,
+	})
+	if err != nil || gateParentBlocked.Allowed || gateParentBlocked.GoalID != "goal-sibling-real" {
+		t.Fatalf("independent sibling goal must still block parent delivery, got %+v err=%v", gateParentBlocked, err)
 	}
 }

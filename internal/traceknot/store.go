@@ -144,6 +144,7 @@ func LockGoal(ctx context.Context, st *store.Store, g GoalContract) (GoalContrac
 	if err != nil {
 		return GoalContract{}, err
 	}
+	_, _ = st.ReopenSessionIfDone(g.SessionID)
 	return g, nil
 }
 
@@ -668,6 +669,12 @@ func persistVerificationRun(ctx context.Context, st *store.Store, run Verificati
 
 	verifiedWT := canonicalRepoPath(run.VerifiedWorktreePath)
 
+	// Reopen any done session BEFORE committing a PASS verdict so PruneStaleSessions
+	// cannot race and prematurely supersede a freshly verified goal.
+	if strings.TrimSpace(run.SessionID) != "" {
+		_, _ = st.ReopenSessionIfDone(run.SessionID)
+	}
+
 	return st.WithImmediateTx(ctx, func(conn *sql.Conn) error {
 		if _, err := conn.ExecContext(ctx, `
 			INSERT INTO goal_verifications (
@@ -1185,7 +1192,7 @@ func EvaluateDeliveryGateWithOptions(ctx context.Context, st *store.Store, opts 
 			targetBranch = liveSnap.Branch
 		}
 		if repoRoot != "" {
-			repoGoals, err := listActiveGoalsForRepoBranch(ctx, st, repoRoot, targetBranch)
+			repoGoals, err := listActiveGoalsForRepoBranch(ctx, st, repoRoot, targetBranch, opts.SessionID)
 			if err != nil {
 				return DeliveryGateResult{}, err
 			}
@@ -1197,7 +1204,59 @@ func EvaluateDeliveryGateWithOptions(ctx context.Context, st *store.Store, opts 
 	}
 
 	if len(candidates) == 0 {
-		return DeliveryGateResult{Allowed: true}, nil
+		res := DeliveryGateResult{Allowed: true}
+		sid := strings.TrimSpace(opts.SessionID)
+		if sid != "" && !strings.Contains(opts.WorktreePath, "$") {
+			snap := liveSnap
+			srcBranch := strings.TrimPrefix(strings.TrimSpace(opts.SourceBranch), "refs/heads/")
+			if srcBranch != "" {
+				repoRoot := ""
+				if snap != nil {
+					repoRoot = snap.RepoRoot
+				} else if sess, sErr := st.GetSession(sid); sErr == nil {
+					repoRoot = sess.RepoRoot
+				}
+				if repoRoot != "" {
+					if bwt, bErr := resolveWorktreeForBranch(ctx, repoRoot, srcBranch); bErr == nil && bwt != "" {
+						if bSnap, sErr := ComputeSnapshot(ctx, bwt); sErr == nil {
+							snap = &bSnap
+						}
+					}
+				}
+			} else if snap == nil && strings.TrimSpace(opts.WorktreePath) == "" {
+				if sess, sErr := st.GetSession(sid); sErr == nil {
+					wt := strings.TrimSpace(sess.WorktreePath)
+					if wt == "" {
+						wt = strings.TrimSpace(sess.RepoRoot)
+					}
+					if wt != "" {
+						if sSnap, sErr := ComputeSnapshot(ctx, wt); sErr == nil {
+							snap = &sSnap
+						}
+					}
+				}
+			}
+			if snap != nil {
+				expSHA := strings.TrimSpace(opts.ExpectedSHA)
+				shaOK := expSHA == "" || expSHA == snap.HeadSHA
+				branchOK := srcBranch == "" || srcBranch == snap.Branch
+				if shaOK && branchOK {
+					if verifiedGoalID, ok := HasVerifiedSupersededGoalForSnapshot(
+						ctx, st, sid, snap.RepoRoot, snap.Branch, snap.HeadSHA, snap.SnapshotID,
+					); ok {
+						res.AlreadyVerified = true
+						res.VerifiedGoalID = verifiedGoalID
+						res.SnapshotMatched = true
+						res.ContractMatched = true
+						res.CurrentHeadSHA = snap.HeadSHA
+						res.VerifiedHeadSHA = snap.HeadSHA
+						res.WorktreeClean = snap.Clean
+						res.Reason = fmt.Sprintf("snapshot %s already verified by superseded goal %s", shortHash(snap.SnapshotID), verifiedGoalID)
+					}
+				}
+			}
+		}
+		return res, nil
 	}
 
 	var firstAllowed *DeliveryGateResult
@@ -1528,7 +1587,105 @@ func finalizeDeliveryGateChecks(
 	return res
 }
 
-func listActiveGoalsForRepoBranch(ctx context.Context, st *store.Store, repoRoot, branch string) ([]GoalContract, error) {
+const supersededAlreadyVerifiedTTL = 30 * time.Minute
+
+// HasVerifiedSupersededGoalForSnapshot reports whether sessionID already has a recent (<=30m)
+// PASS / PASS_WITH_ACCEPTED_RISK verification run on a superseded goal bound strictly to the
+// exact (repoRoot, branch, headSHA, worktreeHash) with a valid, untampered contract_hash and
+// zero open material defects. Fails closed on any empty input or 1-byte mismatch.
+func HasVerifiedSupersededGoalForSnapshot(
+	ctx context.Context,
+	st *store.Store,
+	sessionID, repoRoot, branch, headSHA, worktreeHash string,
+) (string, bool) {
+	if st == nil || st.DB() == nil {
+		return "", false
+	}
+	sid := strings.TrimSpace(sessionID)
+	canonRepo := canonicalRepoPath(repoRoot)
+	br := strings.TrimPrefix(strings.TrimSpace(branch), "refs/heads/")
+	sha := strings.TrimSpace(headSHA)
+	snapID := strings.TrimSpace(worktreeHash)
+	if sid == "" || canonRepo == "" || br == "" || sha == "" || snapID == "" {
+		return "", false
+	}
+
+	now := time.Now().UTC()
+	cutoff := fmtTS(now.Add(-supersededAlreadyVerifiedTTL))
+	var (
+		goalID       string
+		assurance    string
+		contractHash string
+		basisJSON    string
+		obsJSON      string
+	)
+	err := st.DB().QueryRowContext(ctx, `
+		SELECT g.goal_id, g.assurance, g.contract_hash, g.basis_json, g.obligations_json
+		FROM session_goals g
+		INNER JOIN goal_verifications v ON v.run_id = g.last_run_id AND v.goal_id = g.goal_id
+		WHERE g.session_id = ?
+		  AND g.state = ?
+		  AND g.repo_root = ?
+		  AND g.branch = ?
+		  AND g.last_verdict IN (?, ?)
+		  AND v.session_id = ?
+		  AND v.contract_hash = g.contract_hash
+		  AND v.head_sha = ?
+		  AND v.snapshot_id = ?
+		  AND (v.verified_branch = '' OR v.verified_branch = ?)
+		  AND v.qa_verdict IN (?, ?)
+		  AND v.created_at >= ?
+		ORDER BY v.created_at DESC
+		LIMIT 1`,
+		sid, GoalStateSuperseded, canonRepo, br,
+		VerdictPass, VerdictPassWithAcceptedRisk,
+		sid, sha, snapID, br,
+		VerdictPass, VerdictPassWithAcceptedRisk,
+		cutoff,
+	).Scan(&goalID, &assurance, &contractHash, &basisJSON, &obsJSON)
+	if err != nil || goalID == "" {
+		return "", false
+	}
+
+	var basis []BasisItem
+	var obs []Obligation
+	if err := json.Unmarshal([]byte(basisJSON), &basis); err != nil {
+		return "", false
+	}
+	if err := json.Unmarshal([]byte(obsJSON), &obs); err != nil {
+		return "", false
+	}
+	if ComputeContractHash(assurance, basis, obs) != contractHash {
+		return "", false
+	}
+
+	defects, dErr := ListDefects(ctx, st, goalID)
+	if dErr != nil {
+		return "", false
+	}
+	acceptances, aErr := ListRiskAcceptances(ctx, st, goalID)
+	if aErr != nil {
+		return "", false
+	}
+	validAcc := make(map[string]bool)
+	for _, a := range acceptances {
+		if a.ExpiresAt.After(now) {
+			validAcc[a.TargetID] = true
+		}
+	}
+	for _, d := range defects {
+		if d.Status == DefectAcceptedRisk {
+			if !validAcc[d.DefectID] {
+				return "", false
+			}
+		} else if isOpenMaterialDefect(d) {
+			return "", false
+		}
+	}
+	return goalID, true
+}
+
+func listActiveGoalsForRepoBranch(ctx context.Context, st *store.Store, repoRoot, branch, callerSessionID string) ([]GoalContract, error) {
 	canon := canonicalRepoPath(repoRoot)
 	rows, err := st.DB().QueryContext(ctx, `
 		SELECT g.goal_id, g.session_id, g.repo_root, g.worktree_path, g.branch, g.summary, g.assurance, g.state, g.contract_hash,
@@ -1537,8 +1694,11 @@ func listActiveGoalsForRepoBranch(ctx context.Context, st *store.Store, repoRoot
 		FROM session_goals g
 		LEFT JOIN sessions s ON s.session_id = g.session_id
 		WHERE g.state = ? AND g.repo_root = ? AND (g.branch = ? OR g.branch = '')
+		  AND (COALESCE(s.parent_conversation_id, '') = '' OR g.session_id = ?)
 		  AND NOT (
 		      COALESCE(s.status, '') = ?
+		      AND g.created_at <= s.updated_at
+		      AND (g.last_verified_at = '' OR g.last_verified_at <= s.updated_at)
 		      AND g.last_verdict IN (?, ?)
 		      AND (
 		          g.last_run_id = ''
@@ -1551,7 +1711,7 @@ func listActiveGoalsForRepoBranch(ctx context.Context, st *store.Store, repoRoot
 		      )
 		  )
 		ORDER BY g.updated_at DESC`,
-		GoalStateLocked, canon, strings.TrimSpace(branch),
+		GoalStateLocked, canon, strings.TrimSpace(branch), strings.TrimSpace(callerSessionID),
 		model.StatusDone, VerdictPass, VerdictPassWithAcceptedRisk,
 		VerdictPass, VerdictPassWithAcceptedRisk,
 	)

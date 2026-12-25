@@ -14,15 +14,17 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 
+	"github.com/Jin-Doh/coord-broker/internal/crypto"
 	"github.com/Jin-Doh/coord-broker/internal/model"
 )
 
 const (
 	timeLayout    = "2006-01-02T15:04:05.000000000Z"
-	schemaVersion = 7
+	schemaVersion = 8
 )
 
 // Sentinel errors returned by Store operations.
@@ -643,6 +645,7 @@ func initSchema(db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_session_goals_session_state ON session_goals(session_id, state, updated_at DESC);`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_session_goals_one_locked ON session_goals(session_id) WHERE state = 'locked';`,
 		`CREATE INDEX IF NOT EXISTS idx_session_goals_repo_state ON session_goals(repo_root, state, updated_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_session_goals_repo_branch_state ON session_goals(repo_root, branch, state);`,
 		`CREATE TABLE IF NOT EXISTS goal_verifications (
 			run_id TEXT PRIMARY KEY,
 			goal_id TEXT NOT NULL REFERENCES session_goals(goal_id) ON DELETE CASCADE,
@@ -753,6 +756,19 @@ func initSchema(db *sql.DB) error {
 			created_at TEXT NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_pair_path_waivers_lookup ON pair_path_waivers(repo_root, session_a, session_b, expires_at);`,
+		// --- Schema v8: Bounded Hook Friction Telemetry ---
+		`CREATE TABLE IF NOT EXISTS hook_denials (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id TEXT NOT NULL DEFAULT '',
+			repo_root TEXT NOT NULL DEFAULT '',
+			hook_event TEXT NOT NULL DEFAULT '',
+			rule TEXT NOT NULL DEFAULT '',
+			target TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_hook_denials_created_rule ON hook_denials(created_at, rule);`,
+		`CREATE INDEX IF NOT EXISTS idx_hook_denials_repo_created ON hook_denials(repo_root, created_at);`,
 	}
 
 	for _, stmt := range stmts {
@@ -1402,8 +1418,7 @@ func normalizeTouchedPath(p string) string {
 }
 
 // RecordTouchedPath records an auto-observed file edit path for sessionID,
-// refreshes heartbeat_at and git metadata, and promotes analyzing sessions to implementing.
-// Sessions already marked done are never silently resurrected; explicit UpsertSession is required.
+// refreshes heartbeat_at and git metadata, and promotes analyzing or done sessions to implementing.
 func (s *Store) RecordTouchedPath(sessionID, repoRoot, worktreePath, branch, headSHA string, behindMain int, relPath string) error {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -1443,14 +1458,12 @@ func (s *Store) RecordTouchedPath(sessionID, repoRoot, worktreePath, branch, hea
 		if err != nil {
 			return err
 		}
-		if existing.Status == model.StatusDone {
-			return nil
-		}
 
+		reopeningDone := existing.Status == model.StatusDone
 		branchSwitched := branch != "" && existing.Branch != "" && existing.Branch != branch
 		set := make(map[string]struct{}, len(existing.TouchedPaths)+1)
 		merged := make([]string, 0, len(existing.TouchedPaths)+1)
-		if !branchSwitched {
+		if !branchSwitched && !reopeningDone {
 			for _, p := range existing.TouchedPaths {
 				np := normalizeTouchedPath(p)
 				if np == "" {
@@ -1496,7 +1509,7 @@ func (s *Store) RecordTouchedPath(sessionID, repoRoot, worktreePath, branch, hea
 			newBehind = behindMain
 		}
 		newStatus := existing.Status
-		if newStatus == "" || newStatus == model.StatusAnalyzing {
+		if newStatus == "" || newStatus == model.StatusAnalyzing || newStatus == model.StatusDone {
 			newStatus = model.StatusImplementing
 		}
 
@@ -2067,6 +2080,8 @@ func supersedePassedGoalsForDoneSessionsLocked(ctx context.Context, conn *sql.Co
 		      SELECT 1 FROM sessions s
 		      WHERE s.session_id = session_goals.session_id
 		        AND s.status = ?
+		        AND session_goals.created_at <= s.updated_at
+		        AND (session_goals.last_verified_at = '' OR session_goals.last_verified_at <= s.updated_at)
 		  )
 		  AND (
 		      last_run_id = ''
@@ -2082,6 +2097,37 @@ func supersedePassedGoalsForDoneSessionsLocked(ctx context.Context, conn *sql.Co
 		return fmt.Errorf("supersede passed goals for done sessions: %w", err)
 	}
 	return nil
+}
+
+// ReopenSessionIfDone atomically transitions a done session back to implementing and refreshes
+// updated_at/heartbeat_at. Returns (true, nil) if the session was reopened, or (false, nil) if
+// it does not exist or is not currently done.
+func (s *Store) ReopenSessionIfDone(sessionID string) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, errors.New("store is nil")
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return false, errors.New("session_id is required")
+	}
+	nowStr := formatTime(time.Now().UTC())
+	ctx := context.Background()
+	var reopened bool
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `
+			UPDATE sessions
+			SET status = ?, updated_at = ?, heartbeat_at = ?
+			WHERE session_id = ? AND status = ?`,
+			model.StatusImplementing, nowStr, nowStr, sid, model.StatusDone,
+		)
+		if err != nil {
+			return fmt.Errorf("reopen done session %q: %w", sid, err)
+		}
+		n, _ := res.RowsAffected()
+		reopened = n > 0
+		return nil
+	})
+	return reopened, err
 }
 
 // MarkSessionDone atomically transitions a session to status="done" and clears its claims,
@@ -2384,4 +2430,162 @@ func (s *Store) CountPatchAndMRTicketSummons(ticketID, excludeJobID string) (int
 		return 0, fmt.Errorf("count ticket summons for %s: %w", t, err)
 	}
 	return count, nil
+}
+
+const (
+	maxHookDenialTargetRunes = 120
+	maxHookDenialReasonRunes = 240
+	hookDenialRetentionDays  = 14
+	hookDenialMaxRows        = 5000
+	hookDenialPruneMod       = 100
+)
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
+}
+
+// RecordHookDenial persists a redacted, bounded hook denial telemetry entry into hook_denials
+// and opportunistically enforces age (14d) and row-count (5000) retention limits.
+func (s *Store) RecordHookDenial(ctx context.Context, rec model.HookDenialRecord) error {
+	if s == nil || s.db == nil {
+		return errors.New("store is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	createdAt := rec.CreatedAt.UTC()
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	sessionID := strings.TrimSpace(rec.SessionID)
+	repoRoot := canonicalPath(rec.RepoRoot)
+	hookEvent := strings.TrimSpace(rec.HookEvent)
+	rule := strings.TrimSpace(rec.Rule)
+	// Redact secrets BEFORE truncating so a partial token prefix can never leak.
+	target := truncateRunes(crypto.RedactString(strings.TrimSpace(rec.Target)), maxHookDenialTargetRunes)
+	reason := truncateRunes(crypto.RedactString(strings.TrimSpace(rec.Reason)), maxHookDenialReasonRunes)
+	createdStr := formatTime(createdAt)
+
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `
+			INSERT INTO hook_denials (session_id, repo_root, hook_event, rule, target, reason, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			sessionID, repoRoot, hookEvent, rule, target, reason, createdStr,
+		)
+		if err != nil {
+			return fmt.Errorf("insert hook_denial: %w", err)
+		}
+		lastID, _ := res.LastInsertId()
+		if lastID > 0 && lastID%hookDenialPruneMod == 0 {
+			cutoffStr := formatTime(time.Now().UTC().Add(-hookDenialRetentionDays * 24 * time.Hour))
+			if _, pErr := conn.ExecContext(ctx, `DELETE FROM hook_denials WHERE created_at < ?`, cutoffStr); pErr != nil {
+				return fmt.Errorf("prune expired hook_denials: %w", pErr)
+			}
+			if _, cErr := conn.ExecContext(ctx, `
+				DELETE FROM hook_denials
+				WHERE id <= (SELECT id FROM hook_denials ORDER BY id DESC LIMIT 1 OFFSET ?)`,
+				hookDenialMaxRows,
+			); cErr != nil {
+				return fmt.Errorf("cap hook_denials rows: %w", cErr)
+			}
+		}
+		return nil
+	})
+}
+
+// SummarizeHookFriction returns aggregated hook denial counts by rule and the most recent
+// denial entries. Uses pure read queries so it works safely on OpenReadOnly connections.
+func (s *Store) SummarizeHookFriction(ctx context.Context, repoRoot string, since time.Time, recentLimit int) (model.FrictionSummary, error) {
+	if s == nil || s.db == nil {
+		return model.FrictionSummary{}, errors.New("store is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	canonRepo := canonicalPath(repoRoot)
+	if recentLimit <= 0 {
+		recentLimit = 20
+	}
+	if recentLimit > 500 {
+		recentLimit = 500
+	}
+
+	out := model.FrictionSummary{
+		RepoRoot: canonRepo,
+		ByRule:   make([]model.FrictionRuleStat, 0),
+		Recent:   make([]model.HookDenialRecord, 0),
+	}
+	var (
+		clauses []string
+		args    []any
+	)
+	if !since.IsZero() {
+		sinceUTC := since.UTC()
+		out.Since = sinceUTC
+		clauses = append(clauses, "created_at >= ?")
+		args = append(args, formatTime(sinceUTC))
+	}
+	if canonRepo != "" {
+		clauses = append(clauses, "repo_root = ?")
+		args = append(args, canonRepo)
+	}
+	whereSQL := ""
+	if len(clauses) > 0 {
+		whereSQL = " WHERE " + strings.Join(clauses, " AND ")
+	}
+
+	aggQuery := `SELECT hook_event, rule, COUNT(1) AS cnt FROM hook_denials` + whereSQL +
+		` GROUP BY hook_event, rule ORDER BY cnt DESC, hook_event ASC, rule ASC`
+	aggRows, err := s.db.QueryContext(ctx, aggQuery, args...)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			return out, nil
+		}
+		return model.FrictionSummary{}, fmt.Errorf("summarize hook_denials by rule: %w", err)
+	}
+	defer func() { _ = aggRows.Close() }()
+	for aggRows.Next() {
+		var stat model.FrictionRuleStat
+		if err := aggRows.Scan(&stat.HookEvent, &stat.Rule, &stat.Count); err != nil {
+			return model.FrictionSummary{}, fmt.Errorf("scan hook_denial rule stat: %w", err)
+		}
+		out.Total += stat.Count
+		out.ByRule = append(out.ByRule, stat)
+	}
+	if err := aggRows.Err(); err != nil {
+		return model.FrictionSummary{}, fmt.Errorf("iterate hook_denial rule stats: %w", err)
+	}
+
+	recentArgs := append(append([]any(nil), args...), recentLimit)
+	recentQuery := `SELECT id, session_id, repo_root, hook_event, rule, target, reason, created_at FROM hook_denials` +
+		whereSQL + ` ORDER BY created_at DESC, id DESC LIMIT ?`
+	recentRows, err := s.db.QueryContext(ctx, recentQuery, recentArgs...)
+	if err != nil {
+		return model.FrictionSummary{}, fmt.Errorf("query recent hook_denials: %w", err)
+	}
+	defer func() { _ = recentRows.Close() }()
+	for recentRows.Next() {
+		var (
+			rec        model.HookDenialRecord
+			createdStr string
+		)
+		if err := recentRows.Scan(&rec.ID, &rec.SessionID, &rec.RepoRoot, &rec.HookEvent, &rec.Rule, &rec.Target, &rec.Reason, &createdStr); err != nil {
+			return model.FrictionSummary{}, fmt.Errorf("scan hook_denial record: %w", err)
+		}
+		if ts, tErr := parseTime(createdStr); tErr == nil {
+			rec.CreatedAt = ts
+		}
+		out.Recent = append(out.Recent, rec)
+	}
+	if err := recentRows.Err(); err != nil {
+		return model.FrictionSummary{}, fmt.Errorf("iterate recent hook_denials: %w", err)
+	}
+	return out, nil
 }
