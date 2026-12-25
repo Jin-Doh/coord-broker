@@ -139,29 +139,33 @@ func RandomHex(n int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-var secretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._\-+/=]+`),
-	regexp.MustCompile(`(?i)(x-antigravity-csrf-token["']?\s*[:=]\s*["']?)[A-Za-z0-9._\-+/=]+`),
-	regexp.MustCompile(`(?i)(glpat-[A-Za-z0-9_\-]{12,})`),
-	regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]{16,})`),
-	regexp.MustCompile(`(?i)(AIza[0-9A-Za-z_\-]{20,})`),
-	regexp.MustCompile(`(?i)(ghp_[A-Za-z0-9]{20,})`),
-	regexp.MustCompile(`(?i)(password|secret|api_?key|csrf_?token|access_?token|private_?key)(["']?\s*[:=]\s*["']?)[^\s"',;]{6,}`),
-	regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+type secretPattern struct {
+	re   *regexp.Regexp
+	repl string
+}
+
+var secretPatterns = []secretPattern{
+	{regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._\-+/=]+`), "${1}[REDACTED]"},
+	{regexp.MustCompile(`(?i)(x-antigravity-csrf-token["']?\s*[:=]\s*["']?)[A-Za-z0-9._\-+/=]+`), "${1}[REDACTED]"},
+	{regexp.MustCompile(`(?i)(bao_token["']?\s*[:=]\s*["']?)[A-Za-z0-9._\-]{12,}`), "${1}[REDACTED]"},
+	{regexp.MustCompile(`(?i)(glpat-[A-Za-z0-9_\-]{12,})`), "[REDACTED:TOKEN]"},
+	{regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]{16,})`), "[REDACTED:TOKEN]"},
+	{regexp.MustCompile(`(?i)(AIza[0-9A-Za-z_\-]{20,})`), "[REDACTED:TOKEN]"},
+	{regexp.MustCompile(`(?i)(ghp_[A-Za-z0-9]{20,})`), "[REDACTED:TOKEN]"},
+	{regexp.MustCompile(`AKIA[0-9A-Z]{16}`), "[REDACTED:TOKEN]"},
+	{regexp.MustCompile(`hvs\.[A-Za-z0-9_\-]{20,}`), "[REDACTED:TOKEN]"},
+	{regexp.MustCompile(`github_pat_[A-Za-z0-9_]{30,}`), "[REDACTED:TOKEN]"},
+	{regexp.MustCompile(`(?i)xox[baprs]-[A-Za-z0-9\-]{16,}`), "[REDACTED:TOKEN]"},
+	{regexp.MustCompile(`(?i)(password|secret|api_?key|csrf_?token|access_?token|private_?key)(["']?\s*[:=]\s*["']?)[^\s"',;]{6,}`), "${1}[REDACTED]"},
+	{regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`), "[REDACTED:PRIVATE_KEY]"},
+	{regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`), "[REDACTED:PRIVATE_KEY]"},
 }
 
 // RedactSecrets masks common bearer tokens, API keys, CSRF tokens, and PEM blocks.
 func RedactSecrets(in []byte) []byte {
 	s := string(in)
-	for i, re := range secretPatterns {
-		switch i {
-		case 0, 1, 6:
-			s = re.ReplaceAllString(s, "${1}[REDACTED]")
-		case 7:
-			s = re.ReplaceAllString(s, "[REDACTED:PRIVATE_KEY]")
-		default:
-			s = re.ReplaceAllString(s, "[REDACTED:TOKEN]")
-		}
+	for _, p := range secretPatterns {
+		s = p.re.ReplaceAllString(s, p.repl)
 	}
 	return []byte(s)
 }

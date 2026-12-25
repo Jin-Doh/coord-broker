@@ -362,6 +362,16 @@ func TestExtractInferredPendingExternalDeployFrictionAndRefSanitization(t *testi
 			cmd:    `./deploy/rollout.sh --env staging`,
 			output: "Starting rollout...\ncompleted\n",
 		},
+		{
+			name:   "kubectl_rollout_restart_chained_with_completed_status",
+			cmd:    `kubectl rollout restart deploy/api && kubectl rollout status deploy/api`,
+			output: "deployment.apps/api restarted\nWaiting for deployment \"api\" rollout to finish: 0 of 1 updated replicas are available...\ndeployment \"api\" successfully rolled out\n",
+		},
+		{
+			name:   "deploy_script_redirect_stdout_stderr_not_background",
+			cmd:    `./deploy.sh &>/tmp/deploy.log`,
+			output: "completed\n",
+		},
 	}
 	for _, tc := range syncCases {
 		if pe := ExtractInferredPendingExternal(tc.cmd, 0, tc.output, now); pe != nil {
@@ -384,6 +394,21 @@ func TestExtractInferredPendingExternalDeployFrictionAndRefSanitization(t *testi
 			name:   "kubectl_rollout_waiting_for",
 			cmd:    `kubectl rollout status deploy/app-server`,
 			output: `Waiting for deployment "app-server" rollout to finish: 0 of 1 updated replicas are available...`,
+		},
+		{
+			name:   "kubectl_rollout_restart_async",
+			cmd:    `kubectl rollout restart deploy/api`,
+			output: "deployment.apps/api restarted\n",
+		},
+		{
+			name:   "kubectl_rollout_restart_empty_output",
+			cmd:    `kubectl rollout restart deploy/api`,
+			output: "",
+		},
+		{
+			name:   "kubectl_rollout_undo_async",
+			cmd:    `kubectl rollout undo deployment/api`,
+			output: "deployment.apps/api rolled back\n",
 		},
 		{
 			name:   "deploy_script_in_progress",
@@ -409,6 +434,31 @@ func TestExtractInferredPendingExternalDeployFrictionAndRefSanitization(t *testi
 			name:   "trailing_ampersand_deploy",
 			cmd:    `./deploy/rollout.sh --env staging &`,
 			output: "",
+		},
+		{
+			name:   "mid_command_background_echo_pid",
+			cmd:    `./deploy.sh & echo $!`,
+			output: "42424\n",
+		},
+		{
+			name:   "mid_command_background_with_2_to_1_and_echo_pid",
+			cmd:    `./deploy.sh >/tmp/deploy.log 2>&1 & echo $!`,
+			output: "42425\n",
+		},
+		{
+			name:   "disown_background_deploy",
+			cmd:    `./deploy.sh; disown`,
+			output: "",
+		},
+		{
+			name:   "chained_helm_completed_then_kubectl_waiting",
+			cmd:    `helm upgrade a ./a && kubectl rollout status deploy/b`,
+			output: "Release \"a\" has been upgraded. Happy Helming!\nSTATUS: deployed\nWaiting for deployment \"b\" rollout to finish: 0 of 1 updated replicas are available...\n",
+		},
+		{
+			name:   "chained_helm_completed_then_kubectl_restart",
+			cmd:    `helm upgrade a ./a && kubectl rollout restart deploy/b`,
+			output: "Release \"a\" has been upgraded. Happy Helming!\nSTATUS: deployed\ndeployment.apps/b restarted\n",
 		},
 	}
 	for _, tc := range asyncCases {

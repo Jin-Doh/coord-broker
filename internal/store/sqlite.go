@@ -1091,7 +1091,10 @@ func (s *Store) UpsertSession(rec model.SessionRecord) (model.SessionRecord, err
 					WHEN excluded.title != '' THEN excluded.title
 					ELSE sessions.title
 				END,
-				base_commit_sha = excluded.base_commit_sha,
+				base_commit_sha = CASE
+					WHEN excluded.base_commit_sha != '' THEN excluded.base_commit_sha
+					ELSE sessions.base_commit_sha
+				END,
 				behind_main = excluded.behind_main,
 				status = excluded.status,
 				summary = excluded.summary,
@@ -1418,7 +1421,10 @@ func normalizeTouchedPath(p string) string {
 }
 
 // RecordTouchedPath records an auto-observed file edit path for sessionID,
-// refreshes heartbeat_at and git metadata, and promotes analyzing or done sessions to implementing.
+// refreshes heartbeat_at and git metadata, and promotes analyzing sessions to implementing.
+// Sessions already marked StatusDone are preserved as StatusDone with empty touched_paths
+// so late PostToolUse events cannot resurrect completed sessions; callers must use
+// ReopenSessionIfDone or UpsertSession explicitly to resume a done session.
 func (s *Store) RecordTouchedPath(sessionID, repoRoot, worktreePath, branch, headSHA string, behindMain int, relPath string) error {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
@@ -1458,12 +1464,14 @@ func (s *Store) RecordTouchedPath(sessionID, repoRoot, worktreePath, branch, hea
 		if err != nil {
 			return err
 		}
+		if existing.Status == model.StatusDone {
+			return nil
+		}
 
-		reopeningDone := existing.Status == model.StatusDone
 		branchSwitched := branch != "" && existing.Branch != "" && existing.Branch != branch
 		set := make(map[string]struct{}, len(existing.TouchedPaths)+1)
 		merged := make([]string, 0, len(existing.TouchedPaths)+1)
-		if !branchSwitched && !reopeningDone {
+		if !branchSwitched {
 			for _, p := range existing.TouchedPaths {
 				np := normalizeTouchedPath(p)
 				if np == "" {
@@ -1509,7 +1517,7 @@ func (s *Store) RecordTouchedPath(sessionID, repoRoot, worktreePath, branch, hea
 			newBehind = behindMain
 		}
 		newStatus := existing.Status
-		if newStatus == "" || newStatus == model.StatusAnalyzing || newStatus == model.StatusDone {
+		if newStatus == "" || newStatus == model.StatusAnalyzing {
 			newStatus = model.StatusImplementing
 		}
 
@@ -2029,7 +2037,7 @@ func markSessionDoneLocked(ctx context.Context, conn *sql.Conn, sessionID string
 	if _, err := conn.ExecContext(ctx, `
 		UPDATE decision_queue
 		SET status = 'expired', note = 'session done', updated_at = ?, resolved_at = ?
-		WHERE kind = 'L3_MUTATION_APPROVAL'
+		WHERE kind IN ('L3_MUTATION_APPROVAL', 'L3_SECRET_HEURISTIC_APPROVAL')
 		  AND session_id = ?
 		  AND status IN ('pending', 'approved')`,
 		nowStr, nowStr, sessionID,
@@ -2046,7 +2054,8 @@ func markSessionDoneLocked(ctx context.Context, conn *sql.Conn, sessionID string
 
 // supersedePassedGoalsForSessionLocked archives verified-passed locked goals for a completed
 // session as 'superseded' so shipped work cannot permanently block unrelated future sessions
-// on the same branch. Unmet goals (INCOMPLETE/FAIL/BLOCKED) are never superseded here.
+// on the same branch. Unmet goals (INCOMPLETE/FAIL/BLOCKED) and stale PASS goals whose
+// last_head_sha no longer matches the session's live base_commit_sha are never superseded here.
 func supersedePassedGoalsForSessionLocked(ctx context.Context, conn *sql.Conn, sessionID, nowStr string) error {
 	if _, err := conn.ExecContext(ctx, `
 		UPDATE session_goals
@@ -2055,12 +2064,19 @@ func supersedePassedGoalsForSessionLocked(ctx context.Context, conn *sql.Conn, s
 		  AND state = 'locked'
 		  AND last_verdict IN ('PASS', 'PASS_WITH_ACCEPTED_RISK')
 		  AND (
+		      last_head_sha = ''
+		      OR COALESCE((SELECT base_commit_sha FROM sessions WHERE session_id = session_goals.session_id), '') = ''
+		      OR last_head_sha = (SELECT base_commit_sha FROM sessions WHERE session_id = session_goals.session_id)
+		  )
+		  AND (
 		      last_run_id = ''
 		      OR EXISTS (
 		          SELECT 1 FROM goal_verifications v
 		          WHERE v.run_id = session_goals.last_run_id
 		            AND v.contract_hash = session_goals.contract_hash
 		            AND v.qa_verdict IN ('PASS', 'PASS_WITH_ACCEPTED_RISK')
+		            AND (v.snapshot_id = '' OR session_goals.last_snapshot_id = '' OR v.snapshot_id = session_goals.last_snapshot_id)
+		            AND (v.head_sha = '' OR session_goals.last_head_sha = '' OR v.head_sha = session_goals.last_head_sha)
 		      )
 		  )`,
 		nowStr, sessionID,
@@ -2082,6 +2098,7 @@ func supersedePassedGoalsForDoneSessionsLocked(ctx context.Context, conn *sql.Co
 		        AND s.status = ?
 		        AND session_goals.created_at <= s.updated_at
 		        AND (session_goals.last_verified_at = '' OR session_goals.last_verified_at <= s.updated_at)
+		        AND (session_goals.last_head_sha = '' OR s.base_commit_sha = '' OR session_goals.last_head_sha = s.base_commit_sha)
 		  )
 		  AND (
 		      last_run_id = ''
@@ -2090,6 +2107,8 @@ func supersedePassedGoalsForDoneSessionsLocked(ctx context.Context, conn *sql.Co
 		          WHERE v.run_id = session_goals.last_run_id
 		            AND v.contract_hash = session_goals.contract_hash
 		            AND v.qa_verdict IN ('PASS', 'PASS_WITH_ACCEPTED_RISK')
+		            AND (v.snapshot_id = '' OR session_goals.last_snapshot_id = '' OR v.snapshot_id = session_goals.last_snapshot_id)
+		            AND (v.head_sha = '' OR session_goals.last_head_sha = '' OR v.head_sha = session_goals.last_head_sha)
 		      )
 		  )`,
 		nowStr, model.StatusDone,

@@ -97,12 +97,14 @@ var (
 	reMRTxt           = regexp.MustCompile(`(?i)\b(?:mr|merge[ _]request)[\s!#:=]+(\d+)\b`)
 	reMRBang          = regexp.MustCompile(`(?:^|\s)!(\d+)\b`)
 	reGitLabMutateCmd = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:glab\s+(?:mr\s+(?:create|merge|approve|reopen|update)|ci\s+(?:run|retry|trigger)|pipeline\s+(?:run|retry|trigger)))\b`)
-	reDeployCmd             = regexp.MustCompile(`(?i)\b(kubectl\s+rollout|helm\s+upgrade|terraform\s+apply|podman\s+(?:pull|auto-update)|systemctl\s+(?:--user\s+)?restart)\b|(?:^|[;&|]\s*)(?:nohup\s+)?(?:\./|scripts/|deploy/)deploy[-_a-z0-9./]*\b`)
+	reDeployCmd             = regexp.MustCompile(`(?i)\b(kubectl\s+rollout|helm\s+upgrade|terraform\s+apply|podman\s+(?:pull|auto-update)|systemctl\s+(?:--user\s+)?restart)\b|(?:^|[;&|]\s*)(?:nohup\s+)?(?:\./(?:scripts/)?|scripts/|deploy/)deploy[-_a-z0-9./]*\b`)
 	reKubectlRolloutStatus  = regexp.MustCompile(`(?i)\bkubectl\s+rollout\s+status\b`)
+	reKubectlRolloutTrigger = regexp.MustCompile(`(?i)\bkubectl\s+rollout\s+(?:restart|undo)\b`)
 	reDeployCompletedOutput = regexp.MustCompile(`(?i)(?:\bsuccessfully\s+rolled\s+out\b|\bapply\s+complete\b|\bhas\s+been\s+upgraded\b|\bstatus:\s*(?:deployed|succeeded|completed|active)\b|\bactive\s*\(running\))`)
 	reDeployLastLineDone    = regexp.MustCompile(`(?i)^\s*(?:active|completed|done|finished|succeeded|restarted)\b[.\s!]*$`)
-	reDeployAsyncOutput     = regexp.MustCompile(`(?i)(?:\bwaiting(?:\s+for|\.{2,})|\brollout\b[^\n]*\bwaiting\b|\bin\s+progress\b|\bqueued\b|\bpending\b|\bbackground(?:ed)?\b|\bjob\s+started\b|\bdeployment\b[^\n]*\bcreated\b|\bstatus:\s*running\b|\bupdated\s+replicas\s+are\s+available\b)`)
+	reDeployAsyncOutput     = regexp.MustCompile(`(?i)(?:\bwaiting(?:\s+for|\.{2,})|\brollout\b[^\n]*\bwaiting\b|\bin\s+progress\b|\bqueued\b|\bpending\b|\bbackground(?:ed)?\b|\bjob\s+started\b|\bdeployment\b[^\n]*\bcreated\b|\bstatus:\s*running\b|\bupdated\s+replicas\s+are\s+available\b|\b(?:deployment|statefulset|daemonset)(?:\.[a-z0-9.-]+)?/\S+\s+(?:restarted|rolled\s+back)\b)`)
 	reDeployNohupCmd        = regexp.MustCompile(`(?i)(?:^|[;&|\n]\s*)nohup\b`)
+	reDeployDisownCmd       = regexp.MustCompile(`(?i)(?:^|[;&|\n]\s*)disown\b`)
 	reReadOnlyCmd     = regexp.MustCompile(`(?i)^\s*(?:git\s+(?:-C\s+\S+\s+)?(?:status|grep|log|diff|show|branch|rev-parse|fetch|ls-files)|ls|ll|cat|head|tail|wc|grep|egrep|fgrep|rg|fd|jq|awk|sed|sort|uniq|cut|tr|diff|find|echo|printf|pwd|stat|file|which)\b`)
 	reCoordReadOnly   = regexp.MustCompile(`(?i)^\s*(?:\S*/)?coord-broker\s+(?:status|goal\s+status|train\s+status|invariant\s+list|snapshot\s+list|mesh\s+status)\b`)
 	rePythonFilterCmd = regexp.MustCompile(`(?i)^\s*(?:\S*/)?python3?(?:\.\d+)?\s+(?:-c\b|-m\s+json\.tool\b)`)
@@ -367,54 +369,87 @@ func sanitizePendingRef(raw string) string {
 	return collapsed
 }
 
-func isDeployOutputCompleted(output string) bool {
+type deployOutputState int
+
+const (
+	deployOutputNeutral deployOutputState = iota
+	deployOutputCompleted
+	deployOutputAsync
+)
+
+// classifyDeployOutput scans non-empty lines from the end backwards so trailing waiting/async
+// lines in chained commands override earlier completion lines (and vice versa).
+func classifyDeployOutput(output string) deployOutputState {
 	trimmed := strings.TrimSpace(output)
 	if trimmed == "" {
-		return false
-	}
-	if reDeployCompletedOutput.MatchString(trimmed) {
-		return true
+		return deployOutputNeutral
 	}
 	lines := strings.Split(trimmed, "\n")
+	isLastNonEmpty := true
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {
 			continue
 		}
-		return reDeployLastLineDone.MatchString(line)
+		if reDeployAsyncOutput.MatchString(line) {
+			return deployOutputAsync
+		}
+		if reDeployCompletedOutput.MatchString(line) {
+			return deployOutputCompleted
+		}
+		if isLastNonEmpty && reDeployLastLineDone.MatchString(line) {
+			return deployOutputCompleted
+		}
+		isLastNonEmpty = false
+	}
+	return deployOutputNeutral
+}
+
+func hasUnquotedBackgroundOp(unquoted string) bool {
+	for i := 0; i < len(unquoted); i++ {
+		if unquoted[i] != '&' {
+			continue
+		}
+		if i > 0 {
+			prev := unquoted[i-1]
+			if prev == '&' || prev == '>' || prev == '<' {
+				continue
+			}
+		}
+		if i+1 < len(unquoted) {
+			next := unquoted[i+1]
+			if next == '&' || next == '>' {
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }
 
 func isBackgroundedDeployCmd(cmdLine string) bool {
 	unquoted := stripQuotedBodies(cmdLine)
-	if reDeployNohupCmd.MatchString(unquoted) {
+	if reDeployNohupCmd.MatchString(unquoted) || reDeployDisownCmd.MatchString(unquoted) {
 		return true
 	}
-	trimmed := strings.TrimRight(unquoted, " \t\r\n")
-	if !strings.HasSuffix(trimmed, "&") {
-		return false
-	}
-	if len(trimmed) >= 2 {
-		prev := trimmed[len(trimmed)-2]
-		if prev == '&' || prev == '>' || prev == '<' {
-			return false
-		}
-	}
-	return true
+	return hasUnquotedBackgroundOp(unquoted)
 }
 
 func shouldInferPendingDeploy(cmdLine, output string) bool {
 	if !reDeployCmd.MatchString(cmdLine) {
 		return false
 	}
-	if isDeployOutputCompleted(output) {
-		return false
+	state := classifyDeployOutput(output)
+	if state == deployOutputAsync {
+		return true
 	}
 	if isBackgroundedDeployCmd(cmdLine) {
 		return true
 	}
-	if reDeployAsyncOutput.MatchString(output) {
+	if state == deployOutputCompleted {
+		return false
+	}
+	if reKubectlRolloutTrigger.MatchString(cmdLine) {
 		return true
 	}
 	if reKubectlRolloutStatus.MatchString(cmdLine) && strings.TrimSpace(output) != "" {

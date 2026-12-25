@@ -1325,6 +1325,8 @@ func TestMarkSessionDoneAtomicCleanupAndNonResurrection(t *testing.T) {
 	}{
 		{"dec-l3-pend", "L3_MUTATION_APPROVAL", "pending"},
 		{"dec-l3-appr", "L3_MUTATION_APPROVAL", "approved"},
+		{"dec-l3-sec-pend", "L3_SECRET_HEURISTIC_APPROVAL", "pending"},
+		{"dec-l3-sec-appr", "L3_SECRET_HEURISTIC_APPROVAL", "approved"},
 		{"dec-const", "CONSTITUTION_AMENDMENT", "pending"},
 	} {
 		if _, err := st.DB().Exec(`
@@ -1359,7 +1361,7 @@ func TestMarkSessionDoneAtomicCleanupAndNonResurrection(t *testing.T) {
 		t.Fatalf("expected peer sess-b restored to implementing, got (%+v, %v)", sb, err)
 	}
 
-	for _, id := range []string{"dec-l3-pend", "dec-l3-appr"} {
+	for _, id := range []string{"dec-l3-pend", "dec-l3-appr", "dec-l3-sec-pend", "dec-l3-sec-appr"} {
 		var status, note, resolvedAt string
 		if err := st.DB().QueryRow(
 			`SELECT status, note, resolved_at FROM decision_queue WHERE decision_id = ?`, id,
@@ -1375,16 +1377,16 @@ func TestMarkSessionDoneAtomicCleanupAndNonResurrection(t *testing.T) {
 		t.Fatalf("expected CONSTITUTION_AMENDMENT untouched, got %q err=%v", constStatus, err)
 	}
 
-	// RecordTouchedPath on a previously done session reopens it to implementing with fresh touched_paths.
+	// Gate F.8: RecordTouchedPath on a done session MUST NOT resurrect it or populate touched_paths.
 	if err := st.RecordTouchedPath("sess-a", "/repo/a", "/repo/a/wt-a", "feat/a", "sha2", 0, "core/resumed.go"); err != nil {
 		t.Fatalf("RecordTouchedPath(done): %v", err)
 	}
-	reopened, err := st.GetSession("sess-a")
+	stillDone, err := st.GetSession("sess-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reopened.Status != model.StatusImplementing || len(reopened.TouchedPaths) != 1 || reopened.TouchedPaths[0] != "core/resumed.go" {
-		t.Fatalf("RecordTouchedPath did not reopen done session cleanly: %+v", reopened)
+	if stillDone.Status != model.StatusDone || len(stillDone.TouchedPaths) != 0 {
+		t.Fatalf("RecordTouchedPath resurrected done session: %+v", stillDone)
 	}
 
 	// Explicit UpsertSession re-registers normally.
@@ -1986,6 +1988,34 @@ func TestRecordHookDenialRedactionTruncationRetentionAndReadOnlySummary(t *testi
 		t.Fatalf("expected 3m window total=2, got %d", sumWindow.Total)
 	}
 
+	// Verify additional high-confidence secret formats (Sec P1-2) are redacted before persistence.
+	fakeAWS := "AKIA" + "IOSFODNN7EXAMPLE"
+	fakeVault := "hvs." + "CAESIJ1234567890abcdefGHIJ"
+	fakeGHPat := "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop"
+	fakeSlack := "xoxb-" + "123456789012-123456789012-aBcDeFgHiJkLmNoP"
+	fakeBao := "s.syntheticBaoToken12345"
+	fakePEM := "-----BEGIN " + "EC PRIVATE KEY-----"
+	if err := st.RecordHookDenial(ctx, model.HookDenialRecord{
+		SessionID: "sess-sec",
+		RepoRoot:  repoA,
+		HookEvent: "PreToolUse",
+		Rule:      "secret_guard_hard",
+		Target:    fakeAWS + " " + fakeVault,
+		Reason:    fakeGHPat + " " + fakeSlack + " bao_token=" + fakeBao + " " + fakePEM,
+		CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("RecordHookDenial(sec): %v", err)
+	}
+	var secTarget, secReason string
+	if err := st.DB().QueryRow(`SELECT target, reason FROM hook_denials WHERE session_id = 'sess-sec' ORDER BY id DESC LIMIT 1`).Scan(&secTarget, &secReason); err != nil {
+		t.Fatalf("query sec denial: %v", err)
+	}
+	for _, secret := range []string{fakeAWS, fakeVault, fakeGHPat, fakeSlack, fakeBao, fakePEM} {
+		if strings.Contains(secTarget, secret) || strings.Contains(secReason, secret) {
+			t.Fatalf("Sec P1-2: secret %q leaked into hook_denials: target=%q reason=%q", secret, secTarget, secReason)
+		}
+	}
+
 	// Verify opportunistic retention pruning at id % 100 == 0 drops rows older than 14 days.
 	oldStr := formatTime(now.Add(-20 * 24 * time.Hour))
 	if _, err := st.DB().Exec(`INSERT INTO hook_denials (id, session_id, repo_root, hook_event, rule, target, reason, created_at) VALUES (99, 'old-s', ?, 'PreToolUse', 'old_rule', 't', 'r', ?)`, canonicalPath(repoA), oldStr); err != nil {
@@ -2011,7 +2041,7 @@ func TestRecordHookDenialRedactionTruncationRetentionAndReadOnlySummary(t *testi
 	}
 }
 
-func TestReopenSessionIfDoneAndRecordTouchedPathReopen(t *testing.T) {
+func TestReopenSessionIfDoneAndRecordTouchedPathNonResurrection(t *testing.T) {
 	st := openTestStore(t)
 
 	if reopened, err := st.ReopenSessionIfDone("missing-session"); err != nil || reopened {
@@ -2032,11 +2062,20 @@ func TestReopenSessionIfDoneAndRecordTouchedPathReopen(t *testing.T) {
 		t.Fatalf("expected (false, nil) for implementing session, got (%t, %v)", reopened, err)
 	}
 
-	// Mark done, then reopen via ReopenSessionIfDone.
+	// Mark done, then verify RecordTouchedPath preserves StatusDone and empty touched_paths (Gate F.8).
 	doneRec, err := st.MarkSessionDone("sess-reopen")
 	if err != nil || doneRec.Status != model.StatusDone {
 		t.Fatalf("MarkSessionDone: rec=%+v err=%v", doneRec, err)
 	}
+	if err := st.RecordTouchedPath("sess-reopen", "/repo/r", "/repo/r/wt", "feat/reopen", "sha-late", 0, "internal/late.go"); err != nil {
+		t.Fatalf("RecordTouchedPath(done): %v", err)
+	}
+	stillDone, err := st.GetSession("sess-reopen")
+	if err != nil || stillDone.Status != model.StatusDone || len(stillDone.TouchedPaths) != 0 {
+		t.Fatalf("expected RecordTouchedPath to preserve StatusDone and empty touched_paths, got %+v err=%v", stillDone, err)
+	}
+
+	// Explicit ReopenSessionIfDone reopens the done session to implementing, after which RecordTouchedPath records normally.
 	if reopened, err := st.ReopenSessionIfDone("sess-reopen"); err != nil || !reopened {
 		t.Fatalf("expected (true, nil) reopening done session, got (%t, %v)", reopened, err)
 	}
@@ -2044,16 +2083,122 @@ func TestReopenSessionIfDoneAndRecordTouchedPathReopen(t *testing.T) {
 	if err != nil || cur.Status != model.StatusImplementing {
 		t.Fatalf("expected status=implementing after ReopenSessionIfDone, got %+v err=%v", cur, err)
 	}
-
-	// Mark done again, then verify RecordTouchedPath reopens it cleanly.
-	if _, err := st.MarkSessionDone("sess-reopen"); err != nil {
-		t.Fatalf("MarkSessionDone(2): %v", err)
-	}
 	if err := st.RecordTouchedPath("sess-reopen", "/repo/r", "/repo/r/wt", "feat/reopen", "sha-new", 0, "internal/api.go"); err != nil {
-		t.Fatalf("RecordTouchedPath: %v", err)
+		t.Fatalf("RecordTouchedPath(after reopen): %v", err)
 	}
 	cur2, err := st.GetSession("sess-reopen")
 	if err != nil || cur2.Status != model.StatusImplementing || len(cur2.TouchedPaths) != 1 || cur2.TouchedPaths[0] != "internal/api.go" {
-		t.Fatalf("expected reopened implementing session with [internal/api.go], got %+v err=%v", cur2, err)
+		t.Fatalf("expected implementing session with [internal/api.go], got %+v err=%v", cur2, err)
+	}
+}
+
+func TestSupersedePassedGoalsBlocksStaleHeadSHABypass(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now().UTC()
+	oldTS := formatTime(now.Add(-5 * time.Minute))
+
+	// Register session initially at sha1 with a verified PASS goal pinned to sha1.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:     "sess-stale-head",
+		RepoRoot:      "/repo/sec",
+		WorktreePath:  "/repo/sec",
+		Branch:        "feat/sec",
+		BaseCommitSHA: "sha1",
+		Status:        model.StatusImplementing,
+	}); err != nil {
+		t.Fatalf("UpsertSession(1): %v", err)
+	}
+	if _, err := st.DB().Exec(`
+		INSERT INTO session_goals (
+			goal_id, session_id, repo_root, worktree_path, branch, summary, assurance, state,
+			contract_hash, last_verdict, last_snapshot_id, last_head_sha, last_run_id, last_verified_at,
+			created_at, updated_at
+		) VALUES ('goal-sec-1', 'sess-stale-head', '/repo/sec', '/repo/sec', 'feat/sec', 'test', 'local', 'locked',
+		          'chash-1', 'PASS', 'snap-1', 'sha1', 'run-1', ?, ?, ?)`,
+		oldTS, oldTS, oldTS,
+	); err != nil {
+		t.Fatalf("insert session_goals: %v", err)
+	}
+	if _, err := st.DB().Exec(`
+		INSERT INTO goal_verifications (
+			run_id, goal_id, session_id, contract_hash, snapshot_id, head_sha,
+			verified_worktree_path, verified_branch, worktree_clean, assurance, qa_verdict,
+			release_ready, created_at
+		) VALUES ('run-1', 'goal-sec-1', 'sess-stale-head', 'chash-1', 'snap-1', 'sha1',
+		          '/repo/sec', 'feat/sec', 1, 'local', 'PASS', 1, ?)`,
+		oldTS,
+	); err != nil {
+		t.Fatalf("insert goal_verifications: %v", err)
+	}
+
+	// Commit new unverified code (sha2 != last_head_sha sha1) and attempt UpsertSession(status="done").
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:     "sess-stale-head",
+		RepoRoot:      "/repo/sec",
+		WorktreePath:  "/repo/sec",
+		Branch:        "feat/sec",
+		BaseCommitSHA: "sha2",
+		Status:        model.StatusDone,
+	}); err != nil {
+		t.Fatalf("UpsertSession(done, sha2): %v", err)
+	}
+	var state string
+	if err := st.DB().QueryRow(`SELECT state FROM session_goals WHERE goal_id = 'goal-sec-1'`).Scan(&state); err != nil {
+		t.Fatalf("query goal state after UpsertSession: %v", err)
+	}
+	if state != "locked" {
+		t.Fatalf("Sec P1-1 bypass: stale PASS goal (last_head_sha=sha1) was superseded on done at sha2 (state=%q)", state)
+	}
+
+	// MarkSessionDone, empty-SHA UpsertSession(done), and PruneStaleSessions MUST ALSO refuse to supersede the stale PASS goal.
+	if _, err := st.UpsertSession(model.SessionRecord{
+		SessionID:    "sess-stale-head",
+		RepoRoot:     "/repo/sec",
+		WorktreePath: "/repo/sec",
+		Branch:       "feat/sec",
+		Status:       model.StatusDone,
+	}); err != nil {
+		t.Fatalf("UpsertSession(done, empty sha): %v", err)
+	}
+	if _, err := st.MarkSessionDone("sess-stale-head"); err != nil {
+		t.Fatalf("MarkSessionDone(sha2): %v", err)
+	}
+	if _, err := st.PruneStaleSessions(time.Minute); err != nil {
+		t.Fatalf("PruneStaleSessions: %v", err)
+	}
+	if err := st.DB().QueryRow(`SELECT state FROM session_goals WHERE goal_id = 'goal-sec-1'`).Scan(&state); err != nil {
+		t.Fatalf("query goal state after MarkSessionDone/Prune: %v", err)
+	}
+	if state != "locked" {
+		t.Fatalf("Sec P1-1 bypass: stale PASS goal was superseded by MarkSessionDone/PruneStaleSessions (state=%q)", state)
+	}
+
+	// When the goal is freshly verified at sha2 (matching live base_commit_sha), marking done supersedes it cleanly.
+	if _, err := st.DB().Exec(`
+		INSERT INTO goal_verifications (
+			run_id, goal_id, session_id, contract_hash, snapshot_id, head_sha,
+			verified_worktree_path, verified_branch, worktree_clean, assurance, qa_verdict,
+			release_ready, created_at
+		) VALUES ('run-2', 'goal-sec-1', 'sess-stale-head', 'chash-1', 'snap-2', 'sha2',
+		          '/repo/sec', 'feat/sec', 1, 'local', 'PASS', 1, ?)`,
+		formatTime(now),
+	); err != nil {
+		t.Fatalf("insert goal_verifications(2): %v", err)
+	}
+	if _, err := st.DB().Exec(`
+		UPDATE session_goals SET last_snapshot_id = 'snap-2', last_head_sha = 'sha2', last_run_id = 'run-2', last_verified_at = ?
+		WHERE goal_id = 'goal-sec-1'`,
+		formatTime(now),
+	); err != nil {
+		t.Fatalf("update session_goals to sha2: %v", err)
+	}
+	if _, err := st.MarkSessionDone("sess-stale-head"); err != nil {
+		t.Fatalf("MarkSessionDone(verified sha2): %v", err)
+	}
+	if err := st.DB().QueryRow(`SELECT state FROM session_goals WHERE goal_id = 'goal-sec-1'`).Scan(&state); err != nil {
+		t.Fatalf("query goal state after verified done: %v", err)
+	}
+	if state != "superseded" {
+		t.Fatalf("expected verified sha2 goal to be superseded on done, got %q", state)
 	}
 }
