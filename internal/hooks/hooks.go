@@ -306,6 +306,11 @@ func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]
 	if rootID != "" && rootID != cid {
 		return []byte(emptyResponseJSON), nil
 	}
+	if rootSess != nil && rootSess.Status == model.StatusDone {
+		if reopened, rErr := st.ReopenSessionIfDone(cid); rErr == nil && reopened {
+			rootSess.Status = model.StatusImplementing
+		}
+	}
 
 	if !isMidTurn {
 		rctx, rcancel := context.WithTimeout(ctx, time.Second)
@@ -337,6 +342,11 @@ func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]
 	} else if existing, err := st.GetSession(in.ConversationID); err == nil {
 		self = existing
 		repoRoot = existing.RepoRoot
+	}
+	if self.SessionID != "" && self.Status == model.StatusDone {
+		if reopened, rErr := st.ReopenSessionIfDone(self.SessionID); rErr == nil && reopened {
+			self.Status = model.StatusImplementing
+		}
 	}
 
 	var signals []string
@@ -519,10 +529,15 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 	effTool := extractEffectiveToolName(toolName, in.ToolCall.Args)
 	switch {
 	case toolName == "" || toolName == "schedule":
-		return handleSchedulePreToolUse(in)
+		return handleSchedulePreToolUse(ctx, st, in)
 
 	case isOperatorOnlyCoordAppTool(effTool):
-		return marshalDecision("deny", fmt.Sprintf("[coord-broker] Operator-only Control Room tool %q cannot be invoked by an agent.", effTool))
+		reason := fmt.Sprintf("[coord-broker] Operator-only Control Room tool %q cannot be invoked by an agent.", effTool)
+		if st != nil {
+			sid, sess, _ := resolveRootSession(ctx, st, in.ConversationID)
+			recordHookDenial(ctx, st, sid, resolveRepoRootForDenial(ctx, pickCwd(in), sess), "PreToolUse", "operator_only_cli", effTool, reason)
+		}
+		return marshalDecision("deny", reason)
 
 	case isCoordToolName(effTool):
 		if isReadOnlyCoordTool(effTool) {
@@ -530,6 +545,8 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		}
 		if st != nil {
 			if blocked, reason := checkKillSwitchDenied(ctx, st, 2); blocked {
+				sid, sess, _ := resolveRootSession(ctx, st, in.ConversationID)
+				recordHookDenial(ctx, st, sid, resolveRepoRootForDenial(ctx, pickCwd(in), sess), "PreToolUse", "kill_switch", effTool, reason)
 				return marshalDecision("deny", reason)
 			}
 			if sid := resolveRootSessionID(ctx, st, in.ConversationID); sid != "" {
@@ -543,27 +560,60 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		if st == nil {
 			return marshalDecision("allow", "")
 		}
-		if blocked, reason := checkKillSwitchDenied(ctx, st, 2); blocked {
-			return marshalDecision("deny", reason)
+		cwd := pickCwd(in)
+		effSID, cachedSess, sessLookedUp := resolveRootSession(ctx, st, in.ConversationID)
+		if effSID != "" {
+			if !sessLookedUp {
+				sessLookedUp = true
+				if s, sErr := st.GetSession(effSID); sErr == nil {
+					cachedSess = &s
+				}
+			}
+			if cachedSess != nil && cachedSess.Status == model.StatusDone {
+				if reopened, rErr := st.ReopenSessionIfDone(effSID); rErr == nil && reopened {
+					cachedSess.Status = model.StatusImplementing
+				}
+			}
 		}
 		targetPath, cand := extractFileEditArgs(in.ToolCall.Args)
-		if blocked, reason := CheckFileWriteSecrets(targetPath, cand); blocked {
+		if blocked, reason := checkKillSwitchDenied(ctx, st, 2); blocked {
+			recordHookDenial(ctx, st, effSID, resolveRepoRootForDenial(ctx, cwd, cachedSess), "PreToolUse", "kill_switch", targetPath, reason)
 			return marshalDecision("deny", reason)
 		}
-		effSID := resolveRootSessionID(ctx, st, in.ConversationID)
+		editRepoRoot := ""
+		if targetPath != "" {
+			gitCtx, cancel := context.WithTimeout(ctx, gitResolveTimeout)
+			if rr, _, _, _, _, _, ok := resolveTargetRepoRelPath(gitCtx, targetPath, cwd); ok && rr != "" {
+				editRepoRoot = rr
+			}
+			cancel()
+		}
+		if editRepoRoot == "" && cachedSess != nil {
+			editRepoRoot = strings.TrimSpace(cachedSess.RepoRoot)
+		}
+		if secRes := CheckFileWriteSecretsDetailed(targetPath, cand, RepoSecretGuardIgnorePaths(editRepoRoot)); secRes.Blocked {
+			secTarget := secRes.File
+			if secTarget == "" {
+				secTarget = filepath.Base(targetPath)
+			}
+			if denied, reason := handleSecretCheckResult(ctx, st, effSID, editRepoRoot, "file_write", secTarget, secRes); denied {
+				return marshalDecision("deny", reason)
+			}
+		}
 		// Optional global Goal Contract requirement (opt-in via COORD_REQUIRE_GOAL=1).
 		// Applies to both root sessions and their child subagents (resolved to root conversation ID).
 		if isGoalRequiredGlobally() {
 			if effSID != "" {
 				if g, gErr := traceknot.GetActiveGoalForSession(ctx, st, effSID); gErr != nil || g == nil {
-					return marshalDecision("deny", "[coord-broker Goal Gate] COORD_REQUIRE_GOAL=1 is active: lock an immutable Traceknot Goal Contract with `coord_goal_lock` before editing files.")
+					reason := "[coord-broker Goal Gate] COORD_REQUIRE_GOAL=1 is active: lock an immutable Traceknot Goal Contract with `coord_goal_lock` before editing files."
+					recordHookDenial(ctx, st, effSID, editRepoRoot, "PreToolUse", "traceknot_delivery_gate", targetPath, reason)
+					return marshalDecision("deny", reason)
 				}
 			}
 		}
 		if targetPath == "" {
 			return marshalDecision("allow", "")
 		}
-		cwd := pickCwd(in)
 		res, err := CheckEditGuard(ctx, st, targetPath, cwd, effSID)
 		repoRoot, relPath := res.RepoRoot, res.RelPath
 		inRepo := err == nil && repoRoot != "" && relPath != ""
@@ -571,7 +621,9 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		// Generator output direct-edit guard (configured via COORD_GENERATED_GLOBS).
 		if inRepo {
 			if genCfg := configuredGeneratorConfig(); len(genCfg.GeneratedGlobs) > 0 && mvcc.IsGeneratedOutput(relPath, genCfg) {
-				return marshalDecision("deny", fmt.Sprintf("[coord-broker] Direct edit to generated output %q is blocked by mvcc.GeneratorGuard. Edit the source schema and regenerate instead.", relPath))
+				reason := fmt.Sprintf("[coord-broker] Direct edit to generated output %q is blocked by mvcc.GeneratorGuard. Edit the source schema and regenerate instead.", relPath)
+				recordHookDenial(ctx, st, effSID, repoRoot, "PreToolUse", "generator_guard", relPath, reason)
+				return marshalDecision("deny", reason)
 			}
 		}
 
@@ -594,6 +646,7 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 				"Coordinate first with `coord_coordinate_session` and commit agreement via `coord_commit_coordination(agreed=true)`, "+
 				"or wait until the sibling session finishes/releases this path.%s",
 				res.RelPath, strings.Join(parts, "; "), hint)
+			recordHookDenial(ctx, st, effSID, repoRoot, "PreToolUse", "sibling_conflict_edit", res.RelPath, reason)
 			return marshalDecision("deny", reason)
 		}
 
@@ -613,27 +666,26 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 									vParts = append(vParts, fmt.Sprintf("%s(%s)", v.InvariantID, v.Reason))
 								}
 							}
-							return marshalDecision("deny", fmt.Sprintf("[coord-broker] Editing %q blocked by Stage 1 T0 invariant firewall: %s", relPath, strings.Join(vParts, "; ")))
+							reason := fmt.Sprintf("[coord-broker] Editing %q blocked by Stage 1 T0 invariant firewall: %s", relPath, strings.Join(vParts, "; "))
+							recordHookDenial(ctx, st, effSID, repoRoot, "PreToolUse", "invariant_t0", relPath, reason)
+							return marshalDecision("deny", reason)
 						}
 					}
 				}
 			}
+		}
+		if err == nil && res.Allowed && len(res.Advisory) > 0 {
+			advisorySID := effSID
+			if advisorySID == "" {
+				advisorySID = res.SessionID
+			}
+			enqueueAdvisoryConflictInjection(ctx, st, advisorySID, "edit "+res.RelPath, res.Advisory)
 		}
 		return marshalDecision("allow", "")
 
 	case toolName == "run_command":
 		if st == nil {
 			return marshalDecision("allow", "")
-		}
-		if blocked, reason := checkKillSwitchDenied(ctx, st, 2); blocked {
-			return marshalDecision("deny", reason)
-		}
-		cmdLine := extractCommandLineArg(in.ToolCall.Args)
-		if cmdLine == "" {
-			return marshalDecision("allow", "")
-		}
-		if blocked, reason := CheckCommandSecrets(cmdLine); blocked {
-			return marshalDecision("deny", reason)
 		}
 		cwd := pickCwd(in)
 		effSID, cachedSess, sessLookedUp := resolveRootSession(ctx, st, in.ConversationID)
@@ -652,6 +704,20 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 			}
 			return *cachedSess, true
 		}
+		if blocked, reason := checkKillSwitchDenied(ctx, st, 2); blocked {
+			recordHookDenial(ctx, st, effSID, resolveRepoRootForDir(ctx, cwd, getSelfSession), "PreToolUse", "kill_switch", "run_command", reason)
+			return marshalDecision("deny", reason)
+		}
+		cmdLine := extractCommandLineArg(in.ToolCall.Args)
+		if cmdLine == "" {
+			return marshalDecision("allow", "")
+		}
+		if secRes := CheckCommandSecretsDetailed(cmdLine); secRes.Blocked {
+			cmdRepoRoot := resolveRepoRootForDir(ctx, cwd, getSelfSession)
+			if denied, reason := handleSecretCheckResult(ctx, st, effSID, cmdRepoRoot, "command", secRes.File, secRes); denied {
+				return marshalDecision("deny", reason)
+			}
+		}
 		if actions, ok := collectCommandGuardActionsAST(cmdLine, newShellEvalState(cwd), false, 0); ok {
 			for _, act := range actions {
 				if act.kind == "commit" {
@@ -659,8 +725,11 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 					if tDir == "" {
 						tDir = cwd
 					}
-					if blocked, reason := CheckGitDiffSecrets(ctx, tDir, true); blocked {
-						return marshalDecision("deny", reason)
+					commitRepoRoot := resolveRepoRootForDir(ctx, tDir, getSelfSession)
+					if secRes := CheckGitDiffSecretsDetailed(ctx, tDir, true, RepoSecretGuardIgnorePaths(commitRepoRoot)); secRes.Blocked {
+						if denied, reason := handleSecretCheckResult(ctx, st, effSID, commitRepoRoot, "git_commit", secRes.File, secRes); denied {
+							return marshalDecision("deny", reason)
+						}
 					}
 				}
 			}
@@ -684,6 +753,11 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 					reason := fmt.Sprintf("[coord-broker] Command blocked by AST Hypervisor (Tier %d, flags=%s, ast_hash=%s).%s "+
 						"Approve in the Coord Broker Control Room (Decision Queue) or execute via `coord-broker exec --verdict-file <PATH> -- <argv...>`.",
 						cls.RiskTier, strings.Join(cls.Flags, ","), shortID(cls.CanonicalASTHash), decHint)
+					hypTarget := policy.ExtractCommandPattern(cmdLine)
+					if hypTarget == "" {
+						hypTarget = truncateStr(strings.TrimSpace(cmdLine), 120)
+					}
+					recordHookDenial(ctx, st, effSID, resolveRepoRootForDir(ctx, cwd, getSelfSession), "PreToolUse", "hypervisor_l3", hypTarget, reason)
 					return marshalDecision("deny", reason)
 				}
 			}
@@ -692,7 +766,9 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		// AST-based inspection for operator-only goal/wakeup/serve-mcp/DB CLI bypasses and remote delivery commands.
 		gateMatch := InspectCommandGateForSession(cmdLine, cwd, in.ConversationID, effSID)
 		if gateMatch.IsOperatorOnlyCLI {
-			return marshalDecision("deny", fmt.Sprintf("[coord-broker] `%s` is an operator-only command and cannot be executed by an agent. Use the Control Room UI or operator terminal.", gateMatch.Action))
+			reason := fmt.Sprintf("[coord-broker] `%s` is an operator-only command and cannot be executed by an agent. Use the Control Room UI or operator terminal.", gateMatch.Action)
+			recordHookDenial(ctx, st, effSID, resolveRepoRootForDir(ctx, cwd, getSelfSession), "PreToolUse", "operator_only_cli", gateMatch.Action, reason)
+			return marshalDecision("deny", reason)
 		}
 		if gateMatch.IsDelivery {
 			targets := gateMatch.DeliveryTargets
@@ -701,8 +777,11 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 			}
 			for _, dt := range targets {
 				if !dt.UnresolvedVar && strings.TrimSpace(dt.TargetDir) != "" {
-					if blocked, reason := CheckGitDiffSecrets(ctx, dt.TargetDir, false); blocked {
-						return marshalDecision("deny", reason)
+					pushRepoRoot := resolveRepoRootForDir(ctx, dt.TargetDir, getSelfSession)
+					if secRes := CheckGitDiffSecretsDetailed(ctx, dt.TargetDir, false, RepoSecretGuardIgnorePaths(pushRepoRoot)); secRes.Blocked {
+						if denied, reason := handleSecretCheckResult(ctx, st, effSID, pushRepoRoot, "git_push", secRes.File, secRes); denied {
+							return marshalDecision("deny", reason)
+						}
 					}
 				}
 				opts := traceknot.DeliveryGateOptions{
@@ -724,9 +803,11 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 				}
 				gate, gErr := traceknot.EvaluateDeliveryGateWithOptions(ctx, st, opts)
 				if gErr != nil {
-					return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] `%s` blocked (fail-closed gate evaluation error: %v).", dt.Action, gErr))
+					reason := fmt.Sprintf("[coord-broker Traceknot Delivery Gate] `%s` blocked (fail-closed gate evaluation error: %v).", dt.Action, gErr)
+					recordHookDenial(ctx, st, effSID, resolveRepoRootForDir(ctx, dt.TargetDir, getSelfSession), "PreToolUse", "traceknot_delivery_gate", dt.Action, reason)
+					return marshalDecision("deny", reason)
 				}
-				if !gate.HasLockedGoal && !isAutoGoalDisabled() && effSID != "" {
+				if !gate.HasLockedGoal && !gate.AlreadyVerified && !isAutoGoalDisabled() && effSID != "" {
 					if sess, ok := getSelfSession(); ok && hasAnyCodeFile(sess.TouchedPaths) {
 						autoWT := dt.TargetDir
 						if dt.UnresolvedVar || strings.TrimSpace(autoWT) == "" {
@@ -745,13 +826,17 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 						}); aErr == nil {
 							gate, gErr = traceknot.EvaluateDeliveryGateWithOptions(ctx, st, opts)
 							if gErr != nil {
-								return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] `%s` blocked (fail-closed gate evaluation error: %v).", dt.Action, gErr))
+								reason := fmt.Sprintf("[coord-broker Traceknot Delivery Gate] `%s` blocked (fail-closed gate evaluation error: %v).", dt.Action, gErr)
+								recordHookDenial(ctx, st, effSID, resolveRepoRootForDir(ctx, dt.TargetDir, getSelfSession), "PreToolUse", "traceknot_delivery_gate", dt.Action, reason)
+								return marshalDecision("deny", reason)
 							}
 						}
 					}
 				}
 				if gate.HasLockedGoal && !gate.Allowed {
-					return marshalDecision("deny", formatDeliveryGateDenyReason("`"+dt.Action+"`", gate, true))
+					reason := formatDeliveryGateDenyReason("`"+dt.Action+"`", gate, true)
+					recordHookDenial(ctx, st, effSID, resolveRepoRootForDir(ctx, dt.TargetDir, getSelfSession), "PreToolUse", "traceknot_delivery_gate", dt.Action, reason)
+					return marshalDecision("deny", reason)
 				}
 				if dt.UnresolvedVar && !gate.HasLockedGoal && cwd != "" {
 					cwdGate, cwdErr := traceknot.EvaluateDeliveryGateWithOptions(ctx, st, traceknot.DeliveryGateOptions{
@@ -760,18 +845,36 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 						AllowCrossSession: true,
 					})
 					if cwdErr != nil {
-						return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] `%s` blocked (fail-closed unresolved target check error: %v).", dt.Action, cwdErr))
+						reason := fmt.Sprintf("[coord-broker Traceknot Delivery Gate] `%s` blocked (fail-closed unresolved target check error: %v).", dt.Action, cwdErr)
+						recordHookDenial(ctx, st, effSID, resolveRepoRootForDir(ctx, cwd, getSelfSession), "PreToolUse", "traceknot_delivery_gate", dt.Action, reason)
+						return marshalDecision("deny", reason)
 					}
 					if cwdGate.HasLockedGoal {
-						return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] `%s` blocked: unresolved dynamic target path %q while locked goal %s is active (fail-closed).",
-							dt.Action, dt.TargetDir, cwdGate.GoalID))
+						reason := fmt.Sprintf("[coord-broker Traceknot Delivery Gate] `%s` blocked: unresolved dynamic target path %q while locked goal %s is active (fail-closed).",
+							dt.Action, dt.TargetDir, cwdGate.GoalID)
+						recordHookDenial(ctx, st, effSID, resolveRepoRootForDir(ctx, cwd, getSelfSession), "PreToolUse", "traceknot_delivery_gate", dt.Action, reason)
+						return marshalDecision("deny", reason)
 					}
 				}
 			}
 		}
 
 		res, checked, err := CheckCommandGuard(ctx, st, cmdLine, cwd, effSID)
-		if err != nil || !checked || res.Allowed {
+		if err != nil || !checked {
+			return marshalDecision("allow", "")
+		}
+		if res.Allowed {
+			if len(res.Advisory) > 0 {
+				advisorySID := effSID
+				if advisorySID == "" {
+					advisorySID = res.SessionID
+				}
+				actionLabel := "git " + strings.TrimSpace(res.Action)
+				if strings.TrimSpace(res.Action) == "" {
+					actionLabel = "git command"
+				}
+				enqueueAdvisoryConflictInjection(ctx, st, advisorySID, actionLabel, res.Advisory)
+			}
 			return marshalDecision("allow", "")
 		}
 		var parts []string
@@ -785,36 +888,49 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		reason := fmt.Sprintf("[coord-broker] `git %s` blocked: modified files overlap active sibling session %s. "+
 			"Coordinate via `coord_coordinate_session` + `coord_commit_coordination(agreed=true)` or wait for the sibling session to finish.",
 			res.Action, strings.Join(parts, "; "))
+		recordHookDenial(ctx, st, effSID, res.RepoRoot, "PreToolUse", "sibling_conflict_commit", "git "+res.Action, reason)
 		return marshalDecision("deny", reason)
 
 	case isMRCreateToolCall(toolName, in.ToolCall.Args):
 		if st == nil {
 			return marshalDecision("allow", "")
 		}
+		cwd := pickCwd(in)
+		sid, cachedSess, sessLookedUp := resolveRootSession(ctx, st, in.ConversationID)
+		if sid != "" {
+			if !sessLookedUp {
+				sessLookedUp = true
+				if s, sErr := st.GetSession(sid); sErr == nil {
+					cachedSess = &s
+				}
+			}
+			if cachedSess != nil && cachedSess.Status == model.StatusDone {
+				if reopened, rErr := st.ReopenSessionIfDone(sid); rErr == nil && reopened {
+					cachedSess.Status = model.StatusImplementing
+				}
+			}
+		}
 		if blocked, reason := checkKillSwitchDenied(ctx, st, 2); blocked {
+			recordHookDenial(ctx, st, sid, resolveRepoRootForDenial(ctx, cwd, cachedSess), "PreToolUse", "kill_switch", effTool, reason)
 			return marshalDecision("deny", reason)
 		}
-		sid, cachedSess, sessLookedUp := resolveRootSession(ctx, st, in.ConversationID)
 		sourceBranch, sha := extractMRToolArgs(toolName, in.ToolCall.Args)
 		opts := traceknot.DeliveryGateOptions{
 			SessionID:         sid,
-			WorktreePath:      pickCwd(in),
+			WorktreePath:      cwd,
 			SourceBranch:      sourceBranch,
 			ExpectedSHA:       sha,
 			AllowCrossSession: true,
 		}
 		gate, gErr := traceknot.EvaluateDeliveryGateWithOptions(ctx, st, opts)
 		if gErr != nil {
-			return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] MR/merge action blocked (fail-closed gate evaluation error: %v).", gErr))
+			reason := fmt.Sprintf("[coord-broker Traceknot Delivery Gate] MR/merge action blocked (fail-closed gate evaluation error: %v).", gErr)
+			recordHookDenial(ctx, st, sid, resolveRepoRootForDenial(ctx, cwd, cachedSess), "PreToolUse", "traceknot_delivery_gate", effTool, reason)
+			return marshalDecision("deny", reason)
 		}
-		if !gate.HasLockedGoal && !isAutoGoalDisabled() && sid != "" {
-			if !sessLookedUp {
-				if s, sErr := st.GetSession(sid); sErr == nil {
-					cachedSess = &s
-				}
-			}
+		if !gate.HasLockedGoal && !gate.AlreadyVerified && !isAutoGoalDisabled() && sid != "" {
 			if cachedSess != nil && hasAnyCodeFile(cachedSess.TouchedPaths) {
-				autoWT := pickCwd(in)
+				autoWT := cwd
 				if strings.TrimSpace(autoWT) == "" {
 					autoWT = cachedSess.WorktreePath
 				}
@@ -828,13 +944,17 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 				}); aErr == nil {
 					gate, gErr = traceknot.EvaluateDeliveryGateWithOptions(ctx, st, opts)
 					if gErr != nil {
-						return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] MR/merge action blocked (fail-closed gate evaluation error: %v).", gErr))
+						reason := fmt.Sprintf("[coord-broker Traceknot Delivery Gate] MR/merge action blocked (fail-closed gate evaluation error: %v).", gErr)
+						recordHookDenial(ctx, st, sid, resolveRepoRootForDenial(ctx, cwd, cachedSess), "PreToolUse", "traceknot_delivery_gate", effTool, reason)
+						return marshalDecision("deny", reason)
 					}
 				}
 			}
 		}
 		if gate.HasLockedGoal && !gate.Allowed {
-			return marshalDecision("deny", formatDeliveryGateDenyReason("MR/merge action", gate, false))
+			reason := formatDeliveryGateDenyReason("MR/merge action", gate, false)
+			recordHookDenial(ctx, st, sid, resolveRepoRootForDenial(ctx, cwd, cachedSess), "PreToolUse", "traceknot_delivery_gate", effTool, reason)
+			return marshalDecision("deny", reason)
 		}
 		return marshalDecision("allow", "")
 
@@ -1423,7 +1543,7 @@ func combinePaths(a, b []string) []string {
 	return out
 }
 
-func handleSchedulePreToolUse(in HookInput) ([]byte, error) {
+func handleSchedulePreToolUse(ctx context.Context, st *store.Store, in HookInput) ([]byte, error) {
 	if len(bytes.TrimSpace(in.ToolCall.Args)) == 0 {
 		return marshalDecision("allow", "")
 	}
@@ -1441,7 +1561,12 @@ func handleSchedulePreToolUse(in HookInput) ([]byte, error) {
 			strings.HasPrefix(cronWaitRe, "*/2 ") ||
 			strings.HasPrefix(cronWaitRe, "*/3 ")
 		if isShortCron && !userTimerRe.MatchString(in.LastUserInput) && systemWaitPromptRe.MatchString(args.Prompt) {
-			return marshalDecision("deny", "[coord-broker] Avoid short-interval polling cron jobs for CI/deploy/session/lock waits. Use `coord-broker watch` or `coord_yield_until` instead.")
+			reason := "[coord-broker] Avoid short-interval polling cron jobs for CI/deploy/session/lock waits. Use `coord-broker watch` or `coord_yield_until` instead."
+			if st != nil {
+				sid, sess, _ := resolveRootSession(ctx, st, in.ConversationID)
+				recordHookDenial(ctx, st, sid, resolveRepoRootForDenial(ctx, pickCwd(in), sess), "PreToolUse", "blind_timer", "schedule", reason)
+			}
+			return marshalDecision("deny", reason)
 		}
 		return marshalDecision("allow", "")
 	}
@@ -1462,10 +1587,156 @@ func handleSchedulePreToolUse(in HookInput) ([]byte, error) {
 			"`coord-broker watch session --id <SESSION_ID> --until done,blocked`, " +
 			"`coord-broker watch resource --repo <REPO_ROOT> --name <RESOURCE>`. " +
 			"For waits not covered by coord-broker watch (e.g. external web/user tasks), TimerCondition=\"any\" or <=60s is allowed; for task/subagent waits, pass a specific TimerCondition (e.g. sender ID)."
+		if st != nil {
+			sid, sess, _ := resolveRootSession(ctx, st, in.ConversationID)
+			recordHookDenial(ctx, st, sid, resolveRepoRootForDenial(ctx, pickCwd(in), sess), "PreToolUse", "blind_timer", "schedule", reason)
+		}
 		return marshalDecision("deny", reason)
 	}
 
 	return marshalDecision("allow", "")
+}
+
+func recordHookDenial(ctx context.Context, st *store.Store, sessionID, repoRoot, hookEvent, rule, target, reason string) {
+	if st == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_ = st.RecordHookDenial(ctx, model.HookDenialRecord{
+		SessionID: strings.TrimSpace(sessionID),
+		RepoRoot:  strings.TrimSpace(repoRoot),
+		HookEvent: strings.TrimSpace(hookEvent),
+		Rule:      strings.TrimSpace(rule),
+		Target:    strings.TrimSpace(target),
+		Reason:    strings.TrimSpace(reason),
+		CreatedAt: time.Now().UTC(),
+	})
+}
+
+func resolveRepoRootForDenial(ctx context.Context, cwd string, sess *model.SessionRecord) string {
+	if sess != nil && strings.TrimSpace(sess.RepoRoot) != "" {
+		return strings.TrimSpace(sess.RepoRoot)
+	}
+	if dir := strings.TrimSpace(cwd); dir != "" {
+		gitCtx, cancel := context.WithTimeout(ctx, gitResolveTimeout)
+		rr, _, _, _, _, ok := reconcile.ResolveGitInfo(gitCtx, dir)
+		cancel()
+		if ok && rr != "" {
+			return rr
+		}
+	}
+	return ""
+}
+
+func resolveRepoRootForDir(ctx context.Context, dir string, getSelfSession func() (model.SessionRecord, bool)) string {
+	if d := strings.TrimSpace(dir); d != "" {
+		gitCtx, cancel := context.WithTimeout(ctx, gitResolveTimeout)
+		rr, _, _, _, _, ok := reconcile.ResolveGitInfo(gitCtx, d)
+		cancel()
+		if ok && rr != "" {
+			return rr
+		}
+	}
+	if getSelfSession != nil {
+		if sess, ok := getSelfSession(); ok && strings.TrimSpace(sess.RepoRoot) != "" {
+			return strings.TrimSpace(sess.RepoRoot)
+		}
+	}
+	return ""
+}
+
+// handleSecretCheckResult enforces Hard Axiom vs Heuristic secret-guard outcomes.
+// Hard Axiom hits NEVER consult or create any L3 approval card.
+// Heuristic hits may be bypassed via a single-use approved L3_SECRET_HEURISTIC_APPROVAL card
+// bound to (sessionID, res.PayloadHash), or otherwise upsert a pending card containing only safe metadata.
+func handleSecretCheckResult(
+	ctx context.Context,
+	st *store.Store,
+	sessionID, repoRoot, action, target string,
+	res SecretCheckResult,
+) (bool, string) {
+	if !res.Blocked {
+		return false, ""
+	}
+	sid := strings.TrimSpace(sessionID)
+	if !res.IsHeuristic {
+		recordHookDenial(ctx, st, sid, repoRoot, "PreToolUse", "zero_secret_exfil_hard", target, res.Reason)
+		return true, res.Reason
+	}
+
+	var decID string
+	if st != nil && sid != "" {
+		if pol, err := policy.New(st, policy.Config{}); err == nil {
+			if consumed, _, cErr := pol.ConsumeApprovedSecretHeuristicDecision(ctx, sid, res.PayloadHash); cErr == nil && consumed {
+				return false, ""
+			}
+			fileLabel := strings.TrimSpace(res.File)
+			if fileLabel == "" {
+				fileLabel = action
+			}
+			title := fmt.Sprintf("Approve heuristic secret exception (%s in %s)", res.Rule, fileLabel)
+			if res.Line > 0 {
+				title = fmt.Sprintf("Approve heuristic secret exception (%s in %s:%d)", res.Rule, fileLabel, res.Line)
+			}
+			evBytes, _ := json.Marshal(map[string]any{
+				"rule":         res.Rule,
+				"file":         res.File,
+				"line":         res.Line,
+				"is_heuristic": true,
+				"action":       action,
+			})
+			if card, _, uErr := pol.UpsertPendingSecretHeuristicDecision(ctx, repoRoot, sid, res.PayloadHash, title, evBytes); uErr == nil {
+				decID = card.DecisionID
+			}
+		}
+	}
+
+	hint := " If this is a false positive, the operator can 1-click approve the one-shot L3 card in Control Room (`coord_open_board`) and retry."
+	if decID != "" {
+		hint = fmt.Sprintf(" If this is a false positive, the operator can 1-click approve the one-shot L3 card (%s) in Control Room (`coord_open_board`) and retry.", decID)
+	}
+	denyReason := res.Reason + hint
+	recordHookDenial(ctx, st, sid, repoRoot, "PreToolUse", "zero_secret_exfil_heuristic", target, res.Reason)
+	return true, denyReason
+}
+
+func enqueueAdvisoryConflictInjection(ctx context.Context, st *store.Store, sessionID, action string, advisory []GuardConflict) {
+	if st == nil || st.DB() == nil || strings.TrimSpace(sessionID) == "" || len(advisory) == 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sid := strings.TrimSpace(sessionID)
+	parts := make([]string, 0, len(advisory))
+	for _, ac := range advisory {
+		branch := ac.Branch
+		if branch == "" {
+			branch = "?"
+		}
+		parts = append(parts, fmt.Sprintf("%s(branch=%s, files=%s)", shortID(ac.OtherSessionID), branch, strings.Join(ac.OverlapPaths, ",")))
+	}
+	sort.Strings(parts)
+	body := fmt.Sprintf("Cross-worktree advisory overlap during %s on generated/advisory files: %s. Allowed without blocking; regenerate or coordinate before merge if needed.",
+		strings.TrimSpace(action), strings.Join(parts, "; "))
+
+	// Best-effort deduplication/rate-limit: skip if an identical advisory injection is still undelivered
+	// or was already queued within the last 5 minutes.
+	cutoff := policy.FormatTimestamp(time.Now().UTC().Add(-5 * time.Minute))
+	var existing int
+	if err := st.DB().QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM session_injections
+		WHERE session_id = ?
+		  AND source = 'advisory-conflict'
+		  AND body = ?
+		  AND (delivered_at = '' OR created_at >= ?)`,
+		sid, body, cutoff,
+	).Scan(&existing); err == nil && existing > 0 {
+		return
+	}
+	_, _ = daemon.EnqueueInjection(ctx, st, sid, "advisory-conflict", "normal", body)
 }
 
 // HandleStop prevents idle stops when pending external waits, action-required coord threads,
@@ -1589,6 +1860,7 @@ func HandleStop(st *store.Store, in HookInput) ([]byte, error) {
 		"외부 파이프라인/배포/세션/락은 `coord-broker watch`로 끝까지 기다린 뒤 `coord_set_pending_external`로 해제하고, "+
 		"잠긴 Goal Contract는 `coord_goal_verify`로 검증을 통과한 뒤 종료하세요(실제 차단/실패 상황은 BLOCKED/FAIL로 정직하게 보고하면 종료 가능).",
 		strings.Join(triggers, "; "))
+	recordHookDenial(ctx, st, cid, resolveRepoRootForDenial(ctx, pickCwd(in), rootSess), "Stop", "stop_guard", "stop", reason)
 	return marshalDecision("continue", reason)
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,7 +119,7 @@ Usage:
   coord-broker prune [--db PATH] [--stale-minutes 20]
   coord-broker bridge --master-url URL [--once] [--interval 15s] [--agy-bin PATH]
   coord-broker lock <acquire|renew|release> --key KEY --owner OWNER [--ttl 5m] [--fencing-token N] [--metadata JSON] [--master-url URL] [--token TOKEN]
-  coord-broker status [--repo PATH] [--include-done]
+  coord-broker status [--repo PATH] [--include-done] [--friction] [--since 24h]
   coord-broker daemon run|install-unit|pause|resume|healthz [--db PATH] [--sock PATH] [--lock PATH]
   coord-broker wait-ticket --ticket ID [--sock PATH] [--db PATH] [--timeout 30m]
   coord-broker exec --verdict-file PATH [--db PATH] [--operator-pub B64] -- <argv...>
@@ -306,6 +307,12 @@ func runHook(ctx context.Context, args []string) error {
 	case "pre-tool-use":
 		if in.ToolCall.Name == "" || in.ToolCall.Name == "schedule" {
 			out, err = hooks.HandlePreToolUse(in)
+			if err == nil && bytes.Contains(out, []byte(`"deny"`)) {
+				if st, openErr := store.Open(""); openErr == nil {
+					_, _ = hooks.HandlePreToolUseWithStore(ctx, st, in)
+					_ = st.Close()
+				}
+			}
 		} else {
 			st, openErr := store.Open("")
 			if openErr != nil {
@@ -534,6 +541,42 @@ type statusOutput struct {
 	RawSess   []model.SessionRecord     `json:"raw_sessions,omitempty"`
 	Worktrees []model.WorktreeSnapshot  `json:"worktrees,omitempty"`
 	Locks     []model.ResourceLock      `json:"locks"`
+	Friction  *model.FrictionSummary    `json:"friction,omitempty"`
+}
+
+func parseSinceDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("--since duration must not be empty")
+	}
+	if idx := strings.IndexAny(s, "dD"); idx > 0 {
+		dayPart := s[:idx]
+		rest := s[idx+1:]
+		days, err := strconv.ParseInt(dayPart, 10, 64)
+		if err != nil || days <= 0 {
+			return 0, fmt.Errorf("invalid --since duration %q", raw)
+		}
+		if days > 36500 {
+			return 0, fmt.Errorf("--since duration %q exceeds maximum", raw)
+		}
+		dur := time.Duration(days) * 24 * time.Hour
+		if rest != "" {
+			rem, rErr := time.ParseDuration(rest)
+			if rErr != nil || rem < 0 {
+				return 0, fmt.Errorf("invalid --since duration %q: %w", raw, rErr)
+			}
+			dur += rem
+		}
+		return dur, nil
+	}
+	dur, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --since duration %q: %w", raw, err)
+	}
+	if dur <= 0 {
+		return 0, fmt.Errorf("--since duration %q must be positive", raw)
+	}
+	return dur, nil
 }
 
 func runStatus(ctx context.Context, args []string) error {
@@ -541,8 +584,19 @@ func runStatus(ctx context.Context, args []string) error {
 	dbPath := fs.String("db", "", "SQLite DB path")
 	repo := fs.String("repo", "", "Optional git repo root for worktree reconciliation")
 	includeDone := fs.Bool("include-done", false, "Include done sessions")
+	friction := fs.Bool("friction", false, "Include hook denial friction summary")
+	since := fs.String("since", "24h", "Friction lookback window (e.g. 24h, 7d)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	var sinceDur time.Duration
+	if *friction {
+		var parseErr error
+		sinceDur, parseErr = parseSinceDuration(*since)
+		if parseErr != nil {
+			return parseErr
+		}
 	}
 
 	resolvedDB := *dbPath
@@ -591,6 +645,14 @@ func runStatus(ctx context.Context, args []string) error {
 		}
 		out.RawSess = raw
 		out.Sessions = []model.ReconciledSession{}
+	}
+
+	if *friction {
+		summary, ferr := st.SummarizeHookFriction(ctx, *repo, time.Now().UTC().Add(-sinceDur), 20)
+		if ferr != nil {
+			return ferr
+		}
+		out.Friction = &summary
 	}
 
 	b, err := json.MarshalIndent(out, "", "  ")
