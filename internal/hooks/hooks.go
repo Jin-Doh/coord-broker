@@ -33,8 +33,8 @@ import (
 )
 
 const (
-	emptyResponseJSON      = "{}"
-	debounceFileName       = ".coord_hook_state.json"
+	emptyResponseJSON           = "{}"
+	debounceFileName            = ".coord_hook_state.json"
 	maxHookInputBytes           = 4 * 1024 * 1024
 	maxTranscriptTailBytes      = 64 * 1024
 	gitResolveTimeout           = time.Second
@@ -116,20 +116,31 @@ var (
 	systemWaitPromptRe = regexp.MustCompile(`(?i)(\b(pipeline|gitlab|build-and-sign|promote-stable|deploy|rollout|healthz|session|ci|merge)\b|verify[- ](stage|job)|verify\s+(ci|mr|deploy|pipeline|build)|(resource|deploy|merge|migration)\s+lock|lock\s+release|mr\s*!?\d+|job\s+\d+|형제|세션|배포|파이프라인|빌드)`)
 
 	falseWaitSubjectRe = regexp.MustCompile(`(?i)(파이프라인|\bci\b|배포|빌드|테스트|알림|타이머|형제\s*세션|워커|task-|롤아웃|검증|완료|잡|\bmr\b|이미지|승격|promote|파이프|워크플로|pipeline|deploy|build|job|流水线|部署|构建|测试|パイプライン|デプロイ|ビルド|テスト)`)
-	falseWaitVerbRe    = regexp.MustCompile(`(?i)(기다리겠|대기하겠|기다립니다|대기합니다|대기\s*중|기다리는\s*중|후\s*확인하겠|알림을\s*기다|재개하겠|후\s*(?:[가-힣a-zA-Z0-9_\s]{0,20})?(?:확인(?:해|하고|하겠|합니다|할\s*예정)|재개|진행|머지|배포|이어갑니다|이어가겠)|(?:통과|완료|성공)\s*(?:즉시|시|되면|후)\s*(?:[가-힣a-zA-Z0-9_\s]{0,20})?(?:머지|배포|진행|이어|재개|확인)(?:합니다|하겠|할\s*예정)|(?:실행|진행|빌드|배포)\s*중(?:입니다|이며).*(?:확인|머지|배포|이어|재개)|(?:check|verify|resume|proceed|merge|deploy)\s+(?:again\s+)?(?:in|after)\s+\d+\s*(?:s|sec|seconds?|m|min|minutes?)|will\s+(?:check|verify|resume|merge|deploy)\s+(?:once|when|after)|will\s+wait|waiting\s+for|等待|稍等|完成后|待ちます|待機|待って)`)
+	falseWaitVerbRe    = regexp.MustCompile(`(?i)(기다리겠|대기하겠|기다립니다|대기합니다|대기\s*중|기다리는\s*중|후\s*확인하겠|알림을\s*기다|재개하겠|후\s*(?:[가-힣a-zA-Z0-9_\s]{0,20})?(?:확인(?:해|하고|하겠|합니다|할\s*예정)|재개|진행|머지|배포|이어갑니다|이어가겠)|(?:통과|완료|성공)\s*(?:즉시|시|되면|후)\s*(?:[가-힣a-zA-Z0-9_\s]{0,20})?(?:머지|배포|진행|이어|재개|확인)(?:합니다|하겠|할\s*예정)|(?:실행|진행|빌드|배포)\s*중(?:입니다|이며).*(?:확인|머지|배포|이어|재개)|\b(?:check|verify|resume|proceed|merge|deploy)\s+(?:[a-zA-Z0-9_\s#-]{0,30}\s+)?(?:again\s+)?(?:in|after)\s+\d+\s*(?:s|sec|seconds?|m|min|minutes?)|will\s+(?:check|verify|resume|merge|deploy)\s+(?:once|when|after)|will\s+wait|waiting\s+for|等待|稍等|完成后|待ちます|待機|待って)`)
 
-	humanWaitRe = regexp.MustCompile(`(?i)(승인(?:을|이|\s)*(?:기다|부탁|필요|후(?:\s*진행)?)|답변(?:을|이|\s)*(?:기다|부탁)|알려\s*주|말씀해\s*주시면|지시를?\s*주시면|진행\s*시점|결정해|선택해|확인\s*부탁|별도\s*확인|확인\s*받고|확인\s*후\s*(?:진행|푸시|배포|머지)|컨펌|허락|할까요\?|어떨까요\?|please\s+confirm|let\s+me\s+know|awaiting\s+your|after\s+your\s+confirmation|before\s+pushing|once\s+you\s+confirm|awaiting\s+confirmation|请确认|请问|ご確認ください|よろしいですか)`)
+	// Explicit user-decision / confirmation phrases that permit stopping even when paired with wait context.
+	humanDecisionRe = regexp.MustCompile(`(?i)(승인(?:을|이|\s)*(?:기다|부탁|필요|후(?:\s*진행)?)|답변(?:을|이|\s)*(?:기다|부탁)|말씀해\s*주시면|지시를?\s*주시면|진행\s*시점|결정해|선택해|확인\s*부탁|별도\s*확인|확인\s*받고|확인\s*후\s*(?:진행|푸시|배포|머지)|컨펌|허락|할까요\?|어떨까요\?|please\s+confirm|awaiting\s+your|after\s+your\s+confirmation|before\s+pushing|once\s+you\s+confirm|awaiting\s+confirmation|请确认|请问|ご確認ください|よろしいですか)`)
 
-	passiveNoteRe      = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?(?:\*\*)?(?:메모|참고|노트|note|memo)(?:\*\*)?\s*:`)
-	completionClaimRe   = regexp.MustCompile(`(?i)(?:작업(?:을|이)?\s*(?:완료|마쳤|끝났)|모두\s*(?:완료|반영|수정)|구현\s*(?:완료|마쳤)|구현해\s*두었|수정\s*적용|수정해\s*두었|반영해\s*두었|적용해\s*두었|검증\s*완료|머지\s*준비\s*완료|라이브\s*증명\s*완료|완료되었습니다|반영했습니다|끝났습니다|\bQA\s*PASS\b|\ball\s+done\b|\bfinished\b|\bready\s+to\s+merge\b|\bready\s+for\s+(?:your\s+)?review\b|\btests\s+(?:are\s+green|passed)\b|\bupdated\s+the\s+code\b|\bcompleted\s+(?:all|the)\b|\bdone!)`)
+	// Broad user-handoff and polite offer phrases. Soft closings do NOT bypass Stop Guard if the response
+	// also declares an active wait on CI/deploy/build/pipeline without an explicit user decision.
+	humanWaitRe = regexp.MustCompile(`(?i)(승인(?:을|이|\s)*(?:기다|부탁|필요|후(?:\s*진행)?)|답변(?:을|이|\s)*(?:기다|부탁)|알려\s*주세|알려\s*주|말씀해\s*주시면|말씀해\s*주세|필요하시면|원하시면|원하실\s*때|검토\s*후\s*말씀|피드백\s*(?:주세|부탁)|의견(?:을)?\s*(?:주세|알려)|조율하고\s*싶으신|지시를?\s*주시면|진행\s*시점|결정해|선택해|확인\s*부탁|별도\s*확인|확인\s*받고|확인\s*후\s*(?:진행|푸시|배포|머지)|컨펌|허락|할까요\?|어떨까요\?|please\s+confirm|let\s+me\s+know\s+if|let\s+me\s+know|if\s+you(?:'d|\s+would)\s+like|feel\s+free\s+to|awaiting\s+your|after\s+your\s+confirmation|before\s+pushing|once\s+you\s+confirm|awaiting\s+confirmation|请确认|请问|ご確認ください|よろしいですか)`)
+
+	// Active CI/deploy/build/pipeline wait cues that soft polite closings must never bypass.
+	activeSystemWaitSubjectRe = regexp.MustCompile(`(?i)(파이프라인|\bci\b|배포|빌드|롤아웃|워크플로|파이프|pipeline|deploy|build|rollout|workflow|流水线|部署|构建|パイプライン|デプロイ|ビルド)`)
+	activeSystemWaitVerbRe    = regexp.MustCompile(`(?i)(기다리겠|대기하겠|기다립니다|대기합니다|대기\s*중|기다리는\s*중|알림을\s*기다|(?:통과|완료|성공)\s*(?:즉시|시|되면|후)\s*(?:[가-힣a-zA-Z0-9_\s]{0,20})?(?:머지|배포|진행|이어|재개|확인)(?:합니다|하겠|할\s*예정)|(?:실행|진행|빌드|배포)\s*중(?:입니다|이며)|\b(?:check|verify|resume|proceed|merge|deploy)\s+(?:[a-zA-Z0-9_\s#-]{0,30}\s+)?(?:again\s+)?(?:in|after)\s+\d+\s*(?:s|sec|seconds?|m|min|minutes?)|will\s+(?:check|verify|resume|merge|deploy)\s+(?:once|when|after)|will\s+wait|waiting\s+for|等待|稍等|完成后|待ちます|待機|待って)`)
+
+	passiveNoteRe            = regexp.MustCompile(`(?i)^\s*(?:[-*]\s*)?(?:\*\*)?(?:메모|참고|노트|note|memo)(?:\*\*)?\s*:`)
+	uiFlowDescRe             = regexp.MustCompile(`(?:→|->|^\s*\d+\.\s+\*\*)`)
+	firstPersonWaitVerbRe    = regexp.MustCompile(`(?i)(기다리겠|대기하겠|기다립니다|대기합니다|대기\s*중|기다리는\s*중|will\s+wait|waiting\s+for)`)
+	completionClaimRe        = regexp.MustCompile(`(?i)(?:작업(?:을|이)?\s*(?:완료|마쳤|끝났)|모두\s*(?:완료|반영|수정)|구현\s*(?:완료|마쳤)|구현해\s*두었|수정\s*적용|수정해\s*두었|반영해\s*두었|적용해\s*두었|검증\s*완료|머지\s*준비\s*완료|라이브\s*증명\s*완료|완료되었습니다|반영했습니다|끝났습니다|\bQA\s*PASS\b|\ball\s+done\b|\bfinished\b|\bready\s+to\s+merge\b|\bready\s+for\s+(?:your\s+)?review\b|\btests\s+(?:are\s+green|passed)\b|\bupdated\s+the\s+code\b|\bcompleted\s+(?:all|the)\b|\bdone!)`)
 	zeroCountDisguiseRe      = regexp.MustCompile(`(?i)(?:\b(?:fail|failed|blocked|incomplete|blocker|blockers|error|errors)\s*(?:[:=]\s*0|\(\s*0\s*\))|\b(?:0|zero)\s*(?:fail|failed|blocked|incomplete|blockers?|failures?|errors?|건)\b|\bno\s+(?:blockers?|failures?|errors?)\b|(?:차단|블로커|실패|미완료)\s*(?:없음|0건?))`)
 	honestBlockerRe          = regexp.MustCompile(`(?i)(\bBLOCKED\b|\bFAIL\b|\bINCOMPLETE\b|차단되|차단\s*원인|실패했|실패\s*원인|미완료|진행할\s*수\s*없|수동\s*개입|블로커|blocker)`)
 	awaitingApprovalReportRe = regexp.MustCompile(`(?i)(?:\bAWAITING_APPROVAL\b|\bawaiting\s+(?:operator\s+)?approval\b|승인\s*대기|오퍼레이터\s*승인|等待审批|承認待ち)`)
 	volatileDebounceRe       = regexp.MustCompile(`(?:for\s+\d+m\b|\b\d+커밋|\b\d+개)`)
 
-	fencedCodeRe  = regexp.MustCompile("(?s)```.*?```")
-	inlineCodeRe  = regexp.MustCompile("`[^`\\n]+`")
-	quotedSpanRe  = regexp.MustCompile(`"[^"\n]+"|'[^'\n]+'|“[^”\n]+”`)
+	fencedCodeRe = regexp.MustCompile("(?s)```.*?```")
+	inlineCodeRe = regexp.MustCompile("`[^`\\n]+`")
+	quotedSpanRe = regexp.MustCompile(`"[^"\n]+"|'[^'\n]+'|“[^”\n]+”`)
 )
 
 // DecodeHookInput decodes a camelCase protojson hook payload from r.
@@ -169,19 +180,21 @@ func isChildSubagentEnv(conversationID string) bool {
 	return true
 }
 
-// resolveRootSessionID resolves conversationID to its root Antigravity conversation ID using:
+// resolveRootSession resolves conversationID to its root Antigravity conversation ID using:
 // 1. ANTIGRAVITY_ROOT_CONVERSATION_ID env fast-path
 // 2. Cached sessions.parent_conversation_id in SQLite
 // 3. Fast 300ms agclient GetConversation lookup when ANTIGRAVITY_LS_ADDRESS is set (caching via SetSessionParent)
 // walking up parent links to the root conversation.
-func resolveRootSessionID(ctx context.Context, st *store.Store, conversationID string) string {
+// It also returns the already-fetched root SessionRecord (and whether SQLite was queried for rootID)
+// so hook handlers can avoid redundant st.GetSession calls on the hot path.
+func resolveRootSession(ctx context.Context, st *store.Store, conversationID string) (rootID string, rootSess *model.SessionRecord, lookedUp bool) {
 	cid := strings.TrimSpace(conversationID)
 	if cid == "" {
-		return ""
+		return "", nil, false
 	}
 	if isChildSubagentEnv(cid) {
 		if root := strings.TrimSpace(os.Getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID")); root != "" {
-			return root
+			return root, nil, false
 		}
 	}
 	if ctx == nil {
@@ -201,10 +214,17 @@ func resolveRootSessionID(ctx context.Context, st *store.Store, conversationID s
 
 	cur := cid
 	visited := map[string]bool{cur: true}
+	var curSess *model.SessionRecord
+	curLookedUp := false
 	for hop := 0; hop < maxSubagentParentHops; hop++ {
 		parent := ""
+		curSess = nil
+		curLookedUp = false
 		if st != nil {
+			curLookedUp = true
 			if sess, err := st.GetSession(cur); err == nil {
+				s := sess
+				curSess = &s
 				parent = strings.TrimSpace(sess.ParentConversationID)
 			}
 		}
@@ -224,8 +244,15 @@ func resolveRootSessionID(ctx context.Context, st *store.Store, conversationID s
 		}
 		visited[parent] = true
 		cur = parent
+		curSess = nil
+		curLookedUp = false
 	}
-	return cur
+	return cur, curSess, curLookedUp
+}
+
+func resolveRootSessionID(ctx context.Context, st *store.Store, conversationID string) string {
+	rootID, _, _ := resolveRootSession(ctx, st, conversationID)
+	return rootID
 }
 
 func isChildSubagent(ctx context.Context, st *store.Store, conversationID string) bool {
@@ -233,28 +260,28 @@ func isChildSubagent(ctx context.Context, st *store.Store, conversationID string
 	if cid == "" {
 		return false
 	}
-	root := resolveRootSessionID(ctx, st, cid)
+	root, _, _ := resolveRootSession(ctx, st, cid)
 	return root != "" && root != cid
 }
 
 // HandleSessionStart registers/updates the session heartbeat on session start.
 func HandleSessionStart(ctx context.Context, st *store.Store, in HookInput) ([]byte, error) {
+	if st == nil || strings.TrimSpace(in.ConversationID) == "" {
+		return []byte(emptyResponseJSON), nil
+	}
 	if isChildSubagent(ctx, st, in.ConversationID) {
 		return []byte(emptyResponseJSON), nil
 	}
-	if st != nil && strings.TrimSpace(in.ConversationID) != "" {
-		cwd := pickCwd(in)
-		var repoRoot, wtPath, branch, headSHA string
-		var behindMain int
-		if cwd != "" {
-			gitCtx, cancel := context.WithTimeout(ctx, gitResolveTimeout)
-			repoRoot, wtPath, branch, headSHA, behindMain, _ = reconcile.ResolveGitInfo(gitCtx, cwd)
-			cancel()
-		}
-		// Skip registering ghost sessions that have no git workspace.
-		if repoRoot != "" {
-			_, _ = st.TouchHeartbeat(in.ConversationID, repoRoot, wtPath, branch, headSHA, behindMain)
-		}
+	cwd := pickCwd(in)
+	if cwd == "" {
+		return []byte(emptyResponseJSON), nil
+	}
+	gitCtx, cancel := context.WithTimeout(ctx, gitResolveTimeout)
+	repoRoot, wtPath, branch, headSHA, behindMain, _ := reconcile.ResolveGitInfo(gitCtx, cwd)
+	cancel()
+	// Skip registering ghost sessions that have no git workspace.
+	if repoRoot != "" {
+		_, _ = st.TouchHeartbeat(in.ConversationID, repoRoot, wtPath, branch, headSHA, behindMain)
 	}
 	return []byte(emptyResponseJSON), nil
 }
@@ -262,18 +289,21 @@ func HandleSessionStart(ctx context.Context, st *store.Store, in HookInput) ([]b
 // HandlePreInvocation injects a debounced coordination notice on invocation 0 (and periodic mid-turn checks)
 // while refreshing session heartbeat and surfacing stalled sibling sessions.
 func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]byte, error) {
-	if isChildSubagent(ctx, st, in.ConversationID) {
-		return []byte(emptyResponseJSON), nil
-	}
-	if st == nil || strings.TrimSpace(in.ConversationID) == "" {
+	cid := strings.TrimSpace(in.ConversationID)
+	if st == nil || cid == "" || isChildSubagentEnv(cid) {
 		return []byte(emptyResponseJSON), nil
 	}
 	isMidTurn := in.InvocationNum > 0
 	hasUrgent := false
-	if urgent, uErr := daemon.HasUrgentInjection(ctx, st, in.ConversationID); uErr == nil && urgent {
+	if isMidTurn && in.InvocationNum%5 != 0 {
+		urgent, uErr := daemon.HasUrgentInjection(ctx, st, in.ConversationID)
+		if uErr != nil || !urgent {
+			return []byte(emptyResponseJSON), nil
+		}
 		hasUrgent = true
 	}
-	if isMidTurn && in.InvocationNum%5 != 0 && !hasUrgent {
+	rootID, rootSess, rootLookedUp := resolveRootSession(ctx, st, cid)
+	if rootID != "" && rootID != cid {
 		return []byte(emptyResponseJSON), nil
 	}
 
@@ -299,12 +329,14 @@ func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]
 		if err != nil {
 			return []byte(emptyResponseJSON), nil
 		}
+	} else if rootLookedUp {
+		if rootSess != nil {
+			self = *rootSess
+			repoRoot = rootSess.RepoRoot
+		}
 	} else if existing, err := st.GetSession(in.ConversationID); err == nil {
 		self = existing
 		repoRoot = existing.RepoRoot
-	}
-	if repoRoot == "" {
-		repoRoot = self.RepoRoot
 	}
 
 	var signals []string
@@ -453,10 +485,12 @@ func HandlePreInvocation(ctx context.Context, st *store.Store, in HookInput) ([]
 		debounceKey := volatileDebounceRe.ReplaceAllString(notice, "<N>")
 		sum := sha256.Sum256([]byte(debounceKey))
 		hash := hex.EncodeToString(sum[:])
-		if shouldSkipDebounce(in.ArtifactDirectoryPath, in.ConversationID, hash) {
+		debState, debErr := loadDebounceState(in.ArtifactDirectoryPath)
+		if debErr == nil && debState.Hashes[in.ConversationID] == hash {
 			return []byte(emptyResponseJSON), nil
 		}
-		saveDebounceHash(in.ArtifactDirectoryPath, in.ConversationID, hash)
+		debState.Hashes[in.ConversationID] = hash
+		saveDebounceState(in.ArtifactDirectoryPath, debState)
 	}
 
 	out := preInvocationOutput{
@@ -512,11 +546,11 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		if blocked, reason := checkKillSwitchDenied(ctx, st, 2); blocked {
 			return marshalDecision("deny", reason)
 		}
-		effSID := resolveRootSessionID(ctx, st, in.ConversationID)
-		targetPath := extractTargetPathArg(in.ToolCall.Args)
-		if blocked, reason := CheckFileWriteSecrets(targetPath, extractCandidateContentArg(in.ToolCall.Args)); blocked {
+		targetPath, cand := extractFileEditArgs(in.ToolCall.Args)
+		if blocked, reason := CheckFileWriteSecrets(targetPath, cand); blocked {
 			return marshalDecision("deny", reason)
 		}
+		effSID := resolveRootSessionID(ctx, st, in.ConversationID)
 		// Optional global Goal Contract requirement (opt-in via COORD_REQUIRE_GOAL=1).
 		// Applies to both root sessions and their child subagents (resolved to root conversation ID).
 		if isGoalRequiredGlobally() {
@@ -530,18 +564,17 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 			return marshalDecision("allow", "")
 		}
 		cwd := pickCwd(in)
-		gitCtx, gCancel := context.WithTimeout(ctx, gitResolveTimeout)
-		repoRoot, _, _, _, _, relPath, inRepo := resolveTargetRepoRelPath(gitCtx, targetPath, cwd)
-		gCancel()
+		res, err := CheckEditGuard(ctx, st, targetPath, cwd, effSID)
+		repoRoot, relPath := res.RepoRoot, res.RelPath
+		inRepo := err == nil && repoRoot != "" && relPath != ""
 
 		// Generator output direct-edit guard (configured via COORD_GENERATED_GLOBS).
-		if inRepo && relPath != "" {
+		if inRepo {
 			if genCfg := configuredGeneratorConfig(); len(genCfg.GeneratedGlobs) > 0 && mvcc.IsGeneratedOutput(relPath, genCfg) {
 				return marshalDecision("deny", fmt.Sprintf("[coord-broker] Direct edit to generated output %q is blocked by mvcc.GeneratorGuard. Edit the source schema and regenerate instead.", relPath))
 			}
 		}
 
-		res, err := CheckEditGuard(ctx, st, targetPath, cwd, effSID)
 		if err == nil && !res.Allowed {
 			var parts []string
 			for _, bc := range res.Blocked {
@@ -565,24 +598,22 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		}
 
 		// Stage 1 T0 invariant pre-tool check (150ms cap; timeout sets t0_dirty_unverified=1).
-		if inRepo && relPath != "" {
-			if cand := extractCandidateContentArg(in.ToolCall.Args); cand != "" {
-				if ledger, lErr := invariant.NewLedger(st); lErr == nil {
-					if fw, fErr := invariant.NewFirewall(ledger); fErr == nil {
-						preRes, pErr := fw.EvalPreToolUse(ctx, repoRoot, relPath, []byte(cand), 150*time.Millisecond)
-						if pErr == nil {
-							if preRes.TimedOut {
-								markT0DirtyUnverified(ctx, st, effSID)
-							}
-							if preRes.Blocked {
-								var vParts []string
-								for _, v := range preRes.Violations {
-									if v.Violated {
-										vParts = append(vParts, fmt.Sprintf("%s(%s)", v.InvariantID, v.Reason))
-									}
+		if inRepo && cand != "" {
+			if ledger, lErr := invariant.NewLedger(st); lErr == nil {
+				if fw, fErr := invariant.NewFirewall(ledger); fErr == nil {
+					preRes, pErr := fw.EvalPreToolUse(ctx, repoRoot, relPath, []byte(cand), 150*time.Millisecond)
+					if pErr == nil {
+						if preRes.TimedOut {
+							markT0DirtyUnverified(ctx, st, effSID)
+						}
+						if preRes.Blocked {
+							var vParts []string
+							for _, v := range preRes.Violations {
+								if v.Violated {
+									vParts = append(vParts, fmt.Sprintf("%s(%s)", v.InvariantID, v.Reason))
 								}
-								return marshalDecision("deny", fmt.Sprintf("[coord-broker] Editing %q blocked by Stage 1 T0 invariant firewall: %s", relPath, strings.Join(vParts, "; ")))
 							}
+							return marshalDecision("deny", fmt.Sprintf("[coord-broker] Editing %q blocked by Stage 1 T0 invariant firewall: %s", relPath, strings.Join(vParts, "; ")))
 						}
 					}
 				}
@@ -605,7 +636,22 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 			return marshalDecision("deny", reason)
 		}
 		cwd := pickCwd(in)
-		effSID := resolveRootSessionID(ctx, st, in.ConversationID)
+		effSID, cachedSess, sessLookedUp := resolveRootSession(ctx, st, in.ConversationID)
+		getSelfSession := func() (model.SessionRecord, bool) {
+			if effSID == "" {
+				return model.SessionRecord{}, false
+			}
+			if !sessLookedUp {
+				sessLookedUp = true
+				if s, sErr := st.GetSession(effSID); sErr == nil {
+					cachedSess = &s
+				}
+			}
+			if cachedSess == nil {
+				return model.SessionRecord{}, false
+			}
+			return *cachedSess, true
+		}
 		if actions, ok := collectCommandGuardActionsAST(cmdLine, newShellEvalState(cwd), false, 0); ok {
 			for _, act := range actions {
 				if act.kind == "commit" {
@@ -621,10 +667,8 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		}
 		if isHypervisorEnforced(ctx, st) {
 			var touched []string
-			if effSID != "" {
-				if sess, sErr := st.GetSession(effSID); sErr == nil {
-					touched = sess.TouchedPaths
-				}
+			if sess, ok := getSelfSession(); ok {
+				touched = sess.TouchedPaths
 			}
 			cls := hypervisor.ClassifyCommand(cmdLine, cwd, touched)
 			if cls.RiskTier >= hypervisor.TierIrreversibleRemote {
@@ -683,7 +727,7 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 					return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] `%s` blocked (fail-closed gate evaluation error: %v).", dt.Action, gErr))
 				}
 				if !gate.HasLockedGoal && !isAutoGoalDisabled() && effSID != "" {
-					if sess, sErr := st.GetSession(effSID); sErr == nil && hasAnyCodeFile(sess.TouchedPaths) {
+					if sess, ok := getSelfSession(); ok && hasAnyCodeFile(sess.TouchedPaths) {
 						autoWT := dt.TargetDir
 						if dt.UnresolvedVar || strings.TrimSpace(autoWT) == "" {
 							autoWT = sess.WorktreePath
@@ -750,7 +794,7 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 		if blocked, reason := checkKillSwitchDenied(ctx, st, 2); blocked {
 			return marshalDecision("deny", reason)
 		}
-		sid := resolveRootSessionID(ctx, st, in.ConversationID)
+		sid, cachedSess, sessLookedUp := resolveRootSession(ctx, st, in.ConversationID)
 		sourceBranch, sha := extractMRToolArgs(toolName, in.ToolCall.Args)
 		opts := traceknot.DeliveryGateOptions{
 			SessionID:         sid,
@@ -764,17 +808,22 @@ func HandlePreToolUseWithStore(ctx context.Context, st *store.Store, in HookInpu
 			return marshalDecision("deny", fmt.Sprintf("[coord-broker Traceknot Delivery Gate] MR/merge action blocked (fail-closed gate evaluation error: %v).", gErr))
 		}
 		if !gate.HasLockedGoal && !isAutoGoalDisabled() && sid != "" {
-			if sess, sErr := st.GetSession(sid); sErr == nil && hasAnyCodeFile(sess.TouchedPaths) {
+			if !sessLookedUp {
+				if s, sErr := st.GetSession(sid); sErr == nil {
+					cachedSess = &s
+				}
+			}
+			if cachedSess != nil && hasAnyCodeFile(cachedSess.TouchedPaths) {
 				autoWT := pickCwd(in)
 				if strings.TrimSpace(autoWT) == "" {
-					autoWT = sess.WorktreePath
+					autoWT = cachedSess.WorktreePath
 				}
 				if _, _, aErr := traceknot.EnsureAutoGoal(ctx, st, traceknot.AutoGoalRequest{
 					SessionID:         sid,
-					RepoRoot:          sess.RepoRoot,
+					RepoRoot:          cachedSess.RepoRoot,
 					WorktreePath:      autoWT,
-					Branch:            sess.Branch,
-					TouchedFiles:      sess.TouchedPaths,
+					Branch:            cachedSess.Branch,
+					TouchedFiles:      cachedSess.TouchedPaths,
 					UserPromptSummary: ExtractFirstUserPrompt(in.TranscriptPath),
 				}); aErr == nil {
 					gate, gErr = traceknot.EvaluateDeliveryGateWithOptions(ctx, st, opts)
@@ -800,7 +849,7 @@ func HandlePostToolUse(ctx context.Context, st *store.Store, in HookInput) ([]by
 	if st == nil {
 		return []byte(emptyResponseJSON), nil
 	}
-	sessionID := resolveRootSessionID(ctx, st, in.ConversationID)
+	sessionID, rootSess, sessLookedUp := resolveRootSession(ctx, st, in.ConversationID)
 
 	var touchedFiles []string
 	var relPath string
@@ -837,7 +886,7 @@ func HandlePostToolUse(ctx context.Context, st *store.Store, in HookInput) ([]by
 	var cmdHash string
 	var riskTier int
 	if in.ToolCall.Name == "run_command" {
-		cmdLine := extractCommandLineArg(in.ToolCall.Args)
+		cmdLine, output := extractCommandArgs(in.ToolCall.Args)
 		if cmdLine != "" {
 			cls := hypervisor.ClassifyCommand(cmdLine, pickCwd(in), touchedFiles)
 			cmdHash = cls.CanonicalASTHash
@@ -847,9 +896,13 @@ func HandlePostToolUse(ctx context.Context, st *store.Store, in HookInput) ([]by
 				if isErr {
 					exitCode = 1
 				}
-				output := extractCommandOutputArg(in.ToolCall.Args)
 				if inferred := scheduler.ExtractInferredPendingExternal(cmdLine, exitCode, output, time.Now().UTC()); inferred != nil {
-					if sess, sErr := st.GetSession(sessionID); sErr != nil || sess.PendingExternal == nil {
+					if !sessLookedUp {
+						if s, sErr := st.GetSession(sessionID); sErr == nil {
+							rootSess = &s
+						}
+					}
+					if rootSess == nil || rootSess.PendingExternal == nil {
 						_ = st.SetPendingExternal(sessionID, inferred)
 					}
 				}
@@ -1262,38 +1315,6 @@ func markT0DirtyUnverified(ctx context.Context, st *store.Store, sessionID strin
 	}
 }
 
-func extractCandidateContentArg(raw json.RawMessage) string {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return ""
-	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return ""
-	}
-	for _, key := range []string{"Content", "content", "Replacement", "replacement"} {
-		if v, ok := m[key].(string); ok && v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-func extractCommandOutputArg(raw json.RawMessage) string {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return ""
-	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return ""
-	}
-	for _, key := range []string{"output", "Output", "stdout", "Stdout"} {
-		if v, ok := m[key].(string); ok && v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 func defaultDaemonSockPath() string {
 	if env := strings.TrimSpace(os.Getenv("COORD_BROKER_SOCK")); env != "" {
 		return env
@@ -1332,40 +1353,64 @@ func truncateStr(s string, max int) string {
 	return s[:max]
 }
 
-func extractTargetPathArg(raw json.RawMessage) string {
+func extractFileEditArgs(raw json.RawMessage) (targetPath, candidateContent string) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return ""
+		return "", ""
 	}
 	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return ""
+		return "", ""
 	}
 	for _, key := range []string{"Path", "path", "file_path", "TargetFile"} {
 		if v, ok := m[key].(string); ok {
 			if t := strings.TrimSpace(v); t != "" {
-				return t
+				targetPath = t
+				break
 			}
 		}
 	}
-	return ""
+	for _, key := range []string{"Content", "content", "Replacement", "replacement"} {
+		if v, ok := m[key].(string); ok && v != "" {
+			candidateContent = v
+			break
+		}
+	}
+	return targetPath, candidateContent
 }
 
-func extractCommandLineArg(raw json.RawMessage) string {
+func extractCommandArgs(raw json.RawMessage) (cmdLine, output string) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return ""
+		return "", ""
 	}
 	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return ""
+		return "", ""
 	}
 	for _, key := range []string{"CommandLine", "command"} {
 		if v, ok := m[key].(string); ok {
 			if t := strings.TrimSpace(v); t != "" {
-				return t
+				cmdLine = t
+				break
 			}
 		}
 	}
-	return ""
+	for _, key := range []string{"output", "Output", "stdout", "Stdout"} {
+		if v, ok := m[key].(string); ok && v != "" {
+			output = v
+			break
+		}
+	}
+	return cmdLine, output
+}
+
+func extractTargetPathArg(raw json.RawMessage) string {
+	targetPath, _ := extractFileEditArgs(raw)
+	return targetPath
+}
+
+func extractCommandLineArg(raw json.RawMessage) string {
+	cmdLine, _ := extractCommandArgs(raw)
+	return cmdLine
 }
 
 func combinePaths(a, b []string) []string {
@@ -1416,7 +1461,7 @@ func handleSchedulePreToolUse(in HookInput) ([]byte, error) {
 			"`coord-broker watch http --url <HEALTHZ_URL> --expect 200`, " +
 			"`coord-broker watch session --id <SESSION_ID> --until done,blocked`, " +
 			"`coord-broker watch resource --repo <REPO_ROOT> --name <RESOURCE>`. " +
-			"If a short re-check is truly needed, use <=60s or set a valid TimerCondition (e.g. sender ID)."
+			"For waits not covered by coord-broker watch (e.g. external web/user tasks), TimerCondition=\"any\" or <=60s is allowed; for task/subagent waits, pass a specific TimerCondition (e.g. sender ID)."
 		return marshalDecision("deny", reason)
 	}
 
@@ -1426,12 +1471,22 @@ func handleSchedulePreToolUse(in HookInput) ([]byte, error) {
 // HandleStop prevents idle stops when pending external waits, action-required coord threads,
 // false-wait replies, or false completion claims against an unmet Traceknot Goal Contract exist.
 func HandleStop(st *store.Store, in HookInput) ([]byte, error) {
-	ctx := context.Background()
-	if isChildSubagent(ctx, st, in.ConversationID) {
-		return []byte(emptyResponseJSON), nil
-	}
 	if in.TerminationReason != "NO_TOOL_CALL" || in.ContinuationActive || !in.FullyIdle {
 		return []byte(emptyResponseJSON), nil
+	}
+	ctx := context.Background()
+	cid := strings.TrimSpace(in.ConversationID)
+	var rootSess *model.SessionRecord
+	var rootLookedUp bool
+	if cid != "" {
+		if isChildSubagentEnv(cid) {
+			return []byte(emptyResponseJSON), nil
+		}
+		var rootID string
+		rootID, rootSess, rootLookedUp = resolveRootSession(ctx, st, cid)
+		if rootID != "" && rootID != cid {
+			return []byte(emptyResponseJSON), nil
+		}
 	}
 
 	var triggers []string
@@ -1441,9 +1496,14 @@ func HandleStop(st *store.Store, in HookInput) ([]byte, error) {
 	}
 
 	// (a) Registered PendingExternal in DB.
-	if st != nil && strings.TrimSpace(in.ConversationID) != "" {
-		if sess, err := st.GetSession(in.ConversationID); err == nil && sess.PendingExternal != nil {
-			triggers = append(triggers, fmt.Sprintf("미완료 외부 대기 등록됨(kind=%s, ref=%s)", sess.PendingExternal.Kind, sess.PendingExternal.Ref))
+	if st != nil && cid != "" {
+		if !rootLookedUp {
+			if sess, err := st.GetSession(in.ConversationID); err == nil {
+				rootSess = &sess
+			}
+		}
+		if rootSess != nil && rootSess.PendingExternal != nil {
+			triggers = append(triggers, fmt.Sprintf("미완료 외부 대기 등록됨(kind=%s, ref=%s)", rootSess.PendingExternal.Kind, rootSess.PendingExternal.Ref))
 		}
 		// (b) Active open coordination threads where IT IS THIS SESSION'S TURN to reply.
 		// If this session sent the latest round and is waiting on an idle peer, allow yielding/reporting to the user.
@@ -1676,14 +1736,6 @@ func pathsOverlap(a, b string) bool {
 	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
-func shouldSkipDebounce(artifactDir, conversationID, hash string) bool {
-	state, err := loadDebounceState(artifactDir)
-	if err != nil {
-		return false
-	}
-	return state.Hashes[conversationID] == hash
-}
-
 func loadDebounceState(artifactDir string) (hookDebounceState, error) {
 	path := filepath.Join(artifactDir, "scratch", debounceFileName)
 	data, err := os.ReadFile(path)
@@ -1700,16 +1752,14 @@ func loadDebounceState(artifactDir string) (hookDebounceState, error) {
 	return st, nil
 }
 
-func saveDebounceHash(artifactDir, conversationID, hash string) {
+func saveDebounceState(artifactDir string, st hookDebounceState) {
 	dir := filepath.Join(artifactDir, "scratch")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
-	st, _ := loadDebounceState(artifactDir)
 	if st.Hashes == nil {
 		st.Hashes = map[string]string{}
 	}
-	st.Hashes[conversationID] = hash
 	data, err := json.Marshal(st)
 	if err != nil {
 		return
@@ -1829,7 +1879,10 @@ func isHumanWait(text string) bool {
 		return false
 	}
 	cleaned := stripCodeSpans(trimmed)
-	if humanWaitRe.MatchString(cleaned) {
+	if humanDecisionRe.MatchString(cleaned) {
+		return true
+	}
+	if humanWaitRe.MatchString(cleaned) && !hasActiveSystemWait(trimmed) {
 		return true
 	}
 	// V8 fix: a trailing '?' alone must not bypass Stop Guard if the message declares an active system wait.
@@ -1844,7 +1897,17 @@ func stripQuotedAndCode(s string) string {
 	return quotedSpanRe.ReplaceAllString(noCode, " ")
 }
 
-func isFalseWait(text string) bool {
+func isSkippedDescriptiveLine(line string) bool {
+	if passiveNoteRe.MatchString(line) {
+		return true
+	}
+	if uiFlowDescRe.MatchString(line) && !firstPersonWaitVerbRe.MatchString(line) {
+		return true
+	}
+	return false
+}
+
+func matchTailLines(text string, subjectRe, verbRe *regexp.Regexp) bool {
 	cleaned := stripQuotedAndCode(text)
 	rawLines := strings.Split(cleaned, "\n")
 	var nonEmpty []string
@@ -1862,24 +1925,34 @@ func isFalseWait(text string) bool {
 	if len(nonEmpty) > 4 {
 		start = len(nonEmpty) - 4
 	}
-	for _, line := range nonEmpty[start:] {
-		if passiveNoteRe.MatchString(line) {
+	tailLines := nonEmpty[start:]
+	for _, line := range tailLines {
+		if isSkippedDescriptiveLine(line) {
 			continue
 		}
-		if falseWaitSubjectRe.MatchString(line) && falseWaitVerbRe.MatchString(line) {
+		if subjectRe.MatchString(line) && verbRe.MatchString(line) {
 			return true
 		}
 	}
-	if len(nonEmpty) >= 2 {
-		l1, l2 := nonEmpty[len(nonEmpty)-2], nonEmpty[len(nonEmpty)-1]
-		if !passiveNoteRe.MatchString(l1) && !passiveNoteRe.MatchString(l2) {
-			tail := l1 + " " + l2
-			if falseWaitSubjectRe.MatchString(tail) && falseWaitVerbRe.MatchString(tail) {
-				return true
-			}
+	for i := 0; i+1 < len(tailLines); i++ {
+		l1, l2 := tailLines[i], tailLines[i+1]
+		if isSkippedDescriptiveLine(l1) || isSkippedDescriptiveLine(l2) {
+			continue
+		}
+		pair := l1 + " " + l2
+		if subjectRe.MatchString(pair) && verbRe.MatchString(pair) {
+			return true
 		}
 	}
 	return false
+}
+
+func hasActiveSystemWait(text string) bool {
+	return matchTailLines(text, activeSystemWaitSubjectRe, activeSystemWaitVerbRe)
+}
+
+func isFalseWait(text string) bool {
+	return matchTailLines(text, falseWaitSubjectRe, falseWaitVerbRe)
 }
 
 func isCompletionClaim(text string) bool {
