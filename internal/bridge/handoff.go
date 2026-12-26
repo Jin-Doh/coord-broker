@@ -1484,6 +1484,10 @@ type agyOutputEnvelope struct {
 }
 
 func (b *Bridge) runHeadlessCensorReview(ctx context.Context, job model.HandoffJob, payload handoffPayload, fencingToken int64) (json.RawMessage, string, error) {
+	repoDir, err := validateAuditRepoRoot(ctx, payload.RepoRoot)
+	if err != nil {
+		return nil, "", fmt.Errorf("bridge: censor_review %w", err)
+	}
 	agyPath, ok := resolveExecutableAgyBin(b.cfg.AgyBin)
 	if !ok {
 		return nil, "", fmt.Errorf("bridge: no executable AgyBin configured for censor_review handoff %s", job.ID)
@@ -1494,10 +1498,8 @@ func (b *Bridge) runHeadlessCensorReview(ctx context.Context, job model.HandoffJ
 	cmd := exec.CommandContext(ctx, agyPath, buildHeadlessCensorArgsWithTimeout(prompt, useServer, b.printTimeout)...)
 	cmd.Env = b.scrubbedEnvWithRole(os.Environ(), "breaker")
 	configureProcessGroup(cmd)
-	if dir := strings.TrimSpace(payload.RepoRoot); dir != "" {
-		if info, err := os.Stat(dir); err == nil && info.IsDir() {
-			cmd.Dir = dir
-		}
+	if repoDir != "" {
+		cmd.Dir = repoDir
 	}
 
 	stdout := &limitedBuffer{max: maxAgyOutputBytes}
@@ -1530,6 +1532,9 @@ func (b *Bridge) runHeadlessCensorReview(ctx context.Context, job model.HandoffJ
 		return nil, "", verr
 	}
 	summary := extractAgySummary(redactedOut)
+	if cerr := validateCompletionOutput("censor_review", redactedOut, summary); cerr != nil {
+		return nil, "", cerr
+	}
 	if summary == "" {
 		if redactedErr != "" {
 			summary = truncateSummary(redactedErr)

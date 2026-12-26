@@ -15,17 +15,17 @@ import (
 
 func TestBuildHeadlessArgsWarmAndCold(t *testing.T) {
 	warmCensor := buildHeadlessCensorArgs("audit", true)
-	for _, flag := range []string{"--effort", "medium", "--mode", "plan", "--sandbox"} {
+	for _, flag := range []string{"--effort", "medium", "--mode", "plan"} {
 		if !slices.Contains(warmCensor, flag) {
 			t.Fatalf("warm censor args missing %q: %v", flag, warmCensor)
 		}
 	}
-	if slices.Contains(warmCensor, "--server") || slices.Contains(warmCensor, "--disable-slash-commands") || slices.Contains(warmCensor, "--dangerously-skip-permissions") {
-		t.Fatalf("censor print mode must stay strictly sandboxed without --dangerously-skip-permissions: %v", warmCensor)
+	if slices.Contains(warmCensor, "--server") || slices.Contains(warmCensor, "--disable-slash-commands") || slices.Contains(warmCensor, "--dangerously-skip-permissions") || slices.Contains(warmCensor, "--sandbox") {
+		t.Fatalf("censor print mode must stay read-only plan mode without --sandbox or --dangerously-skip-permissions: %v", warmCensor)
 	}
 	coldCensor := buildHeadlessCensorArgs("audit", false)
-	if len(coldCensor) != 9 || slices.Contains(coldCensor, "--effort") {
-		t.Fatalf("cold censor args must preserve exact 9-entry contract: %v", coldCensor)
+	if len(coldCensor) != 8 || slices.Contains(coldCensor, "--effort") || slices.Contains(coldCensor, "--sandbox") {
+		t.Fatalf("cold censor args must preserve exact 8-entry plan-mode contract: %v", coldCensor)
 	}
 	warmPatch := buildHeadlessPatchArgs("fix bug", true)
 	for _, flag := range []string{"--mode", "auto", "--dangerously-skip-permissions", "--print-timeout", agyPatchPrintTimeout} {
@@ -174,13 +174,13 @@ func TestHeadlessCensorToolPolicyAndMcpToolFailClosed(t *testing.T) {
 		t.Fatalf("unexpected censor args layout: %v", warmArgs)
 	}
 	prompt := warmArgs[1]
-	for _, want := range []string{headlessCensorToolPolicyMarker, "McpTool", "codegraph_*", "Bash", "ReadFile", "Do NOT invoke ANY tool calls"} {
+	for _, want := range []string{headlessCensorToolPolicyMarker, "built-in read-only local file/search tools", "read_file", "Bash", "McpTool", "Do NOT edit, create, delete"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("censor prompt missing %q: %s", want, prompt)
 		}
 	}
-	if strings.Contains(prompt, "Audit using ONLY built-in read-only local file/search tools") {
-		t.Fatalf("censor prompt must not instruct agy to invoke ReadFile/file-search tools in --mode plan --sandbox: %s", prompt)
+	if strings.Contains(prompt, "Do NOT invoke ANY tool calls") {
+		t.Fatalf("censor prompt must not forbid built-in read-only file/search tools: %s", prompt)
 	}
 	// Idempotency: wrapping twice must not duplicate the marker.
 	wrappedOnce := wrapHeadlessCensorPrompt("audit scope")
@@ -195,6 +195,16 @@ func TestHeadlessCensorToolPolicyAndMcpToolFailClosed(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), denied) {
 			t.Fatalf("expected %s denial to fail closed, got err=%v", denied, err)
 		}
+	}
+
+	// Security boundary: invalid non-git repo_root MUST fail closed before spawning agy.
+	br := New(nil, Config{AgyBin: "/nonexistent/agy"})
+	if _, _, err := br.runHeadlessCensorReview(context.Background(), model.HandoffJob{ID: "h-censor-bad-root", Target: "antigravity"}, handoffPayload{
+		Mode:     "censor_review",
+		Prompt:   "audit repo",
+		RepoRoot: "relative/repo",
+	}, 1); err == nil {
+		t.Fatal("expected runHeadlessCensorReview to fail closed for relative repo_root")
 	}
 }
 

@@ -404,9 +404,10 @@ func validateAgyCLIOutput(mode, redactedOut string) error {
 const headlessCensorToolPolicyMarker = "[HEADLESS CENSOR TOOL POLICY]"
 
 const headlessCensorToolPolicy = "\n\n" + headlessCensorToolPolicyMarker + "\n" +
-	"- Do NOT invoke ANY tool calls in headless --mode plan --sandbox (no McpTool/codegraph_*/gitlab_*/coord_* or any MCP tool, no Bash/terminal/shell, and no ReadFile/file-read/file-search tools such as read_file/view_file/grep_search/find_by_name/list_dir). Every unapproved tool call populates denied_actions and aborts the review.\n" +
-	"- Do NOT edit, create, delete, or commit any files.\n" +
-	"- Audit using ONLY the evidence already provided in this prompt and return your concise verdict (PASS or FAIL + numbered severity findings)."
+	"- Run strictly READ-ONLY in headless --mode plan: inspect the mounted repository using ONLY built-in read-only local file/search tools (read_file/view_file/grep_search/find_by_name/list_dir) alongside any inline evidence in this prompt.\n" +
+	"- Do NOT invoke Bash/terminal/shell commands or mutating MCP tools (no McpTool/codegraph_*/gitlab_*/coord_* mutations). Every unapproved tool call populates denied_actions and aborts the review.\n" +
+	"- Do NOT edit, create, delete, commit, push, merge, or deploy any files.\n" +
+	"- Cite exact file:line evidence from the repository or prompt and return your concise verdict (PASS or FAIL + numbered severity findings)."
 
 func wrapHeadlessCensorPrompt(prompt string) string {
 	if strings.Contains(prompt, headlessCensorToolPolicyMarker) {
@@ -419,6 +420,10 @@ func buildHeadlessCensorArgs(prompt string, useServer bool) []string {
 	return buildHeadlessCensorArgsWithTimeout(prompt, useServer, defaultPrintTimeout)
 }
 
+// buildHeadlessCensorArgsWithTimeout builds repo-bound READ-ONLY agy args for
+// censor_review handoffs. Like audit_only, it uses --mode plan without --sandbox
+// so built-in read-only file/search tools can inspect the repository directly
+// while --mode plan prevents file modifications (never --dangerously-skip-permissions).
 func buildHeadlessCensorArgsWithTimeout(prompt string, useServer bool, timeout time.Duration) []string {
 	if timeout <= 0 {
 		timeout = defaultPrintTimeout
@@ -427,7 +432,6 @@ func buildHeadlessCensorArgsWithTimeout(prompt string, useServer bool, timeout t
 		"-p", wrapHeadlessCensorPrompt(prompt),
 		"--output-format", "json",
 		"--mode", "plan",
-		"--sandbox",
 		"--print-timeout", formatDurationCompact(timeout),
 	}
 	// agy 1.6.1 rejects --server with -p and warns --mode has no effect with --disable-slash-commands.

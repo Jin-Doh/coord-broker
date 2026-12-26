@@ -1478,14 +1478,13 @@ func TestBridgeCensorReviewHeadlessAgySuccessAndEnvIsolation(t *testing.T) {
 		t.Fatalf("read argsFile: %v", err)
 	}
 	argParts := strings.Split(strings.TrimSuffix(string(rawArgs), "\x00"), "\x00")
-	if len(argParts) != 9 {
-		t.Fatalf("expected exactly 9 argv entries, got %d: %#v", len(argParts), argParts)
+	if len(argParts) != 8 {
+		t.Fatalf("expected exactly 8 argv entries, got %d: %#v", len(argParts), argParts)
 	}
 	if argParts[0] != "-p" ||
 		argParts[2] != "--output-format" || argParts[3] != "json" ||
 		argParts[4] != "--mode" || argParts[5] != "plan" ||
-		argParts[6] != "--sandbox" ||
-		argParts[7] != "--print-timeout" || argParts[8] != "10m" {
+		argParts[6] != "--print-timeout" || argParts[7] != "10m" {
 		t.Fatalf("unexpected agy argv: %#v", argParts)
 	}
 	prompt := argParts[1]
@@ -1907,12 +1906,12 @@ func TestBridgeCensorReviewHeadlessAgyPlainTextFlagSafetyAndNonExecFallback(t *t
 		t.Fatal(err)
 	}
 	parts := strings.Split(strings.TrimSuffix(string(rawArgs), "\x00"), "\x00")
-	if len(parts) != 9 || parts[0] != "-p" || !strings.HasPrefix(parts[1], "[coord-broker handoff ") || parts[6] != "--sandbox" {
+	if len(parts) != 8 || parts[0] != "-p" || !strings.HasPrefix(parts[1], "[coord-broker handoff ") || parts[4] != "--mode" || parts[5] != "plan" {
 		t.Fatalf("unexpected argv or flag injection risk: %#v", parts)
 	}
 	for _, a := range parts {
-		if a == "--dangerously-skip-permissions" {
-			t.Fatalf("flag injection detected in argv: %#v", parts)
+		if a == "--dangerously-skip-permissions" || a == "--sandbox" {
+			t.Fatalf("unexpected flag in argv: %#v", parts)
 		}
 	}
 }
